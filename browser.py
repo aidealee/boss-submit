@@ -1,0 +1,562 @@
+"""Microsoft Edge Kimi WebBridge client for the local BOSS page instructions."""
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import time
+from ctypes import wintypes
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from storage import check_stop_requested
+
+
+ROOT = Path(__file__).resolve().parent
+EDGE_EXTENSION = "bnlffdbcfnanfbknnlaflhlhkocccckg"
+COMMANDS = {"navigate", "list_tabs", "attach_tab", "evaluate", "close_tab", "finish_browser_work", "mark_tab"}
+OPERATIONS = set("inspect cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
+
+
+class BrowserError(RuntimeError):
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def load_local_plan():
+    try:
+        plan = json.loads((ROOT / "plan.json").read_text(encoding="utf-8-sig"))
+        if (plan["schema_version"] != 1 or not plan["plan_version"] or plan["runtime"] != "page-ops.js"
+                or set(plan["operations"]) != OPERATIONS):
+            raise ValueError("版本、运行文件或本地操作清单无效")
+        runtime_file = (ROOT / plan["runtime"]).resolve()
+        if runtime_file.parent != ROOT:
+            raise ValueError("本地指令文件超出技能目录")
+        runtime = runtime_file.read_text(encoding="utf-8-sig")
+        urls = plan["urls"]
+        if urls["host"] != "www.zhipin.com" or set(urls["paths"]) != {"/web/geek/job", "/web/geek/jobs"}:
+            raise ValueError("职位页面域名或路径无效")
+        if urls["search_alias_path"] != "/web/geek/job":
+            raise ValueError("搜索页别名配置无效")
+        for key,path in (("recommend","/web/geek/jobs"),("search","/web/geek/job")):
+            parsed = urlsplit(urls[key])
+            if parsed.scheme!="https" or parsed.netloc != urls["host"] or parsed.path!=path:
+                raise ValueError("无效的职位列表入口："+key)
+        if any(x not in urls["search"] for x in ("{keyword}","{city}")):
+            raise ValueError("搜索入口缺少关键词或城市占位符")
+        for key in ("verification_paths","login_paths","tracking_query_keys"):
+            if not urls[key] or not all(isinstance(x,str) and x for x in urls[key]):
+                raise ValueError("本地网址规则缺失："+key)
+        if set(urls["tracking_query_keys"]) & {"query","city"}:
+            raise ValueError("落点核验必须保留关键词和城市条件")
+        for key in ("selectors","words"):
+            obj = plan[key]
+            used = re.findall(r"\b"+("s" if key=="selectors" else "w")+r"\.([a-z_]+)\b",runtime)
+            for name in set(used):
+                val = obj[name]
+                valid = (isinstance(val,str) and val.strip()) if key=="selectors" else (
+                    isinstance(val,list) and val and all(isinstance(x,str) and x for x in val))
+                if not valid:
+                    raise ValueError(f"本地页面数据缺失：{key}.{name}")
+        for key in ("batch_size","max_scrolls_per_batch","max_total_scrolls","stable_threshold","render_wait_seconds",
+                    "page_ready_seconds","locate_wait_seconds","panel_wait_seconds","panel_poll_seconds",
+                    "delivery_wait_seconds","delivery_poll_seconds","max_popup_layers","landing_poll_seconds"):
+            if not isinstance(plan["timing"][key], (int,float)) or not 0 < plan["timing"][key] < 86400:
+                raise ValueError("时序参数无效："+key)
+        if type(plan["timing"]["landing_checks"]) is not int or not 1 <= plan["timing"]["landing_checks"] <= 10:
+            raise ValueError("列表落点检查次数无效")
+        if not (0 < plan["limits"]["warning"] <= plan["limits"]["fatal"]):
+            raise ValueError("沟通限额参数无效")
+        if not isinstance(plan["salary_decrypt"]["start_codepoint"],int) or plan["salary_decrypt"]["digits"]!="0123456789":
+            raise ValueError("薪资显示字符表无效")
+        return plan,runtime
+    except (KeyError,TypeError,ValueError,OSError) as err:
+        raise BrowserError("plan_invalid","本地指令包无法使用："+str(err)) from err
+
+
+def _edge_peer(port):
+    """Compare the actual loopback client's image, independently of installed profiles."""
+    if os.name != "nt":
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                  ctypes.POINTER(wintypes.DWORD)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    netstat = Path(os.environ["SystemRoot"]) / "System32" / "netstat.exe"
+    table = subprocess.check_output([str(netstat), "-ano", "-p", "tcp"], timeout=8,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+    for line in table.decode("ascii", errors="ignore").splitlines():
+        fields = line.split()
+        if (len(fields) != 5 or fields[2] != f"127.0.0.1:{port}" or fields[3] != "ESTABLISHED"
+                or not fields[4].isdigit()):
+            continue
+        handle = kernel.OpenProcess(0x1000, False, int(fields[4]))
+        if not handle:
+            continue
+        try:
+            image = ctypes.create_unicode_buffer(32768)
+            length = wintypes.DWORD(len(image))
+            if kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+                if Path(image.value).name.lower() == "msedge.exe":
+                    return True
+        finally:
+            kernel.CloseHandle(handle)
+    return False
+
+
+class Browser:
+    def __init__(self, tab_id=None, session="boss-submit", daemon_url=None, expected_url=None):
+        self.tab_id = tab_id
+        self.expected_user = ""
+        self.work_id = None
+        self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
+        self.http = build_opener(ProxyHandler({}), _NoRedirect())
+        default = os.environ.get("KIMI_WEBBRIDGE_URL", "http://127.0.0.1:10086")
+        self.explicit_endpoint = bool(daemon_url or os.getenv("KIMI_WEBBRIDGE_URL"))
+        self._set_endpoint(daemon_url or default)
+        self.plan, self.runtime = load_local_plan()
+        self.expected_url = self._page_key(expected_url) if expected_url else None
+        if expected_url and not self.expected_url:
+            raise BrowserError("wrong_landing","已保存的目标页不属于 BOSS 职位列表，请恢复任务")
+        self.timing = self.plan["timing"]
+        self.identified = False
+
+    def _page_key(self, url):
+        """Compare list addresses and strip tracking values before persisting them."""
+        parts = urlsplit(str(url or ""))
+        config = self.plan["urls"]
+        path = parts.path.rstrip("/")
+        if parts.scheme != "https" or parts.netloc != config["host"] or path not in config["paths"]:
+            return ""
+        ignored = set(config["tracking_query_keys"])
+        relevant = sorted((k,v) for k,v in parse_qsl(parts.query,keep_blank_values=True) if k not in ignored)
+        if any(k in {"query","city"} and v for k,v in relevant):
+            path = config["search_alias_path"]
+        return urlunsplit(("https",config["host"],path,urlencode(relevant),""))
+
+    def _set_endpoint(self, address):
+        parts = urlsplit(address)
+        if (parts.scheme != "http" or parts.hostname != "127.0.0.1" or parts.username or parts.password
+                or parts.path not in ("", "/") or parts.query or parts.fragment or not parts.port):
+            raise BrowserError("bridge_error", "WebBridge 地址必须为 http://127.0.0.1:端口")
+        self.port = parts.port
+        self.endpoint = f"http://127.0.0.1:{parts.port}"
+
+    def _request(self, route, payload=None, timeout=44):
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = Request(self.endpoint + route, data=data, headers={"Content-Type":"application/json"})
+        with self.http.open(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def _recover_endpoint(self):
+        binary = Path.home() / ".kimi-webbridge" / "bin" / "kimi-webbridge.exe"
+        if not binary.is_file():
+            raise BrowserError("bridge_error", "找不到现有 WebBridge 本地服务，请在 Edge 已配置的环境中运行")
+        for verb in ("status", "start"):
+            result = subprocess.run([str(binary), verb], capture_output=True, timeout=12,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            text = result.stdout.decode("utf-8", "replace")
+            try:
+                info = json.loads(text)
+            except ValueError:
+                info = {}
+            if not self.explicit_endpoint:
+                if type(info.get("port")) is int:
+                    self._set_endpoint(f"http://127.0.0.1:{info['port']}")
+                else:
+                    address = re.search(r"127\.0\.0\.1:(\d+)", str(info.get("addr", text)))
+                    if address:
+                        self._set_endpoint(f"http://127.0.0.1:{address[1]}")
+            if verb == "start":
+                # Give an already installed local service time to bind the socket.
+                for _ in range(10):
+                    try:
+                        return self._request("/status", timeout=2)
+                    except URLError:
+                        time.sleep(.2)
+            elif info.get("running"):
+                return self._request("/status", timeout=3)
+        raise BrowserError("bridge_error", "现有的 WebBridge 本地服务未能启动，请查看其状态")
+
+    def check(self):
+        try:
+            try:
+                info = self._request("/status", timeout=3)
+            except URLError as err:
+                if isinstance(err, HTTPError):
+                    raise
+                info = self._recover_endpoint()
+            if not info.get("extension_connected") or info.get("extension_id") != EDGE_EXTENSION:
+                raise BrowserError("bridge_error", "请在 Microsoft Edge 中连接当前 Kimi 扩展")
+            if not info.get("tab_id_arg"):
+                raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
+            if not _edge_peer(self.port):
+                raise BrowserError("bridge_error", "未能在本机确认 Edge 进程连接到此 WebBridge 端口")
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            raise BrowserError("bridge_error", f"无法识别 Edge 的 WebBridge 服务：{err}") from err
+        self.identified = True
+        self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
+        # This installed version omits "keep" solely on unmarked owned tabs.
+        # Other extensions still support ordinary work and native completion;
+        # never infer that a tab is disposable from an unverified response shape.
+        self.known_keep_metadata = self.lifecycle and info.get("extension_version") == "2.0.37"
+        return {key:info.get(key) for key in ("version","extension_version","extension_id","port",
+                                               "extension_connected","capabilities","tab_id_arg")}
+
+    def _command(self, action, args=None):
+        # An already submitted greeting still needs its receipt and durable outcome.
+        if not getattr(self, "attempted", False):
+            check_stop_requested()
+        if action not in COMMANDS:
+            raise BrowserError("bridge_error", "未支持的 WebBridge 指令")
+        if not self.identified:
+            self.check()
+        try:
+            status = self._request("/status", timeout=3)
+            if not status.get("extension_connected") or status.get("extension_id") != EDGE_EXTENSION:
+                raise BrowserError("bridge_error", "WebBridge 已断开或已切换到其他扩展")
+            response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
+        except (OSError, ValueError) as err:
+            raise BrowserError("bridge_error", f"WebBridge {action} 通信中断：{err}") from err
+        if not response.get("ok"):
+            issue = response.get("error") or {}
+            raise BrowserError("bridge_error", f"{action}：{issue.get('message', issue)}")
+        result = response["data"]
+        if result.get("workId"):
+            self.work_id = result["workId"]
+        return result
+
+    def _observe(self, name, arg):
+        if name not in self.plan["operations"] or self.tab_id is None:
+            raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
+        parameters = dict(arg or {})
+        if self.expected_url:
+            parameters["expectedUrl"] = self.expected_url
+        if self.expected_user:
+            parameters["expectedUser"] = self.expected_user
+        inputs = ",".join(json.dumps(item, ensure_ascii=False) for item in (self.plan, name, parameters))
+        code = f"{self.runtime}({inputs})"
+        result = self._command("evaluate", {"tabId":self.tab_id,"code":code}).get("value")
+        if not isinstance(result, dict):
+            raise BrowserError("bridge_error", f"本地指令 {name} 返回格式异常")
+        if result.get("error"):
+            raise BrowserError(result["error"], result.get("detail") or name)
+        return result
+
+    def _op(self, name, arg=None):
+        result = self._observe(name,arg)
+        if not result.get("weak"):
+            return result
+        # A weak response is returned by the page guard before any action occurs.
+        time.sleep(self.timing["panel_poll_seconds"])
+        observed = self._observe("inspect",{})
+        if observed.get("weak"):
+            raise BrowserError("risk_control","平台持续提示："+observed["weak"])
+        if name=="inspect":
+            return observed
+        result = self._observe(name,arg)
+        if result.get("weak"):
+            raise BrowserError("risk_control","平台反复提示："+result["weak"])
+        return result
+
+    def _owned_tab(self, tidy=False):
+        if not self.tab_id:
+            raise BrowserError("stale_page", "缺少本次任务专用标签页，请恢复或重新初始化")
+        result = self._command("list_tabs")
+        tabs = result.get("tabs", [])
+        for tab in tabs:
+            if tab.get("tabId") == self.tab_id and tab.get("borrowed") is False:
+                if tidy:
+                    self._tidy_extra_tabs(tabs)
+                return tab
+        raise BrowserError("stale_page", "原专用标签页已关闭或不再属于本次 WebBridge 会话")
+
+    def _restore_owned_tab(self, destination):
+        # A previous navigate may have created a tab before its reply was saved.
+        # Prefer a waiting handoff/login over opening a second tab around it.
+        tabs = [tab for tab in self._command("list_tabs").get("tabs", [])
+                if tab.get("borrowed") is False and type(tab.get("tabId")) is int and
+                tab.get("keep") != "deliverable"]
+        if tabs and not self.known_keep_metadata:
+            raise BrowserError("stale_page","此版本无法核实已有会话页的保留标记，已保留这些页面，请确认原断点")
+        owned = []
+        for tab in tabs:
+            parts = urlsplit(tab.get("url") or "")
+            host = parts.hostname or ""
+            if host != "zhipin.com" and not host.endswith(".zhipin.com"):
+                continue
+            key = self._page_key(tab["url"])
+            if tab.get("keep") == "handoff" or not key:
+                self.tab_id = tab["tabId"]
+                return
+            owned.append((key,tab["tabId"]))
+        if owned:
+            wanted = self.expected_url or self._page_key(destination)
+            self.tab_id = next((tid for key,tid in owned if key==wanted),owned[0][1])
+
+    def _tidy_extra_tabs(self, tabs):
+        # Only close unused list pages positively owned by this isolated session.
+        # An active page or a marked handoff may be in the user's hands.
+        if not self.known_keep_metadata:
+            return
+        for tab in tabs:
+            tid = tab.get("tabId")
+            if (not isinstance(tid,int) or tid==self.tab_id or tab.get("borrowed") is not False
+                    or tab.get("active") is not False or tab.get("keep") or not self._page_key(tab.get("url"))):
+                continue
+            # Legacy close_tab operates on the session cursor. Select the exact
+            # tab without focusing it and also pass its ID to target-aware daemons.
+            try:
+                selected = self._command("attach_tab",{"tabId":tid})
+                if (selected.get("tabId") != tid or selected.get("borrowed") is not False
+                        or not self._page_key(selected.get("url"))):
+                    continue
+                current = self._command("list_tabs").get("tabs",[])
+                removable = next((row for row in current if row.get("tabId")==tid),{})
+                if (removable.get("active") is not False or removable.get("borrowed") is not False
+                        or removable.get("keep") or not self._page_key(removable.get("url"))):
+                    continue
+                reply = self._command("close_tab",{"tabId":tid})
+                if not reply.get("success"):
+                    raise BrowserError("bridge_error","无法关闭本次会话的闲置职位列表标签页")
+            finally:
+                selected = self._command("attach_tab",{"tabId":self.tab_id})
+                if selected.get("tabId") != self.tab_id or selected.get("borrowed") is not False:
+                    raise BrowserError("stale_page","清理闲置页面后无法确认原专用标签页")
+
+    def _verified_page(self, *, require_cards=False, allow_empty=False):
+        tab = self._owned_tab()
+        checks = self.timing["landing_checks"] if require_cards else 1
+        for attempt in range(checks):
+            page = self._op("inspect")
+            if self.expected_user and (page["rows"] or page["empty"]) and not page["user"]:
+                raise BrowserError("auth_fail","已打开职位页，但无法确认之前使用的登录账号")
+            if not require_cards or page["rows"] or (allow_empty and page["empty"]):
+                self._owned_tab(tidy=True)
+                return {**tab,**page,"workId":self.work_id}
+            if attempt+1 < checks:
+                time.sleep(self.timing["landing_poll_seconds"])
+        raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
+
+    def resume(self):
+        page = self._verified_page()
+        self.expected_url = page["target_url"]
+        return page
+
+    def open(self, profile, keyword=None):
+        urls = self.plan["urls"]
+        if keyword is None:
+            url = urls["recommend"]
+        else:
+            url = urls["search"].format(keyword=quote(str(keyword),safe=""), city=quote(str(profile["city_code"]),safe=""))
+        if self.tab_id is None:
+            self._restore_owned_tab(url)
+        if self.tab_id is not None:
+            # Never navigate away from a challenge as a means of resuming.
+            self._verified_page()
+            args = {"tabId":self.tab_id,"url":url}
+        else:
+            args = {"url":url,"newTab":True,"group_title":"boss-submit 求职"}
+        info = self._command("navigate", args)
+        self.tab_id = info["tabId"]
+        # Use the previous binding up to navigation, and the requested new one
+        # thereafter. Never silently adopt an unexpected landing after redirect.
+        self.expected_url = self._page_key(url)
+        deadline = time.monotonic() + self.timing["page_ready_seconds"]
+        while True:
+            page = self._op("inspect")
+            ready = page["rows"] or page["empty"]
+            if ready and page["user"]:
+                break
+            if time.monotonic() >= deadline:
+                if ready:
+                    raise BrowserError("auth_fail", "页面没有可验证的已登录账户信息，请人工确认登录状态")
+                raise BrowserError("selector_broken", "页面未显示职位列表或无结果提示。"+page["diagnostic"][:160])
+            time.sleep(self.timing["panel_poll_seconds"])
+        expected_name = self.expected_user or str(profile.get("user_name") or "").strip()
+        if expected_name and expected_name != page["user"].strip():
+            raise BrowserError("account_mismatch", "当前 Edge 账号与画像中的 user_name 不匹配")
+        target = str(profile.get("target_city") or "").strip()
+        if page["city_code"] and str(profile.get("city_code") or "") != page["city_code"]:
+            raise BrowserError("account_mismatch", "当前页面城市代码与用户画像不一致")
+        page["city_verified"] = bool(target and target in (page["title"]+" "+page["city"]))
+        if target and (keyword is not None or page["city"]):
+            if not page["city_verified"]:
+                raise BrowserError("account_mismatch", "页面未显示画像的目标城市 "+target)
+        self._owned_tab(tidy=True)
+        return {**info, **page, "workId":self.work_id}
+
+    def collect(self, seen_ids, batch_state):
+        self._verified_page(require_cards=True,allow_empty=True)
+        t = self.timing
+        seen = set(map(str, seen_ids))
+        state = dict(batch_state)
+        total = int(state.get("total_scrolls",0))
+        stable = int(state.get("stable",0))
+        found = {}
+        previous = None
+        previous_position = None
+        scrolls = 0
+        while True:
+            obs = self._op("cards")
+            rows = obs["jobs"]
+            ids = [str(x["jobId"]) for x in rows]
+            if previous is not None and set(previous).difference(ids,seen):
+                # A recycled row disappeared before its turn. Return the previous
+                # real window now; on later calls advance this list one window at a time.
+                self._op("restore_list", {"position":previous_position})
+                time.sleep(t["render_wait_seconds"])
+                restored = self._op("cards")
+                if [str(x["jobId"]) for x in restored["jobs"]] != previous:
+                    raise BrowserError("selector_broken","虚拟列表已重排，不能安全恢复尚待逐条处理的岗位位置")
+                obs,rows = restored,restored["jobs"]
+                found = {x["jobId"]:x for x in rows if str(x["jobId"]) not in seen}
+                state["virtualized"] = True
+                reason = ""
+                break
+            for row in rows:
+                if str(row["jobId"]) not in seen:
+                    found[row["jobId"]] = row
+            if previous is not None:
+                stable = stable+1 if ids == previous else 0
+            reason = (obs["end"] or ("页面明确显示无结果" if obs["empty"] else "") or
+                      ("达到单页滚动上限" if total >= t["max_total_scrolls"] else "") or
+                      ("连续滚动没有新增" if stable >= t["stable_threshold"] else ""))
+            if not rows and not reason:
+                raise BrowserError("selector_broken","页面没有可识别的岗位，也没有无结果提示")
+            if reason or state.get("exhausted") or len(found)>=t["batch_size"] or scrolls>=t["max_scrolls_per_batch"]:
+                break
+            if (state.get("virtualized") or obs.get("virtual")) and any(i not in seen for i in ids):
+                break
+            if previous and set(previous).difference(ids) and found:
+                break
+            previous = ids
+            previous_position = self._op("scroll")["position"]
+            total += 1
+            scrolls += 1
+            time.sleep(t["render_wait_seconds"])
+        state.update(total_scrolls=total,stable=stable,exhausted=bool(reason or state.get("exhausted")),
+                     exhaust_reason=reason or state.get("exhaust_reason",""),remaining=obs.get("remaining"),
+                     used=obs.get("used"))
+        return {"jobs":rows,"new_jobs":list(found.values()),"state":state}
+
+    def _wait_detail(self, job):
+        deadline = time.monotonic()+self.timing["panel_wait_seconds"]
+        while True:
+            detail = self._op("detail",job)
+            if detail.get("ready"):
+                return detail
+            if time.monotonic()>=deadline:
+                raise BrowserError("selector_broken","卡片仍在当前列表，但其右侧详情超时或未能唯一核验；已保留列表现场")
+            time.sleep(self.timing["panel_poll_seconds"])
+
+    def read(self, job):
+        self._verified_page(require_cards=True)
+        self._op("locate",job)
+        time.sleep(self.timing["locate_wait_seconds"])
+        before = self._op("select",job)
+        arg = dict(job, before=before)
+        detail = self._wait_detail(arg)
+        arg["expectedJD"] = detail["jd_text"]
+        expanded = self._op("expand", arg).get("expanded")
+        if expanded:
+            time.sleep(self.timing["panel_poll_seconds"])
+            detail = self._wait_detail(dict(job,before=before))
+        return detail
+
+    def deliver(self, job, jd):
+        self.attempted = False
+        try:
+            return self._deliver(job, jd)
+        except BrowserError as err:
+            err.attempted = self.attempted
+            raise
+
+    def _deliver(self, job, jd):
+        self._verified_page(require_cards=True)
+        if not jd.get("jd_text") or str(job["jobId"]) != str(jd.get("jobId")):
+            raise BrowserError("stale_job","投递决策与已读岗位详情不对应")
+        if jd.get("source_url") and self.expected_url and self._page_key(jd["source_url"]) != self._page_key(self.expected_url):
+            raise BrowserError("wrong_landing","当前页面与作出决策时记录的职位列表不同")
+        arg = dict(job,expectedJD=jd["jd_text"],expectedUser=jd.get("account_name",""))
+        latest = self._op("detail", arg)
+        if not latest.get("ready") or latest["jd_text"]!=jd["jd_text"]:
+            raise BrowserError("stale_job","决策后页面或岗位详情已变化，不能递交")
+        start = self._op("inspect_delivery",arg)
+        if start.get("unavailable") or start.get("button") in self.plan["words"]["contacted"]:
+            return {"status":"skip","detail":start["unavailable"] or "该岗位已沟通过"}
+        for _ in range(self.timing["max_popup_layers"]):
+            if not start.get("dialog"):
+                break
+            if not self._op("dismiss",arg).get("clicked"):
+                raise BrowserError("selector_broken","有未识别的弹层遮挡投递，已暂停")
+            time.sleep(self.timing["delivery_poll_seconds"])
+            start = self._op("inspect_delivery",arg)
+        if start.get("proof"):
+            raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
+        self.attempted = True
+        try:
+            action = self._op("begin",arg)
+        except BrowserError as err:
+            if err.code != "bridge_error":
+                self.attempted = False
+            raise
+        if action.get("skipped"):
+            return {"status":"skip","detail":action["detail"]}
+        if not action.get("clicked"):
+            self.attempted = False
+            raise BrowserError("stale_job","点击前的岗位身份核验未通过")
+        sent = False
+        deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
+        while True:
+            outcome = self._op("inspect_delivery",arg)
+            if outcome.get("failure"):
+                return {"status":"failed","detail":outcome["failure"]}
+            if outcome.get("unavailable"):
+                return {"status":"skip","detail":outcome["unavailable"]}
+            if not outcome.get("verified"):
+                return {"status":"unknown","detail":"点击后岗位面板变化，无法归属送达证据"}
+            evidence = outcome.get("snippet")
+            if outcome["button"] in self.plan["words"]["contacted"]:
+                evidence = evidence or "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
+            if outcome.get("stay"):
+                evidence = evidence or "当前岗位出现送达确认框“留在此页”"
+                self._op("stay",arg)
+            if evidence:
+                if outcome["dialog"] and not outcome["stay"]:
+                    self._op("dismiss",arg)
+                return {"status":"success","detail":evidence,"evidence":evidence,
+                        "remaining":outcome["remaining"],"used":outcome["used"]}
+            if outcome["draft"] and not sent:
+                sent = bool(self._op("send",arg).get("clicked"))
+                if sent:
+                    deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
+            if time.monotonic()>=deadline:
+                break
+            time.sleep(self.timing["delivery_poll_seconds"])
+        return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系"}
+
+    def finish(self, work_id=None, handoff=False):
+        if not self.identified:
+            self.check()
+        if not self.lifecycle or not self.tab_id:
+            return {"success":True,"closed":0,"retained":bool(self.tab_id)}
+        self._owned_tab()
+        if handoff:
+            return self._command("mark_tab",{"tabId":self.tab_id,"keep":"handoff"})
+        selected = self.work_id or work_id
+        if not selected:
+            raise BrowserError("bridge_error","缺少工作段编号，已保留页面")
+        return self._command("finish_browser_work",{"workId":selected})

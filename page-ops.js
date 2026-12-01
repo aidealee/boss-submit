@@ -1,0 +1,230 @@
+// Called by the local WebBridge adapter with a JSON argument; no network or storage APIs.
+(function runPageOperation(plan, op, job) {
+  "use strict";
+  const s = plan.selectors, w = plan.words;
+  const plain = x => String(x ?? "").trim();
+  const compact = x => plain(x).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  const text = el => plain(el?.innerText);
+  const all = (selector, scope = document) => Array.from(scope.querySelectorAll(selector));
+  const visible = el => el?.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  const first = (selector, scope = document) => all(selector, scope).find(visible);
+  const word = (str, terms) => terms.find(term => str.toLowerCase().includes(term.toLowerCase()));
+  const exact = (el, terms) => terms.includes(text(el));
+  const values = (sel, scope) => all(sel, scope).map(text).filter(Boolean);
+  const failure = (error, detail) => ({error, detail});
+  if (!/\bEdg\/[\d.]+/.test(navigator.userAgent)) return failure("bridge_error", "当前页面没有 Microsoft Edge 身份标记");
+  const path = location.pathname, url = location.href;
+  if (plan.urls.verification_paths.some(p => path.toLowerCase().includes(p))) return failure("risk_control", "平台跳转至验证页面：" + path);
+  const loginHost = /^(?:login|passport)\.zhipin\.com$/.test(location.hostname);
+  if (loginHost || plan.urls.login_paths.some(p => path.toLowerCase().includes(p))) return failure("auth_fail", "平台要求登录：" + path);
+  if (location.origin !== "https://" + plan.urls.host) {
+    return failure("wrong_landing", "标签页已离开岗位列表：" + location.origin + path);
+  }
+  const body = text(document.body);
+  const dialogs = all(s.dialog).filter(visible);
+  const notices = dialogs.concat(all(s.feedback).filter(visible));
+  const notice = notices.map(text).join("\n");
+  const gate = word(body, w.strong_risk);
+  if (gate || first(s.security_frame)) return failure("risk_control", "平台安全验证：" + (gate || "验证框"));
+  if (word(body, w.auth) || all(s.login).some(el => visible(el) && /登录|注册/.test(text(el)))) {
+    return failure("auth_fail", "平台要求登录或验证登录状态");
+  }
+  const quota = body.match(/(?:您|你)今天已与\s*(\d+)(?:\s*\/\s*(\d+))?\s*位/);
+  const left = body.match(/(?:还剩|剩余)\s*(\d+)\s*次/);
+  const num = quota ? Number(quota[1]) : null;
+  const remaining = left ? Number(left[1]) : null;
+  const limitText = word(notice,w.limit_notice) || word(body,w.limit);
+  if ((num !== null && num >= plan.limits.fatal) || remaining === 0 || limitText && !quota) {
+    return failure("daily_limit", quota?.[0] || left?.[0] || limitText);
+  }
+  if (quota && ((quota[2] && num >= Number(quota[2])) || limitText)) return failure("comm_limit", quota[0]);
+  const weak = word(body, w.weak_risk);
+  if (weak) return {weak, url};
+  if (!plan.urls.paths.includes(path.replace(/\/$/,""))) return failure("wrong_landing","当前专用标签页已离开职位列表："+path);
+  const pageKey = (value, normalizeAliases = true) => {
+    const address = new URL(value);
+    address.hash = "";
+    address.pathname = address.pathname.replace(/\/$/,"");
+    // Keep query, city and every unknown filter. Ignore only the declared tracking fields.
+    for (const key of plan.urls.tracking_query_keys) address.searchParams.delete(key);
+    if (normalizeAliases && plan.urls.paths.includes(address.pathname) &&
+        ["query","city"].some(key => address.searchParams.getAll(key).some(Boolean))) {
+      address.pathname = plan.urls.search_alias_path;
+    }
+    const fields = [...address.searchParams].sort(([ka,va],[kb,vb]) =>
+      ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0);
+    address.search = new URLSearchParams(fields).toString();
+    return address.href;
+  };
+  const source = pageKey(url);
+  if ((job.expectedUrl && pageKey(job.expectedUrl)!==source) ||
+      (job.source_url && pageKey(job.source_url)!==source)) {
+    return failure("wrong_landing", "当前标签页的职位入口、关键词、城市或筛选条件已更改，已停止本步");
+  }
+  const decode = input => Array.from(plain(input), char => {
+    const d = char.codePointAt(0) - plan.salary_decrypt.start_codepoint;
+    return plan.salary_decrypt.digits[d] ?? char;
+  }).join("");
+  const cardId = href => {
+    try {
+      const address = new URL(href || "", location.href);
+      return address.hostname === plan.urls.host ? address.pathname.match(/^\/job_detail\/([^/.]+)(?:\.html)?\/?$/)?.[1] || "" : "";
+    } catch { return ""; }
+  };
+  const viewModel = el => {
+    const props = el?.__vue__?.$props ?? el?.__vueParentComponent?.props ?? {};
+    return props.data || props.job || props.jobInfo || {};
+  };
+  const jobCards = () => {
+    const map = new Map();
+    for (const el of all(s.cards)) {
+      if (!visible(el)) continue;
+      const links = all(s.card_link, el);
+      const model = viewModel(el);
+      const ids = new Set(links.map(a => cardId(a.href)).filter(Boolean));
+      // A list wrapper can enclose many cards; never use it as a job.
+      if (ids.size > 1) continue;
+      const link = links[0], id = plain(model.encryptJobId || el.dataset.jobId || cardId(link?.href));
+      if (!id || map.has(id) || (ids.size && !ids.has(id))) continue;
+      // If nested containers represent exactly the same job, choose its own row.
+      const row = el.matches(s.card_wrapper) ? el.querySelector(s.card_inner) || el : el;
+      const title = plain(model.jobName) || text(first(s.card_title, row)) || text(link).split("\n")[0];
+      if (!title) continue;
+      const locationText = text(first(s.card_city, row));
+      const tags = values(s.card_tags, row);
+      const salary = decode(model.salaryDesc || text(first(s.card_salary, row)));
+      const city = plain(model.cityName) || locationText.split(/[·\s]/)[0];
+      map.set(id, {el:row, wrapper:el, info:{
+        jobId:id, source_url:source, title, salary, company:plain(model.brandName) || text(first(s.card_company, row)),
+        city, location:locationText || city, tags, href:link?.getAttribute("href") || "",
+        industry:plain(model.brandIndustry), stage:plain(model.brandStageName), scale:plain(model.brandScaleName),
+        welfare:Array.isArray(model.welfareList) ? model.welfareList.join("|") : "",
+        degree:plain(model.jobDegree), experience:plain(model.jobExperience),
+        online:Boolean(model.bossOnline), page_order:map.size
+      }});
+    }
+    return map;
+  };
+  let account = s.user.split(",").map(sel => text(first(sel.trim()))).find(t=>t && t.length<=20 && !/^(登录|注册|登录\/注册)$/.test(t));
+  if (!account) {
+    const header = text(first(s.account_header)) || (body.length<150 ? body : "");
+    account = header.match(/(?:你好|欢迎)[，,\s]+([^\n，,。!！]{1,16})(?:[\n，,。!！]|$)/)?.[1]?.trim() || "";
+  }
+  const city = text(first(s.city));
+  if (job.expectedUser && (account || op!=="inspect") && compact(account)!==compact(job.expectedUser)) {
+    return failure("account_mismatch","当前 Edge 登录账号与读取岗位时的账号不一致");
+  }
+  if (op === "inspect") {
+    return {url:pageKey(url,false),target_url:source,title:document.title,city,city_code:new URL(url).searchParams.get("city")||"",user:account,
+      rows:jobCards().size,empty:Boolean(first(s.empty) || word(body, w.empty)),remaining,used:num,
+      diagnostic:body.length < 200 ? body : ""};
+  }
+  const cards = jobCards();
+  if (op === "cards") return {jobs:[...cards.values()].map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
+    empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
+  if (op === "scroll" || op === "restore_list") {
+    const row = [...cards.values()].at(-1)?.el;
+    if (!row) return failure("selector_broken", "列表中没有可用于加载下一批的卡片");
+    let scrollRoot = row.parentElement;
+    while (scrollRoot && scrollRoot !== document.body && !(/(auto|scroll)/.test(getComputedStyle(scrollRoot).overflowY) && scrollRoot.scrollHeight > scrollRoot.clientHeight)) {
+      scrollRoot = scrollRoot.parentElement;
+    }
+    if (!scrollRoot || scrollRoot===document.body) scrollRoot=document.scrollingElement;
+    const position = scrollRoot.scrollTop;
+    if (op==="restore_list") scrollRoot.scrollTop=job.position;
+    else {
+      row.scrollIntoView({block:"end",behavior:"instant"});
+      scrollRoot.scrollTop = scrollRoot.scrollHeight;
+    }
+    return {scrolled:true,position};
+  }
+  const target = cards.get(String(job.jobId));
+  if (!target || compact(target.info.title)!==compact(job.title) ||
+      job.company && target.info.company && compact(target.info.company)!==compact(job.company)) {
+    return failure("stale_job", "卡片已离开当前列表，或岗位 ID 与原卡片不再一致");
+  }
+  const panel = first(s.panels);
+  const panelTitle = panel && text(first(s.panel_title, panel));
+  const desc = panel && first(s.body, panel);
+  const jd = text(desc);
+  if (op === "locate" || op === "select") {
+    const baseline = {title:panelTitle || "",body:jd || ""};
+    if (dialogs.length) return failure("selector_broken", "当前有对话框遮挡岗位卡片，需先确认其内容");
+    if (op === "locate") target.el.scrollIntoView({block:"center",behavior:"instant"});
+    else target.el.click();
+    return baseline;
+  }
+  const buttonInPanel = panel && first(s.start_chat,panel);
+  // Some templates keep the action bar just outside the detail panel.
+  const buttons = all(s.start_chat).filter(visible);
+  const button = buttonInPanel || (buttons.length === 1 ? buttons[0] : null);
+  const model = panel && viewModel(panel);
+  const panelIds = new Set([model?.encryptJobId, panel?.dataset?.jobId, panel?.dataset?.encryptJobId, button?.dataset?.jobId,
+    ...[...(panel?.querySelectorAll(s.card_link)||[])].filter(a=>a.closest(s.panel_title)).map(a=>cardId(a.href)),
+    ...[panel && first(s.panel_title,panel)?.closest("a"),button].map(a=>cardId(a?.getAttribute("href")))
+  ].filter(Boolean).map(String));
+  const panelCompany = panel && text(first(s.panel_company,panel));
+  const selected = [target.el,target.wrapper].some(el=>el.matches(s.active_card));
+  const sameTitle = Boolean(panelTitle && compact(panelTitle)===compact(target.info.title));
+  const sameCompany = Boolean(panelCompany && target.info.company && compact(panelCompany)===compact(target.info.company));
+  const matches = [...cards.values()].filter(c => compact(c.info.title)===compact(target.info.title) &&
+    (!sameCompany || compact(c.info.company)===compact(target.info.company)));
+  const changed = job.before && compact(job.before.body)!==compact(jd);
+  const drift = panelIds.size && (panelIds.size!==1 || !panelIds.has(String(job.jobId))) ||
+    panelCompany && target.info.company && !sameCompany;
+  const verified = !drift && sameTitle && jd && (panelIds.size===1 || sameCompany && matches.length===1 ||
+    selected && matches.length===1 || changed && matches.length===1 || job.expectedJD && jd===job.expectedJD && matches.length===1);
+  const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
+  const proof = word(notice,w.proof);
+  const sentFailure = word(notice,w.failure);
+  const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
+  const draft = dialogs.find(d=>word(text(d),w.draft) && !word(text(d),w.proof));
+  const sendEl = draft && dialogButton(draft,w.send);
+  const unavailable = word(notice,w.terminal_notice) || word(notice + "\n" + text(panel), w.unavailable);
+  const reply = {verified:Boolean(verified), button:text(button),proof:proof||"", stay:!!stayEl,
+    draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
+    remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
+      notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
+  if (op==="inspect_delivery") return reply;
+  if (op==="dismiss") {
+    // Only dismiss identified, benign acknowledgement layers. Never dismiss quotas/verification.
+    const el = dialogs.map(d=>{
+      if (word(text(d),w.proof)) return dialogButton(d,w.stay) || dialogButton(d,w.dismiss);
+      if (word(text(d),w.draft)) return null;
+      return dialogButton(d,w.dismiss.filter(t=>t!=="好"));
+    }).find(Boolean);
+    if (el) el.click();
+    return {clicked:Boolean(el), dialog:dialogs.length};
+  }
+  if (!verified) return Object.assign(reply,{ready:false});
+  if (op==="expand") {
+    const more = all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
+    if (more) more.click();
+    return {expanded:!!more};
+  }
+  if (op==="detail") {
+    const fields = values(s.panel_tags,panel);
+    const boss = first(s.panel_boss,panel);
+    const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
+    return {ready:true,jobId:job.jobId,source_url:source,job_title:panelTitle,jd_text:jd,full_text:decode(text(panel)),account_name:account,
+      salary:rawSalary,salary_decrypted:decode(rawSalary),city:text(first(s.panel_city,panel)) || target.info.city,
+      company:panelCompany || target.info.company,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
+      degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
+      boss_name:boss ? text(first(s.panel_boss_name,boss)) || text(boss).split("\n")[0] : "",
+      boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""};
+  }
+  if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
+  if (op==="begin") {
+    if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
+    if (!button || !exact(button,w.start) || dialogs.length || button.matches(":disabled,[aria-disabled='true']")) {
+      return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");
+    }
+    button.click(); return {clicked:true};
+  }
+  if (op==="send") {
+    if (sendEl && !proof && !sentFailure) {sendEl.click();return {clicked:true};}
+    return {clicked:false};
+  }
+  if (op==="stay") {if(stayEl)stayEl.click();return{clicked:!!stayEl};}
+  return failure("bridge_error","未知本地页面指令");
+})

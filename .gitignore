@@ -1,0 +1,30 @@
+# Personal configuration and generated job records
+.boss-submit/
+user_profile.json
+serial_progress.json
+stream_progress.json
+surface_cache.json
+page_state.json
+page_window.json
+batch_state.json
+jd_to_read.json
+current_jd.json
+decision.json
+delivery_unified.json
+failed_archive_*.json
+*.sqlite3*
+*.jsonl
+投递汇总.html
+.run.lock
+.run.stop.*
+
+# Local environments and installation artifacts
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+*.tmp
+*.log
+*.zip
+.boss-submit.install.json
