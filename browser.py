@@ -1,4 +1,4 @@
-"""Microsoft Edge Kimi WebBridge client for the local BOSS page instructions."""
+"""Google Chrome Kimi WebBridge client for the local BOSS page instructions."""
 
 import ctypes
 import json
@@ -16,7 +16,7 @@ from storage import check_stop_requested
 
 
 ROOT = Path(__file__).resolve().parent
-EDGE_EXTENSION = "bnlffdbcfnanfbknnlaflhlhkocccckg"
+CHROME_EXTENSION = "fldmhceldgbpfpkbgopacenieobmligc"
 COMMANDS = {"navigate", "list_tabs", "attach_tab", "evaluate", "close_tab", "finish_browser_work", "mark_tab"}
 OPERATIONS = set("inspect cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
 
@@ -84,8 +84,8 @@ def load_local_plan():
         raise BrowserError("plan_invalid","本地指令包无法使用："+str(err)) from err
 
 
-def _edge_peer(port):
-    """Compare the actual loopback client's image, independently of installed profiles."""
+def _chrome_peer(port):
+    """Check for a connected Chrome process; the daemon reports the active extension."""
     if os.name != "nt":
         return False
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -102,15 +102,21 @@ def _edge_peer(port):
         if (len(fields) != 5 or fields[2] != f"127.0.0.1:{port}" or fields[3] != "ESTABLISHED"
                 or not fields[4].isdigit()):
             continue
-        handle = kernel.OpenProcess(0x1000, False, int(fields[4]))
+        pid = int(fields[4])
+        if pid == os.getpid():
+            continue
+        handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
             continue
         try:
             image = ctypes.create_unicode_buffer(32768)
             length = wintypes.DWORD(len(image))
-            if kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
-                if Path(image.value).name.lower() == "msedge.exe":
-                    return True
+            if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+                continue
+            # An inactive browser can keep an HTTP connection to the daemon.
+            # Its socket says nothing about which extension receives commands.
+            if Path(image.value).name.lower() == "chrome.exe":
+                return True
         finally:
             kernel.CloseHandle(handle)
     return False
@@ -163,7 +169,7 @@ class Browser:
     def _recover_endpoint(self):
         binary = Path.home() / ".kimi-webbridge" / "bin" / "kimi-webbridge.exe"
         if not binary.is_file():
-            raise BrowserError("bridge_error", "找不到现有 WebBridge 本地服务，请在 Edge 已配置的环境中运行")
+            raise BrowserError("bridge_error", "找不到 WebBridge 本地服务，请先在 Chrome 中配置 Kimi 扩展与本机服务")
         for verb in ("status", "start"):
             result = subprocess.run([str(binary), verb], capture_output=True, timeout=12,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
@@ -190,6 +196,18 @@ class Browser:
                 return self._request("/status", timeout=3)
         raise BrowserError("bridge_error", "现有的 WebBridge 本地服务未能启动，请查看其状态")
 
+    def _check_chrome(self, info):
+        if not info.get("extension_connected") or info.get("extension_id") != CHROME_EXTENSION:
+            raise BrowserError("bridge_error", "请在 Google Chrome 的 Kimi 扩展中连接此 WebBridge 本机服务")
+        if not info.get("tab_id_arg"):
+            raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
+        if not _chrome_peer(self.port):
+            raise BrowserError("bridge_error", "无法确认 WebBridge 的浏览器连接来自 Chrome，请检查 Kimi 扩展的本机服务地址")
+        self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
+        # This build omits "keep" only for unmarked tabs. Recheck the version
+        # after reconnects before interpreting missing markers as disposable.
+        self.known_keep_metadata = self.lifecycle and info.get("extension_version") == "2.0.37"
+
     def check(self):
         try:
             try:
@@ -198,20 +216,10 @@ class Browser:
                 if isinstance(err, HTTPError):
                     raise
                 info = self._recover_endpoint()
-            if not info.get("extension_connected") or info.get("extension_id") != EDGE_EXTENSION:
-                raise BrowserError("bridge_error", "请在 Microsoft Edge 中连接当前 Kimi 扩展")
-            if not info.get("tab_id_arg"):
-                raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
-            if not _edge_peer(self.port):
-                raise BrowserError("bridge_error", "未能在本机确认 Edge 进程连接到此 WebBridge 端口")
+            self._check_chrome(info)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
-            raise BrowserError("bridge_error", f"无法识别 Edge 的 WebBridge 服务：{err}") from err
+            raise BrowserError("bridge_error", f"无法识别 Chrome 的 WebBridge 服务：{err}") from err
         self.identified = True
-        self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
-        # This installed version omits "keep" solely on unmarked owned tabs.
-        # Other extensions still support ordinary work and native completion;
-        # never infer that a tab is disposable from an unverified response shape.
-        self.known_keep_metadata = self.lifecycle and info.get("extension_version") == "2.0.37"
         return {key:info.get(key) for key in ("version","extension_version","extension_id","port",
                                                "extension_connected","capabilities","tab_id_arg")}
 
@@ -225,10 +233,9 @@ class Browser:
             self.check()
         try:
             status = self._request("/status", timeout=3)
-            if not status.get("extension_connected") or status.get("extension_id") != EDGE_EXTENSION:
-                raise BrowserError("bridge_error", "WebBridge 已断开或已切换到其他扩展")
+            self._check_chrome(status)
             response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
             raise BrowserError("bridge_error", f"WebBridge {action} 通信中断：{err}") from err
         if not response.get("ok"):
             issue = response.get("error") or {}
@@ -289,8 +296,6 @@ class Browser:
         tabs = [tab for tab in self._command("list_tabs").get("tabs", [])
                 if tab.get("borrowed") is False and type(tab.get("tabId")) is int and
                 tab.get("keep") != "deliverable"]
-        if tabs and not self.known_keep_metadata:
-            raise BrowserError("stale_page","此版本无法核实已有会话页的保留标记，已保留这些页面，请确认原断点")
         owned = []
         for tab in tabs:
             parts = urlsplit(tab.get("url") or "")
@@ -301,6 +306,16 @@ class Browser:
             if tab.get("keep") == "handoff" or not key:
                 self.tab_id = tab["tabId"]
                 return
+            if not self.known_keep_metadata and "keep" not in tab:
+                # This version has not established what an omitted marker means.
+                # Leave that tab untouched, but check it for a pending login or
+                # challenge before allowing another working page to open.
+                self.tab_id = tab["tabId"]
+                page = self._op("inspect")
+                if not page["user"] or not (page["rows"] or page["empty"]):
+                    raise BrowserError("stale_page", "原会话页仍未就绪，请在 Chrome 中核对该页后继续")
+                self.tab_id = None
+                continue
             owned.append((key,tab["tabId"]))
         if owned:
             wanted = self.expected_url or self._page_key(destination)
@@ -325,7 +340,7 @@ class Browser:
                     continue
                 current = self._command("list_tabs").get("tabs",[])
                 removable = next((row for row in current if row.get("tabId")==tid),{})
-                if (removable.get("active") is not False or removable.get("borrowed") is not False
+                if (not self.known_keep_metadata or removable.get("active") is not False or removable.get("borrowed") is not False
                         or removable.get("keep") or not self._page_key(removable.get("url"))):
                     continue
                 reply = self._command("close_tab",{"tabId":tid})
@@ -387,7 +402,7 @@ class Browser:
             time.sleep(self.timing["panel_poll_seconds"])
         expected_name = self.expected_user or str(profile.get("user_name") or "").strip()
         if expected_name and expected_name != page["user"].strip():
-            raise BrowserError("account_mismatch", "当前 Edge 账号与画像中的 user_name 不匹配")
+            raise BrowserError("account_mismatch", "Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
         target = str(profile.get("target_city") or "").strip()
         if page["city_code"] and str(profile.get("city_code") or "") != page["city_code"]:
             raise BrowserError("account_mismatch", "当前页面城市代码与用户画像不一致")
@@ -452,11 +467,11 @@ class Browser:
                      used=obs.get("used"))
         return {"jobs":rows,"new_jobs":list(found.values()),"state":state}
 
-    def _wait_detail(self, job):
+    def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
         while True:
             detail = self._op("detail",job)
-            if detail.get("ready"):
+            if detail.get("ready") and not (expanded and detail.get("has_more")):
                 return detail
             if time.monotonic()>=deadline:
                 raise BrowserError("selector_broken","卡片仍在当前列表，但其右侧详情超时或未能唯一核验；已保留列表现场")
@@ -473,8 +488,43 @@ class Browser:
         expanded = self._op("expand", arg).get("expanded")
         if expanded:
             time.sleep(self.timing["panel_poll_seconds"])
-            detail = self._wait_detail(dict(job,before=before))
+            detail = self._wait_detail(dict(job,before=before), expanded=True)
         return detail
+
+    def read_sample(self, profile, keyword=None):
+        """Verify one visible card through the normal JD reader in an isolated session."""
+        try:
+            page = self.open(profile, keyword)
+            self.expected_user = page["user"]
+            cards = self._op("cards")["jobs"]
+            if not cards:
+                raise BrowserError("empty_list", "Chrome 中的目标页没有可核验的岗位卡片")
+            card = cards[0]
+            detail = self.read(card)
+            jd_text = (detail.get("jd_text") or "").strip()
+            panel_text = (detail.get("full_text") or "").strip()
+            if (not detail.get("ready") or detail.get("has_more") is not False or not detail.get("identity_basis")
+                    or detail.get("jobId") != card["jobId"] or not jd_text or not panel_text):
+                raise BrowserError("stale_job", "无法将该卡片与含岗位正文的详情面板对应")
+        except BrowserError as exc:
+            if self.tab_id and exc.code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
+                try:
+                    self.finish(handoff=True)
+                except BrowserError:
+                    pass  # Preserve the original stop reason and leave the tab open.
+            raise
+        summary = {"browser": "Chrome", "visible_cards": len(cards), "title": detail["job_title"],
+                   "identity_basis": detail["identity_basis"], "jd_fully_visible": not detail["has_more"], "jd_chars": len(jd_text),
+                   "panel_chars": len(panel_text)}
+        try:
+            cleanup = self.finish()
+        except BrowserError:
+            cleanup = {"success": False, "retained": True}
+        summary["closed_tabs"] = cleanup.get("closed", 0)
+        summary["retained_tab"] = bool(cleanup.get("retained") or cleanup.get("remainingTabIds") or cleanup.get("failedTabs"))
+        if not cleanup.get("success") or cleanup.get("failedTabs"):
+            summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
+        return summary
 
     def deliver(self, job, jd):
         self.attempted = False

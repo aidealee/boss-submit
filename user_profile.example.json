@@ -24,7 +24,7 @@
   "anon_company_rule": "排除用某公司、某集团、某大型企业或知名公司等模糊称呼代替真实雇主身份的招聘。",
   "direction_priority": "",
   "direction_groups": {},
-  "salary_rule": "月薪上限达到最低门槛即可谈，面议交由正文核实，按时、天、周、次计薪执行兼职门槛。",
+  "salary_rule": "月薪上限达到最低门槛即可谈，面议交由正文核实。实习岗位可按日等单位报价，按画像审核。明确兼职的岗位，以及按时、天、周、次计薪的非实习岗位，执行兼职门槛。",
   "core_prefer": [],
   "generic_prefer": [],
   "black_title": [],

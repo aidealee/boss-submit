@@ -19,7 +19,7 @@ STOP_LABELS = {
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
     "target_reached": "当日目标已达成", "consecutive_unknown": "连续三次未确认投递结果",
     "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号或城市不符",
-    "bridge_error": "Edge WebBridge 连接中断", "interrupted_delivery": "投递过程中断，结果待核对",
+    "bridge_error": "Chrome WebBridge 连接中断", "interrupted_delivery": "投递过程中断，结果待核对",
     "profile_changed": "本次确认的画像已变更", "day_changed": "运行已跨自然日",
     "stale_page": "专用标签页已关闭或页面发生变化",
     "wrong_landing": "专用标签页与登记的职位页面不一致", "empty_list": "目标职位页未加载出岗位卡片",
@@ -35,7 +35,7 @@ def fresh_state(profile, fingerprint, groups):
     run_id = uuid4().hex
     session = str(profile.get("session_name") or "personal")
     suffix = hashlib.sha256(session.encode()).hexdigest()[:8]
-    return dict(schema_version=1, session_id=run_id, bridge_session=f"boss-submit-{suffix}-{run_id[:10]}",
+    return dict(schema_version=1, session_id=run_id, browser_kind="chrome", bridge_session=f"boss-submit-{suffix}-{run_id[:10]}",
                 date=now().date().isoformat(), profile_hash=fingerprint,
                 daily_target=profile["daily_target"], direction_makeup=False, phase="opening", started_at=now().isoformat(),
                 tab_id=None, work_id=None, stop_reason="", stop_label="", stop_detail="",
@@ -59,7 +59,7 @@ class Workflow:
         self.args = args
         self.cp = Checkpoint(directory)
         self.s = self.cp.state
-        self.ledger = Ledger(directory, readonly=args.step == "status")
+        self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read"})
         self.profile_path = Path(args.profile).expanduser().resolve() if args.profile else directory / "user_profile.json"
         self.plan = read_json(SKILL / "plan.json")
         self.profile = None
@@ -90,10 +90,19 @@ class Workflow:
 
     def browser(self):
         if self.driver is None:
-            self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
-                                  daemon_url=self.args.daemon_url, expected_url=self.expected_url())
+            if self.has_legacy_tab():
+                # Tab and work IDs are allocated by the browser. Reuse the job queue,
+                # but give the new browser its own session even if an ID happens to match.
+                self.driver = Browser(session="boss-submit-chrome-" + self.s["session_id"],
+                                      daemon_url=self.args.daemon_url)
+            else:
+                self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
+                                      daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
         return self.driver
+
+    def has_legacy_tab(self):
+        return bool(self.s.get("tab_id") and self.s.get("browser_kind") != "chrome")
 
     def save(self):
         self.cp.save()
@@ -128,6 +137,8 @@ class Workflow:
 
     def next_step(self):
         phase = self.s.get("phase")
+        if self.has_legacy_tab() and phase not in {"opening", "sending", "halted", "finished"} and not self.s.get("inflight"):
+            return "resume"
         if phase in {"queue", "judgment", "decide"}:
             step = {"queue": "read", "judgment": "write-decision", "decide": "decide"}[phase]
             return f"{step} --index {self.s['next_index']}"
@@ -203,14 +214,16 @@ class Workflow:
         if s and s["phase"] == "finished" and s.get("stop_manual") and not self.args.ack_risk:
             raise ValueError(f"人工处理 {s['stop_reason']} 后用 init --ack-risk 恢复。")
         prior_page = s.get("page", {}) if s.get("date") == today else {}
-        restoring = bool(s.get("tab_id") and s.get("phase") == "halted"
+        restoring = bool(s.get("tab_id") and not self.has_legacy_tab() and s.get("phase") == "halted"
                          and s.get("stop_reason") not in {"stale_page", "bridge_error", "wrong_landing"})
-        reusing = restoring or s.get("phase") == "opening"
+        reusing = restoring or (s.get("phase") == "opening" and s.get("browser_kind") == "chrome")
         old_browser = {k: s.get(k) for k in ("tab_id", "work_id", "bridge_session")} if reusing else {}
         if reusing and s.get("tab_id"):
             old_browser["target_page"] = {"session": s["bridge_session"], "tab_id": s["tab_id"],
                                           "url": self.expected_url()}
         state = fresh_state(self.profile, digest(self.profile), prior_page.get("direction_groups", {}))
+        if self.has_legacy_tab() and digest(self.profile) == s.get("profile_hash"):
+            state["account_name"] = s.get("account_name", "")
         if prior_page:
             for field in ("keyword_runs", "tried_keywords", "evolved_keywords"):
                 state["page"][field] = prior_page.get(field, [])
@@ -646,7 +659,17 @@ class Workflow:
             return {"phase":self.s["phase"], "code":self.s.get("stop_reason"), "next":self.next_step()}
         if self.s["phase"] == "opening":
             return self.init()
-        info = self.browser().resume()
+        if self.has_legacy_tab():
+            expected = self.expected_url()
+            driver = self.browser()
+            page = self.s["page"]
+            keyword = page["current_keyword"] if page.get("page_type") == "search" else None
+            info = driver.open(self.profile, keyword)
+            if driver._page_key(expected) != info.get("target_url"):
+                raise BrowserError("wrong_landing", "Chrome 职位入口、城市或搜索条件与原断点不符。")
+            self.s.update(browser_kind="chrome", bridge_session=driver.session, work_id=None)
+        else:
+            info = self.browser().resume()
         self.set_tab(info)
         self.save()
         return {"page": info, "next": self.next_step()}
@@ -658,7 +681,7 @@ class Workflow:
             return {"report":path, "phase":s.get("phase"), "next":self.next_step()}
         blocked = s["phase"] == "halted" and not s.get("target_met")
         cleanup = {}
-        if s.get("tab_id") and not blocked:
+        if s.get("tab_id") and not blocked and not self.has_legacy_tab():
             try:
                 cleanup = self.browser().finish(s.get("work_id"))
             except BrowserError as exc:
@@ -673,6 +696,15 @@ class Workflow:
     def run(self):
         check_stop_requested()
         a, s = self.args, self.s
+        if a.step == "probe-read":
+            if s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"} and s.get("phase") == "halted":
+                raise ValueError("原任务保留了登录验证或平台限制，请先按原停机原因处理。")
+            if not self.profile_path.is_file():
+                raise ValueError("请先用 setup 配置本地画像，再进行只读岗位核验。")
+            profile = load_profile(self.profile_path)
+            probe = Browser(session="boss-submit-read-check", daemon_url=a.daemon_url)
+            probe.expected_user = profile.get("user_name") or s.get("account_name", "")
+            return probe.read_sample(profile, keyword=a.keyword or None)
         if a.step == "setup":
             if not self.profile_path.exists():
                 template = read_json(SKILL / "user_profile.example.json")
@@ -694,7 +726,9 @@ class Workflow:
                     result["profile_ready"] = True
                 except ValueError as exc:
                     result.update(profile_ready=False, profile_note=str(exc))
-            if s.get("tab_id") and s["phase"] not in {"halted","finished","opening","sending"}:
+            if self.has_legacy_tab():
+                result["page_check"] = "旧断点属于原浏览器；恢复时在 Chrome 中重新核对页面、账号和岗位。"
+            elif s.get("tab_id") and s["phase"] not in {"halted","finished","opening","sending"}:
                 try:
                     page = self.browser().resume()
                 except BrowserError as exc:
@@ -743,6 +777,8 @@ class Workflow:
                 return self.halt("day_changed", "自然日已变更，须重新初始化今日任务。")
             if digest(self.profile) != s["profile_hash"]:
                 return self.halt("profile_changed", "画像修改后请重新初始化并确认。")
+            if self.has_legacy_tab() and a.step != "resume":
+                raise ValueError("请先执行 resume 在 Chrome 中重新绑定原任务的职位页。")
             limit = self.target_state()
             if limit in {"daily_limit", "target_reached"}:
                 return self.halt(limit, "已达到当日投递目标或平台硬顶。")
@@ -750,8 +786,10 @@ class Workflow:
         try:
             return action()
         except BrowserError as exc:
-            if self.driver:
+            if self.driver and self.driver.tab_id is not None:
                 s = self.s
+                if self.has_legacy_tab():
+                    s.update(browser_kind="chrome", bridge_session=self.driver.session, work_id=None)
                 s["tab_id"] = getattr(self.driver, "tab_id", None) or s.get("tab_id")
                 s["work_id"] = getattr(self.driver, "work_id", None) or s.get("work_id")
                 if s.get("tab_id") and self.driver.expected_url:

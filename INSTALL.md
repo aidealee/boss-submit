@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Edge 中现有的 Kimi WebBridge。需要 Python 3.10 或更高版本，运行依赖均在 Python 标准库内。
+WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.10 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -17,7 +17,7 @@ WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记
 
 ## 首次使用
 
-先在原有 Edge 配置中打开 BOSS 直聘并登录，保持 Kimi WebBridge 已启用、其本机服务已连接。浏览器命令只发给当前 Edge 的 WebBridge 扩展。扩展自身执行部分常规操作时会在内部使用 CDP。
+在 Google Chrome 中打开求职时使用的浏览器配置文件，登录 BOSS 直聘。在同一配置文件启用 Kimi WebBridge 并连接本机服务。首次安装请使用官方 Chrome 扩展和 Kimi 指南中的 Windows「搭配 Local Agent」步骤。已有服务可以沿用。Skill 只调用普通 WebBridge 接口，扩展在内部执行所需的 CDP 操作。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
 
 WorkBuddy 可以代为执行以下命令。手动运行时，先切换到已安装的技能目录；若电脑使用 `python` 命令，请把下面的 `py -3` 替换成相应的 Python 3.10+ 解释器。
 
@@ -28,6 +28,10 @@ py -3 .\scripts\serial_loop.py --step doctor
 ```
 
 `setup` 在数据目录创建 `user_profile.json`。请填写目标城市 `target_city`、城市选择器对应的九位 `city_code`、搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和当日目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界；`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
+
+要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，或追加 `--keyword "搜索词"`，在画像指定的城市查找。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
+
+不带搜索词时，核验从 Chrome 当前的推荐页开始。若推荐页显示的城市与画像不同，可先在 BOSS 直聘切换到目标城市再开始推荐页任务；只需核验岗位读取时，可以用画像中的搜索词在目标城市核验。
 
 画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。程序按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
 
@@ -40,7 +44,9 @@ py -3 .\scripts\serial_loop.py --step doctor
 | 接着上一次的岗位处理 | 使用 boss-submit 从断点继续 | `--step resume` |
 | 结束并生成 HTML | 结束本次 boss-submit 投递并生成汇报 | `--step finish` |
 
-上表的步骤参数均接在 `py -3 .\scripts\serial_loop.py` 后。每条命令只负责一个步骤，完整执行由 WorkBuddy 根据返回的 `next` 调度。登录验证、验证码、平台安全限制和明确的沟通限额会暂停流程并保留状态。请在原 Edge 标签处理，看过停机原因后再让 WorkBuddy 继续。若投递过程中断，应核对原页面或沟通记录，由 `reconcile` 处理已登记的操作；待确认岗位会阻止重复联系。
+上表的步骤参数均接在 `py -3 .\scripts\serial_loop.py` 后。每条命令只负责一个步骤，完整执行由 WorkBuddy 根据返回的 `next` 调度。登录验证、验证码、平台安全限制和明确的沟通限额会暂停流程并保留状态。请在原 Chrome 标签处理，看过停机原因后再让 WorkBuddy 继续。若投递过程中断，应核对原页面或沟通记录，由 `reconcile` 处理已登记的操作；待确认岗位会阻止重复联系。
+
+从旧浏览器切换时，在 Chrome 登录原来的 BOSS 直聘账号，沿用原数据目录。先用 `status` 查看断点，再用 `resume` 继续。浏览器标签编号只对原浏览器有效，恢复任务时需要重新定位 Chrome 中的目标列表和岗位。若上次已有沟通待核对，先查看该账号的沟通记录，再用 `reconcile` 登记结果。
 
 ### 归档失败记录与查看占用
 
@@ -75,6 +81,8 @@ $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
-薪资筛选取月薪区间的上限。非月薪岗位按画像中的兼职条件核实核心方向、雇主成立年限和企业背景。投递后缺少送达证据时，账本将该条记录列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果；已明确失败的记录使用 `--outcome failed`。
+薪资筛选取月薪区间的上限。实习岗位可按日等单位报价，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。标题或 JD 明确用工性质为兼职的岗位，以及其他按时、天、周或次计酬的非实习岗位，按兼职条件核实核心方向、雇主成立年限和企业背景。
+
+投递后缺少送达证据时，账本将该条记录列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 
 多方向投递默认遵守当日目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。

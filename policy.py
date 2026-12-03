@@ -129,9 +129,13 @@ def _hit(value, words):
 
 
 def _part_time(job, jd=""):
-    return bool(_hit(job.get("title", ""), rules()["part_time_words"])
-                or _SHORT_PAY.search(_width(job.get("salary")))
-                or re.search(r"(?:岗位性质|用工形式|职位性质|工作性质)\s*[:：]?\s*兼职", jd))
+    title = _width(job.get("title", ""))
+    if "兼职" in title or re.search(r"(?:岗位性质|用工形式|职位性质|工作性质)\s*[:：]?\s*兼职", jd):
+        return True
+    # An internship may quote a daily rate for a full working day.
+    if "实习" in title:
+        return False
+    return bool(_hit(title, rules()["part_time_words"]) or _SHORT_PAY.search(_width(job.get("salary"))))
 
 
 def _inconsistent_city(title, target):
@@ -255,7 +259,7 @@ def decision_prompt(profile):
         "方向：根据 domain_description、role_summary、experience、prefer/avoid、core_prefer、generic_prefer、black_title/industry 和 direction_priority 查验业务实质。无领域描述时依据偏好和搜索词。仅有泛词不足以证明匹配。业务、策划、运营、内容、流程提效可与画像对照；排除研发时，纯研发、算法、前后端、测试和运维须拒绝。",
         "画像排除猎头时，拒绝代招和外包。画像排除大厂时，已上市或人数达 2000 的企业拒绝。关注实际雇主，保险禁令适用于岗位/公司/行业；员工福利五险不代表保险业。",
         "匿名代招、合伙人、资源入股、自带客户、共创合作等按画像及硬规则审查，拒绝理由写明命中项。公司/标题额外排除词一并核查。",
-        "按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
+        "实习岗位可按日等单位报价，按画像的岗位偏好审核。标题或正文的用工性质明确为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
         "四项需要原文证据，去空白规范化后的最短长度 " + json.dumps(mins, ensure_ascii=False) + "。引用整段中连续的一句或片段。没有证据的字段填 UNKNOWN、evidence 为空；reason 写清缺项。拒绝也要引用判负项。",
         "只有四项全 PASS 才 APPROVE，明确不符合为 REJECT。详情不完整且可能补读时为 NEED_JD；读完仍无法支持通过时 REJECT 并解释缺失的依据。",
         '输出一份 JSON，包括 decision（APPROVE/REJECT/NEED_JD）、reason、confidence（high/medium/low）、jobId，以及 prompt_version="' + r["prompt_version"] + '"。',

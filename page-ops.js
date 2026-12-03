@@ -12,7 +12,10 @@
   const exact = (el, terms) => terms.includes(text(el));
   const values = (sel, scope) => all(sel, scope).map(text).filter(Boolean);
   const failure = (error, detail) => ({error, detail});
-  if (!/\bEdg\/[\d.]+/.test(navigator.userAgent)) return failure("bridge_error", "当前页面没有 Microsoft Edge 身份标记");
+  const brands = navigator.userAgentData?.brands;
+  const chromePage = /\bChrome\/\d+/.test(navigator.userAgent) && !/\b(?:Edg|OPR)\//.test(navigator.userAgent)
+    && (!brands?.length || brands.some(entry => entry.brand === "Google Chrome"));
+  if (!chromePage) return failure("bridge_error", "当前页面没有 Google Chrome 身份标记");
   const path = location.pathname, url = location.href;
   if (plan.urls.verification_paths.some(p => path.toLowerCase().includes(p))) return failure("risk_control", "平台跳转至验证页面：" + path);
   const loginHost = /^(?:login|passport)\.zhipin\.com$/.test(location.hostname);
@@ -112,7 +115,7 @@
   }
   const city = text(first(s.city));
   if (job.expectedUser && (account || op!=="inspect") && compact(account)!==compact(job.expectedUser)) {
-    return failure("account_mismatch","当前 Edge 登录账号与读取岗位时的账号不一致");
+    return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
   }
   if (op === "inspect") {
     return {url:pageKey(url,false),target_url:source,title:document.title,city,city_code:new URL(url).searchParams.get("city")||"",user:account,
@@ -172,8 +175,17 @@
   const changed = job.before && compact(job.before.body)!==compact(jd);
   const drift = panelIds.size && (panelIds.size!==1 || !panelIds.has(String(job.jobId))) ||
     panelCompany && target.info.company && !sameCompany;
-  const verified = !drift && sameTitle && jd && (panelIds.size===1 || sameCompany && matches.length===1 ||
-    selected && matches.length===1 || changed && matches.length===1 || job.expectedJD && jd===job.expectedJD && matches.length===1);
+  let identityBasis = "";
+  if (!drift && sameTitle && jd) {
+    if (panelIds.size === 1) identityBasis = "panel_id";
+    else if (matches.length === 1) {
+      if (sameCompany) identityBasis = "unique_title_company";
+      else if (selected) identityBasis = "selected_card";
+      else if (changed) identityBasis = "changed_panel";
+      else if (job.expectedJD && jd === job.expectedJD) identityBasis = "matching_description";
+    }
+  }
+  const verified = Boolean(identityBasis);
   const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
   const proof = word(notice,w.proof);
   const sentFailure = word(notice,w.failure);
@@ -197,8 +209,9 @@
     return {clicked:Boolean(el), dialog:dialogs.length};
   }
   if (!verified) return Object.assign(reply,{ready:false});
+  const expandControl = () => all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
   if (op==="expand") {
-    const more = all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
+    const more = expandControl();
     if (more) more.click();
     return {expanded:!!more};
   }
@@ -206,7 +219,7 @@
     const fields = values(s.panel_tags,panel);
     const boss = first(s.panel_boss,panel);
     const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
-    return {ready:true,jobId:job.jobId,source_url:source,job_title:panelTitle,jd_text:jd,full_text:decode(text(panel)),account_name:account,
+    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,full_text:decode(text(panel)),account_name:account,
       salary:rawSalary,salary_decrypted:decode(rawSalary),city:text(first(s.panel_city,panel)) || target.info.city,
       company:panelCompany || target.info.company,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
       degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
