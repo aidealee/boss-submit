@@ -2,13 +2,12 @@
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from storage import RunLocked, clear_lock, lock_info
+from storage import RunLocked, clear_lock, lock_info, work_dir
 
 
 def main():
@@ -23,7 +22,7 @@ def main():
         parser.error("--force 仅能与 --clear 一起使用。")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    directory = Path(args.work_dir or os.environ.get("BOSS_WORK_DIR") or Path.home() / ".boss-submit").expanduser().resolve()
+    directory = work_dir(args.work_dir)
     try:
         data = clear_lock(directory, force=args.force) if args.clear else lock_info(directory)
         payload, code = {"ok": True, "data": data}, 0

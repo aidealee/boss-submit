@@ -18,6 +18,21 @@ def now():
     return datetime.now(CHINA)
 
 
+def work_dir(data_dir=None):
+    value = data_dir or os.environ.get("BOSS_WORK_DIR") or os.environ.get("BOSS_SUBMIT_DATA_DIR")
+    if value:
+        return Path(value).expanduser().resolve()
+    from legacy_history import legacy_serial, legacy_stream
+    cwd = Path.cwd()
+    for name, matches in (
+        ("serial_progress.json", legacy_serial), ("stream_progress.json", legacy_stream),
+        ("user_profile.json", lambda p: isinstance(p, dict) and bool(p.get("target_city") or p.get("city_code")) and "search_keywords" in p),
+    ):
+        if matches(read_json(cwd / name, {})):
+            return cwd
+    return Path.home() / ".boss-submit"
+
+
 def read_json(path, default=None):
     if not path.exists():
         return default
@@ -170,15 +185,89 @@ def _info(path, active, record, residue):
             "supports_stop": marker is not None, "stop_pending": pending, "message": message}
 
 
+def _legacy_lock(path):
+    """Read an upstream exclusive-create lock. A just-created empty file has a live grace period."""
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            try:
+                holder = json.load(stream)
+            except (ValueError, UnicodeError):
+                holder = None
+    except FileNotFoundError:
+        return None
+    holder = holder if isinstance(holder, dict) else {}
+    pid = holder.get("pid")
+    if pid:
+        try:
+            life, birth = _process(int(pid))
+        except (TypeError, ValueError):
+            life, birth = "unknown", None
+        active = life != "gone"
+        if active and os.name == "nt" and birth and holder.get("proc_start"):
+            try:
+                active = abs(birth / 10**7 - 11644473600 - float(holder["proc_start"])) <= 2
+            except (TypeError, ValueError):
+                pass
+    else:
+        active = time.time() - stat.st_mtime < 10
+    info = _info(path, active, holder, True)
+    info.update(supports_stop=False, lock_format="upstream", stop_pending=False)
+    return info, (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+
+
+def _remove_legacy(path, observed):
+    current = _legacy_lock(path)
+    if current and current[1] == observed[1] and not current[0]["active"]:
+        path.unlink(missing_ok=True)
+        return True
+    return False
+
+
+@contextmanager
+def _legacy_lease(directory, payload):
+    path = directory / "run.lock"
+    legacy = dict(payload)
+    birth = payload.get("process_start")
+    legacy["proc_start"] = birth / 10**7 - 11644473600 if birth and os.name == "nt" else None
+    for attempt in range(3):
+        try:
+            stream = path.open("x", encoding="utf-8")
+            break
+        except FileExistsError:
+            observed = _legacy_lock(path)
+            if observed and observed[0]["active"]:
+                raise RunLocked(observed[0])
+            if observed:
+                _remove_legacy(path, observed)
+    else:
+        raise RunLocked(_info(path, True, {}, False))
+    try:
+        with stream:
+            json.dump(legacy, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield
+    finally:
+        observed = _legacy_lock(path)
+        if observed and (observed[0].get("recorded_holder") or {}).get("token") == payload["token"]:
+            path.unlink(missing_ok=True)
+
+
 def lock_info(directory):
     path = Path(directory) / ".run.lock"
     try:
         with path.open("rb", buffering=0) as lock:
             active = _occupied(lock)
             record, residue = _metadata(lock)
-            return _info(path, active, record, residue)
+            native = _info(path, active, record, residue)
     except FileNotFoundError:
-        return _info(path, False, {}, False)
+        native = _info(path, False, {}, False)
+    if not native["active"]:
+        legacy = _legacy_lock(path.with_name("run.lock"))
+        if legacy:
+            return legacy[0]
+    return native
 
 
 class RunLocked(ValueError):
@@ -220,7 +309,8 @@ def exclusive(directory, step="workflow"):
         lock.truncate()
         bound = _CURRENT_REQUEST_FILE.set(marker)
         try:
-            yield payload
+            with _legacy_lease(directory, payload):
+                yield payload
         finally:
             _CURRENT_REQUEST_FILE.reset(bound)
             _remove_request(marker)
@@ -264,21 +354,43 @@ def clear_lock(directory, force=False):
                     return _request_stop(directory, path, info)
                 raise RunLocked(info)
             record, residue = _metadata(lock)
+            legacy = _legacy_lock(path.with_name("run.lock"))
+            if legacy and legacy[0]["active"]:
+                raise RunLocked(legacy[0])
+            removed_legacy = bool(legacy and _remove_legacy(path.with_name("run.lock"), legacy))
             if residue:
                 _remove_request(_request_file(path, record))
                 lock.truncate(1)
-            return dict(_info(path, False, {}, False), cleared=residue, previous_holder=record or None)
+            return dict(_info(path, False, {}, False), cleared=residue or removed_legacy,
+                        previous_holder=record or (legacy[0].get("recorded_holder") if legacy else None))
     except FileNotFoundError:
-        return dict(_info(path, False, {}, False), cleared=False, previous_holder=None)
+        legacy = _legacy_lock(path.with_name("run.lock"))
+        if legacy and legacy[0]["active"]:
+            raise RunLocked(legacy[0])
+        removed = bool(legacy and _remove_legacy(path.with_name("run.lock"), legacy))
+        return dict(_info(path, False, {}, False), cleared=removed,
+                    previous_holder=legacy[0].get("recorded_holder") if legacy else None)
 
 
 class Checkpoint:
     def __init__(self, directory):
-        self.root = directory
-        self.path = directory / "serial_progress.json"
+        from legacy_history import legacy_serial
+        self.root = Path(directory)
+        self.path = self.root / "serial_progress.json"
         self.state = read_json(self.path, {})
+        alternate = self.root / "boss_submit_serial_progress.json"
+        if legacy_serial(self.state) or (not self.path.exists() and alternate.exists()):
+            self.path = alternate
+            self.state = read_json(self.path, {})
         if not isinstance(self.state, dict):
             raise ValueError(f"{self.path} 的运行状态无效。")
+
+    def view_path(self, filename, *, fallback=False):
+        original = self.root / filename
+        if self.path.name == "serial_progress.json":
+            return original
+        alternate = self.root / ("boss_submit_" + filename)
+        return original if fallback and not alternate.exists() else alternate
 
     def save(self):
         s = self.state
@@ -294,7 +406,7 @@ class Checkpoint:
         }
         # The checkpoint is authoritative if the machine stops while writing a view.
         for filename, value in views.items():
-            dest = self.root / filename
+            dest = self.view_path(filename)
             try:
                 up_to_date = dest.exists() and read_json(dest) == value
             except ValueError:

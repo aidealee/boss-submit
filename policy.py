@@ -1,13 +1,15 @@
 """Local screening and WorkBuddy decision contract. Browser and storage are owned by the runner."""
 
+import ast
 import json
 import math
 import os
 import re
+import sys
 import unicodedata
 from calendar import monthrange
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,13 +22,117 @@ class ProfileSetupRequired(ValueError):
     code = "profile_required"
 
 
+def _merge_rules(base, override):
+    merged = dict(base)
+    for key, value in override.items():
+        current = base.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _merge_rules(current, value)
+        elif key not in base or type(value) is type(current):
+            merged[key] = value
+        else:
+            raise ValueError(f"规则字段 {key} 的类型不匹配")
+    return merged
+
+
+def _rule_fields(custom):
+    """Also accept the published nested settings when overlaying the personal rule file."""
+    fields = dict(custom)
+    aliases = {
+        "salary": {"policy": "salary_policy", "policy_text": "salary_instruction",
+                   "forbidden_expressions": "legacy_salary_phrases"},
+        "location": {"whitelist_extra": "location_allow", "markers": "location_markers", "city_names": "cities"},
+        "job_type": {"exclude": "execution_roles"},
+        "prompt": {"version": "prompt_version"},
+    }
+    for group, keys in aliases.items():
+        values = custom.get(group, {})
+        if isinstance(values, dict):
+            for source, dest in keys.items():
+                if source in values:
+                    fields[dest] = values[source]
+    if isinstance(custom.get("evidence"), dict):
+        evidence = dict(custom["evidence"])
+        minima = evidence.get("min_chars", {})
+        if isinstance(minima, int):
+            minima = dict.fromkeys(LABELS, minima)
+        evidence["min_chars"] = {**minima, **evidence.get("min_chars_by_field", {})}
+        if "gate_mode_default" in evidence:
+            evidence["mode"] = evidence["gate_mode_default"]
+        fields["evidence"] = evidence
+    return fields
+
+
 @lru_cache(maxsize=1)
+def _read_rules():
+    with (ROOT / "rule_defaults.json").open(encoding="utf-8-sig") as stream:
+        defaults = json.load(stream)
+    try:
+        with (ROOT / "rules.json").open(encoding="utf-8-sig") as stream:
+            custom = json.load(stream)
+        if not isinstance(custom, dict):
+            raise ValueError("rules.json 须为 JSON 对象")
+        return _merge_rules(defaults, _rule_fields(custom)), ""
+    except (OSError, ValueError, TypeError) as error:
+        return defaults, f"rules.json 无法使用，采用发行版默认规则。{error}"
+
+
 def rules():
-    with (ROOT / "rules.json").open(encoding="utf-8-sig") as source:
-        return json.load(source)
+    return _read_rules()[0]
 
 
-def load_profile(path):
+def rule_status():
+    config, warning = _read_rules()
+    return {"path": str(ROOT / "rules.json"), "loaded": not warning, "error": warning,
+            "version": config["version"]}
+
+
+def startup_selfcheck():
+    critical, warnings = [], []
+    try:
+        config, fallback = _read_rules()
+        if fallback:
+            warnings.append(fallback)
+        if not config.get("version"):
+            warnings.append("规则版本为空。")
+        if not config.get("prompt_version"):
+            warnings.append("提示词版本为空。")
+        prompt = decision_prompt({})
+        if any(word in prompt for word in config["legacy_salary_phrases"]):
+            warnings.append("薪资指令含有旧版下限口径。")
+        if config.get("salary_policy") != "max_basis":
+            warnings.append("薪资指令与区间上限算法不一致。")
+        for field in LABELS:
+            if not isinstance(config["evidence"]["min_chars"].get(field), int):
+                critical.append(f"{field} 缺少取证字数。")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        critical.append(f"无法载入基础规则。{error}")
+    offline = {"eval", "judge_baseline", "replay", "goldset_build"}
+    for path in (*ROOT.glob("*.py"), *(ROOT / "scripts").glob("*.py")):
+        try:
+            nodes = ast.walk(ast.parse(path.read_text(encoding="utf-8-sig")))
+            for node in nodes:
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module or "", *(alias.name for alias in node.names)]
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    owner = node.func.value
+                    if node.func.attr in ("insert", "append", "extend") and isinstance(owner, ast.Attribute) and owner.attr == "path":
+                        if any(isinstance(part, ast.Constant) and isinstance(part.value, str) and
+                               "eval" in re.split(r"[/\\]", part.value) for part in ast.walk(node)):
+                            critical.append(f"{path.name} 将离线目录加入模块路径。")
+                if any(offline.intersection(name.split(".")) for name in names):
+                    critical.append(f"{path.name} 导入了离线评估模块。")
+        except (OSError, SyntaxError, UnicodeError) as error:
+            critical.append(f"{path.name} 无法检查。{error}")
+    if any(offline.intersection(name.split(".")) for name in sys.modules):
+        critical.append("进程中已载入离线评估模块。")
+    return {"ok": not critical, "critical": critical, "warnings": warnings}
+
+
+def load_profile(path, *, require_browser=True):
     path = Path(path)
     if not path.exists():
         template = ROOT / "user_profile.example.json"
@@ -41,7 +147,7 @@ def load_profile(path):
         except FileExistsError:
             pass
         else:
-            raise ProfileSetupRequired(f"首次使用，已建立画像 {path}。请填写 target_city、city_code、search_keywords，"
+            raise ProfileSetupRequired(f"首次使用，已建立画像 {path}。请填写 target_city、city_code，按需设置 search_keywords，"
                                        "并确认 min_salary_k（千元/月，0 表示不限）。保存后运行 --step init。")
     with path.open(encoding="utf-8-sig") as source:
         profile = json.load(source)
@@ -49,19 +155,20 @@ def load_profile(path):
         raise ValueError("用户画像须为 JSON 对象。")
     city = profile.get("target_city")
     code = profile.get("city_code")
-    if not isinstance(city, str) or not city.strip() or not re.fullmatch(r"[0-9]{9}", str(code)):
-        raise ValueError("请填写 target_city 和 BOSS 城市选择器对应的九位 city_code。")
-    profile = dict(profile, target_city=city.strip(), city_code=str(code))
+    city, code = city or "", code or ""
+    if require_browser and (not isinstance(city, str) or (code and not re.fullmatch(r"[0-9]{9}", str(code)))):
+        raise ValueError("target_city 须为城市名称，填写 city_code 时使用 BOSS 城市选择器的九位编码。")
+    profile = dict(profile, target_city=str(city).strip(), city_code=str(code))
     for key in ("search_keywords", "prefer", "avoid", "core_prefer", "generic_prefer",
                 "black_title", "black_industry", "t_exclude", "c_exclude"):
         value = profile.get(key)
-        if value is None and key != "search_keywords":
+        if value is None:
             value = []
         if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
             raise ValueError(f"{key} 须为非空文字组成的数组。")
         profile[key] = list(dict.fromkeys(item.strip() for item in value))
-    if not profile["search_keywords"] or any(not clean_keyword(k, city) for k in profile["search_keywords"]):
-        raise ValueError("search_keywords 至少需要一个实际岗位词。")
+    if any(not clean_keyword(k, city) for k in profile["search_keywords"]):
+        raise ValueError("search_keywords 中每一项须包含实际岗位词。")
     minimum = profile.setdefault("min_salary_k", 0)
     if type(minimum) not in (float, int) or not math.isfinite(minimum) or minimum < 0:
         raise ValueError("min_salary_k 须为不小于零的有限数值。")
@@ -81,9 +188,8 @@ def load_profile(path):
 
 
 _NUMBER = r"\d+(?:\.\d+)?"
-_UNIT = r"(万元?|千元?|[Kk]|元)"
-_RANGE = re.compile(rf"(?P<a>{_NUMBER})\s*(?P<ua>{_UNIT})?\s*(?:-|~|—|–|至|到)\s*(?P<b>{_NUMBER})\s*(?P<ub>{_UNIT})?")
-_AMOUNT = re.compile(rf"(?P<a>{_NUMBER})\s*(?P<ua>{_UNIT})")
+_RANGE = re.compile(rf"({_NUMBER})\s*-\s*({_NUMBER})\s*[Kk千]")
+_AMOUNT = re.compile(rf"({_NUMBER})\s*[Kk千]")
 _SHORT_PAY = re.compile(r"(?:元|块|千|万|K)?\s*(?:[/／每]\s*(?:小时|时|天|日|周|次|单)|(?:小时|日|周|次|时)薪)")
 
 
@@ -93,30 +199,17 @@ def _width(text):
 
 def salary_bounds(salary):
     """Monthly salary in thousands of yuan, or (0, 0) if unknown / paid by another unit."""
-    text = _width(salary).replace(",", "").replace("～", "~")
-    if _SHORT_PAY.search(text) or re.search(r"(?:/|每)\s*年|年薪", text):
-        return 0.0, 0.0
-    match = _RANGE.search(text)
-    if match:
-        a, b = match.group("a", "b")
-        ua, ub = match.group("ua", "ub")
-        if not (ua or ub):
-            return 0.0, 0.0
-        ua, ub = ua or ub, ub or ua
-    else:
-        match = _AMOUNT.search(text)
-        if not match:
-            return 0.0, 0.0
-        a = b = match.group("a")
-        ua = ub = match.group("ua")
-    if "元" in (ua, ub) and not re.search(r"[/每]\s*月|月薪", text):
-        return 0.0, 0.0
-    scale = {"万": 10, "元": .001}
-    lo = float(a) * scale.get(ua[0], 1)
-    hi = float(b) * scale.get(ub[0], 1)
-    if hi < lo:
-        return 0.0, 0.0
-    return lo, hi
+    text = str(salary or "").replace("·", " ").replace("薪", "")
+    interval = _RANGE.search(text)
+    if interval:
+        return tuple(map(float, interval.groups()))
+    amount = _AMOUNT.search(text)
+    value = float(amount[1]) if amount else 0.0
+    return value, value
+
+
+def parse_salary_min_k(salary):
+    return salary_bounds(salary)[0]
 
 
 def parse_salary_max_k(salary):
@@ -124,8 +217,7 @@ def parse_salary_max_k(salary):
 
 
 def _hit(value, words):
-    haystack = _width(value).casefold()
-    return next((w for w in words if w and _width(w).casefold() in haystack), "")
+    return next((word for word in words if word and word in value), "")
 
 
 def _part_time(job, jd=""):
@@ -143,11 +235,10 @@ def _inconsistent_city(title, target):
     candidates = [c for c in r["cities"] if c != target and c not in r["location_allow"]]
     if target and any(marker + target in title for marker in r["location_markers"]):
         return ""
-    for city in candidates:
-        if city not in title:
-            continue
-        if any(re.search(re.escape(marker) + r"[\s:：]*" + re.escape(city), title) for marker in r["location_markers"]):
-            return city
+    for marker in r["location_markers"]:
+        for city in candidates:
+            if any(marker + separator + city in title for separator in ("", ":", "：")):
+                return city
     grouped = re.findall(r"[（(【\[]([^）)】\]]{1,14})[）)】\]]", title)
     for segment in grouped:
         found = _hit(segment, candidates)
@@ -160,25 +251,34 @@ def _result(verdict, rule, observed):
     return {"verdict": verdict, "rule": rule, "reason": f"{rule}（{observed}）"}
 
 
-def rule_screen(job, profile):
+def _anonymous_company(company):
+    label = r"(?:公司|企业|集团)"
+    adjective = r"(?:大型|中型|小型|知名|上市)"
+    if re.fullmatch(r"(?:知名|大型|上市)" + label, company):
+        return True
+    stem = re.match("某{1,2}", company)
+    if not stem:
+        return False
+    rest = company[stem.end():]
+    if re.match(adjective + label, rest):
+        return True
+    return bool(re.fullmatch(r"(?:" + adjective + r"|外资|国有|民营|互联网|连锁)?(?:企业|公司|集团|单位|平台)", rest))
+
+
+def _screen(job, profile):
     r = rules()
-    title, company, salary, industry, city = (_width(job.get(k)).strip() for k in ("title","company","salary","industry","city"))
-    target = profile["target_city"]
+    title, company, salary, industry, city = (str(job.get(k) or "") for k in ("title","company","salary","industry","city"))
+    target = profile.get("target_city") or ""
     def reject(name, detail):
         return _result("REJECT", name, detail)
     def review(name, detail):
         return _result("REVIEW", name, detail)
-    word = _hit(" ".join([title, company, industry]), r["insurance"])
-    if word and profile.get("insurance_forbidden", True):
-        return reject("保险业", word)
-    if profile.get("anon_company_forbidden", True) and re.search(r"^某|^知名.*(?:企业|公司|集团)|某(?:大型|知名|中型|小型|上市|公司|集团|企业)", company):
-        return reject("匿名代招", company)
-    word = _hit(title, r["cooperation"])
-    if word:
-        return reject("合作关系", word)
-    part_time = _part_time(job)
+    internship = "实习" in title
+    part_time = internship and _part_time(job)
+    if not internship and any(unit in salary for unit in r["non_monthly"]):
+        return reject("非月薪", salary)
     if part_time and not profile.get("part_time_policy", {}).get("allowed", True):
-        return reject("非月薪", title + " " + salary)
+        return reject("兼职待核", "画像排除兼职")
     word = _hit(title, r["title_exclude"])
     if word:
         context = _hit(title, r["hospitality_signals"])
@@ -186,7 +286,7 @@ def rule_screen(job, profile):
             return review("餐饮误杀保护", f"{word} / {context}")
         return reject("标题硬排除", word)
     for name, value, words in (
-        ("标题硬排除", title, r["base_title_exclude"] + (profile.get("t_exclude") or [])),
+        ("标题硬排除", title, [w for w in r["base_title_exclude"] if not (internship and w in r["part_time_words"])] + (profile.get("t_exclude") or [])),
         ("画像黑名单", title, profile.get("black_title") or []),
     ):
         word = _hit(value, words)
@@ -201,6 +301,8 @@ def rule_screen(job, profile):
     word = _hit(company, r["agency"] + (profile.get("c_exclude") or []))
     if word:
         return reject("公司硬排除", word)
+    if profile.get("anon_company_forbidden") and _anonymous_company(company):
+        return reject("匿名代招", company)
     word = _hit(industry or f"{company} {title}", profile.get("black_industry") or [])
     if word:
         return reject("行业黑名单", word)
@@ -208,22 +310,22 @@ def rule_screen(job, profile):
         word = _hit(f"{company} {title}", r["education"])
         if word:
             return reject("培训机构排除", word)
-    if city and not _hit(city, [target, *r["location_allow"]]):
+    if target and city and not _hit(city, [target, *r["location_allow"]]):
         return reject("城市不符", city)
     named = _inconsistent_city(title, target)
-    if named:
+    if target and named:
         return reject("城市不符", named)
-    if not city and not _hit(title, [target, "驻外", "海外", *r["location_allow"]]):
+    if target and not city and not _hit(title, ["驻外", "海外", "新加坡", "香港", "澳门", "日本"]):
         return review("地点未取证", "须从详情核实实际工作地点")
     if part_time:
         return review("兼职待核", "核对核心方向、成立时间和雇主背景")
     threshold = profile.get("min_salary_k", 0)
     lo, hi = salary_bounds(salary)
-    if threshold and hi and hi < threshold:
+    if threshold and lo and hi and hi < threshold:
         return reject("薪资门槛", f"{salary} < {threshold:g}K")
     if lo and lo < threshold <= hi:
         return review("薪资可谈", salary)
-    if threshold and not hi:
+    if threshold and salary and not lo:
         return review("面议" if "面议" in salary else "薪资待核", salary or "未写明")
     surface = title + " " + industry
     word = _hit(surface, (profile.get("core_prefer") or []) + r["core_extra"])
@@ -233,16 +335,52 @@ def rule_screen(job, profile):
     return review("泛方向", word) if word else review("无交集", "须结合正文判定")
 
 
+_hits = Counter()
+_verdicts = Counter()
+
+
+def rule_screen(job, profile):
+    result = _screen(job, profile)
+    _hits[result["rule"]] += 1
+    _verdicts[result["verdict"]] += 1
+    return result
+
+
+def card_reject_reason(job, profile):
+    result = rule_screen(job, profile)
+    return result["reason"] if result["verdict"] == "REJECT" else ""
+
+
+def reset_rule_stats():
+    _hits.clear()
+    _verdicts.clear()
+
+
+def get_rule_stats():
+    return _stats(_hits, _verdicts)
+
+
 def rule_statistics(rows):
     rows = list(rows)
     hits = Counter(row.get("rule_name", row.get("rule", "")) for row in rows)
     verdicts = Counter(row.get("rule_verdict", row.get("verdict", "")) for row in rows)
-    names = rules()["rule_names"]
     hits.pop("", None)
     verdicts.pop("", None)
+    return _stats(hits, verdicts)
+
+
+def _stats(hits, verdicts):
+    names = rules()["rule_names"]
     return {"calls": sum(hits.values()), "hits": dict(hits), "verdicts": dict(verdicts), "registry": names,
-            "source": "rules.json@" + rules()["version"], "zero_trigger": [r for r in names if not hits[r]],
+            "source": "builtin-fallback" if _read_rules()[1] else "rules.json@" + rules()["version"], "zero_trigger": [r for r in names if not hits[r]],
             "critical_zero_trigger": [r for r in rules()["critical_rules"] if not hits[r]]}
+
+
+def get_prompt_meta():
+    r = rules()
+    return {"prompt_version": r["prompt_version"], "salary_policy": r["salary_policy"],
+            "salary_policy_text": r["salary_instruction"], "evidence_min_chars": 15,
+            "min_chars_by_field": r["evidence"]["min_chars"], "required_sections": list(LABELS.values())}
 
 
 def decision_prompt(profile):
@@ -257,11 +395,11 @@ def decision_prompt(profile):
         "职能：区分经营岗位与实际执行岗。即使提到投放素材，专职剪辑、摄像、设计、标注、训练、审核仍排除；混合职能按主要职责判断。",
         "薪资：" + r["salary_instruction"] + " 面议或无数字时标 UNKNOWN。min_salary_k=0 代表不设金额下限。兼职按下方三项审核。",
         "方向：根据 domain_description、role_summary、experience、prefer/avoid、core_prefer、generic_prefer、black_title/industry 和 direction_priority 查验业务实质。无领域描述时依据偏好和搜索词。仅有泛词不足以证明匹配。业务、策划、运营、内容、流程提效可与画像对照；排除研发时，纯研发、算法、前后端、测试和运维须拒绝。",
-        "画像排除猎头时，拒绝代招和外包。画像排除大厂时，已上市或人数达 2000 的企业拒绝。关注实际雇主，保险禁令适用于岗位/公司/行业；员工福利五险不代表保险业。",
-        "匿名代招、合伙人、资源入股、自带客户、共创合作等按画像及硬规则审查，拒绝理由写明命中项。公司/标题额外排除词一并核查。",
+        "画像排除猎头时，拒绝代招和外包。画像排除大厂时，已上市或人数达 2000 的企业拒绝。保险禁令检查岗位标题、公司与行业标签，命中以下行业词则拒绝：" + "、".join(r["insurance"]) + "。福利中的五险与保险业务须区分。",
+        "画像排除匿名代招时，核实以某、知名等模糊称呼替代真实名称的雇主。标题或正文出现以下合作招募词时拒绝：" + "、".join(r["cooperation"]) + "。公司/标题额外排除词一并核查，理由写明命中项。",
         "实习岗位可按日等单位报价，按画像的岗位偏好审核。标题或正文的用工性质明确为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
         "四项需要原文证据，去空白规范化后的最短长度 " + json.dumps(mins, ensure_ascii=False) + "。引用整段中连续的一句或片段。没有证据的字段填 UNKNOWN、evidence 为空；reason 写清缺项。拒绝也要引用判负项。",
-        "只有四项全 PASS 才 APPROVE，明确不符合为 REJECT。详情不完整且可能补读时为 NEED_JD；读完仍无法支持通过时 REJECT 并解释缺失的依据。",
+        "只有四项子判定均为 PASS 且各附原文证据，才给出 APPROVE。任何一项判负即 REJECT。详情不完整且可能补读时为 NEED_JD；读完仍无法支持通过时 REJECT 并解释缺失的依据。",
         '输出一份 JSON，包括 decision（APPROVE/REJECT/NEED_JD）、reason、confidence（high/medium/low）、jobId，以及 prompt_version="' + r["prompt_version"] + '"。',
         "sub 结构 " + json.dumps(schema, ensure_ascii=False),
     ])
@@ -272,23 +410,32 @@ _PUNCT = str.maketrans({"。": ".", "、": ",", "“": '"', "”": '"', "‘": "
 
 
 def _normal(value):
-    return "".join(_width(value).translate(_PUNCT).casefold().split())
+    return "".join(_width(value).translate(_PUNCT).lower().split())
+
+
+def decision_metadata(data):
+    enriched = dict(data)
+    for key, value in (("rules_version", rules()["version"]), ("prompt_version", rules()["prompt_version"]),
+                       ("decided_at", datetime.now().isoformat(sep=" ", timespec="seconds"))):
+        if not enriched.get(key):
+            enriched[key] = value
+    return enriched
 
 
 def validate_decision(decision, jd_text, mode=None):
-    r = rules()
-    selected = (mode or os.environ.get("BOSS_DECISION_GATE") or r["evidence"]["mode"]).strip().lower()
+    config = rules()["evidence"]
+    environment = os.environ.get("BOSS_DECISION_GATE", "").strip().lower()
+    selected = (mode or (environment if environment in ("enforce", "shadow") else config["mode"])).lower()
     if selected not in ("shadow", "enforce"):
         raise ValueError("证据审核模式须为 shadow 或 enforce。")
     data = decision if isinstance(decision, dict) else {}
     name = str(data.get("decision", "")).upper()
-    errors, evidence_issues, warnings, report = [], [], [], {}
+    errors, concerns, warnings, report = [], [], [], {}
+    complete = isinstance(decision, dict)
     if name not in ("APPROVE", "REJECT", "NEED_JD"):
         errors.append("未知的决策值。")
-    if not str(data.get("reason", "")).strip():
-        errors.append("请说明本条决定的依据。")
-    if not data.get("prompt_version"):
-        warnings.append("决策没有附提示词版本。")
+    if name == "REJECT" and not str(data.get("reason", "")).strip():
+        errors.append("请说明拒绝的依据。")
     content = _normal(jd_text)
     sub = data.get("sub")
     if not isinstance(sub, dict):
@@ -299,31 +446,34 @@ def validate_decision(decision, jd_text, mode=None):
             if not isinstance(item, dict):
                 if name == "APPROVE":
                     errors.append(f"缺少{label}子判定。")
+                    complete = False
                 continue
             verdict = str(item.get("verdict", "")).upper()
-            if verdict not in ("PASS", "REJECT", "UNKNOWN"):
+            if name == "APPROVE" and verdict not in ("PASS", "REJECT", "UNKNOWN"):
                 errors.append(f"{label}判定值无效。")
-            if name == "APPROVE" and verdict != "PASS":
-                errors.append(f"通过决定与{label}子判定 {verdict} 冲突。")
-            quoted = item.get("evidence", "")
-            normalized = _normal(quoted) if isinstance(quoted, str) else ""
+                complete = False
+            quoted = str(item.get("evidence") or "")
+            normalized = _normal(quoted)
             hit = bool(normalized) and normalized in content
-            length = len(normalized)
-            minimum = r["evidence"]["min_chars"][key]
+            length, minimum = len(normalized), config["min_chars"][key]
             ok = hit and length >= minimum
             report[key] = {"label": label, "verdict": verdict, "evidence_len": length, "hit": hit, "ok": ok}
-            if not ok and (name == "APPROVE" or verdict == "REJECT" or normalized):
-                evidence_issues.append(f"{label}需要至少 {minimum} 字的连续原文，当前 {length} 字，原文命中={hit}。")
-        if name == "REJECT" and not any(item["ok"] for item in report.values()):
-            evidence_issues.append("未提供可追溯的拒绝依据。")
-    if selected == "shadow":
-        warnings.extend(evidence_issues)
-    else:
-        errors.extend(evidence_issues)
-    ok = not errors
-    return {"ok": ok, "mode": selected, "evidence_ok": not evidence_issues and ok,
-            "errors": errors, "warnings": warnings, "forced_decision": None if ok else "REJECT",
-            "sub_report": report, "prompt_version": data.get("prompt_version", "")}
+            if name == "APPROVE":
+                complete = complete and ok
+                if ok and verdict == "REJECT":
+                    concerns.append(f"总体通过与{label}的判负证据相冲突。")
+            if not ok and (name == "APPROVE" or quoted or verdict == "REJECT"):
+                concerns.append(f"{label}需要至少 {minimum} 字的连续原文，当前 {length} 字，原文命中={hit}。")
+        if name == "REJECT" and not any(item["ok"] or item["verdict"] == "REJECT" for item in report.values()):
+            concerns.append("未提供可追溯的拒绝依据。")
+    ok = not errors and (selected == "shadow" or name != "APPROVE" or complete)
+    if selected == "shadow" or ok:
+        warnings.extend(concerns)
+    if selected == "enforce":
+        errors.extend(concerns)
+    return {"ok": ok, "mode": selected, "evidence_ok": complete, "errors": errors, "warnings": warnings,
+            "forced_decision": None if ok else "REJECT", "sub_report": report,
+            "prompt_version": data.get("prompt_version", "")}
 
 
 def _company_old_enough(text, today):
@@ -398,32 +548,12 @@ def _known_background(company, text):
 
 
 def decision_override(job, profile, jd_text, decision):
-    """Check an APPROVE against hard exclusions, including special cases revealed in the JD."""
+    """Keep the local part-time evidence rule when the employment type emerges in the JD."""
     if str(decision.get("decision", "")).upper() != "APPROVE":
         return ""
-    screening = rule_screen(job, profile)
-    if screening["verdict"] == "REJECT":
-        return screening["reason"]
-    title, company, salary = (str(job.get(k) or "") for k in ("title", "company", "salary"))
+    title, company = (str(job.get(k) or "") for k in ("title", "company"))
     body = _width(jd_text)
-    partner = _hit(title + "\n" + body, rules()["cooperation"])
-    if partner:
-        return f"合作关系（{partner}）"
-    if profile.get("prefer_no_headhunter") and re.search(r"猎头(?:代招|职位|岗位)|代招职位|本岗位为外包|外包(?:岗|职位)|委托招聘", body):
-        return "岗位正文载明猎头代招或外包。"
     facts = _employer_facts(job, body, decision)
-    if profile.get("prefer_no_big_company") and (any(_LISTED.search(line) for line in facts.splitlines()) or _large_company(facts, 2000)):
-        return "画像排除已上市或至少 2000 人的企业。"
-    target = profile["target_city"]
-    for marker in ("长期派驻外地", "常驻外地", "长期驻外地"):
-        if marker in body:
-            return f"异地工作地点（{marker}）"
-    for city in rules()["cities"]:
-        if city == target or city not in body or city in rules()["location_allow"]:
-            continue
-        hit = re.search(r"(?:工作(?:地(?:点)?|城市|地址)|上班(?:地点|地址)|派驻|常驻|工作需驻|岗位需驻|驻场地点)\s*[:：为]?\s*" + re.escape(city) + "|" + re.escape(city) + r"(?:上班|驻场)|(?:需|能)接受" + re.escape(city) + "工作", body)
-        if hit:
-            return f"异地工作地点（{hit.group()}）"
     if _part_time(job, body):
         if not profile.get("part_time_policy", {}).get("allowed", True):
             return "画像排除兼职岗位。"
@@ -434,10 +564,6 @@ def decision_override(job, profile, jd_text, decision):
             return "兼职雇主成立满五年的依据不足。"
         if not _known_background(company, facts):
             return "兼职雇主缺少可核实的企业性质、融资或规模信息。"
-    else:
-        _, upper = salary_bounds(salary)
-        if upper and upper < profile.get("min_salary_k", 0):
-            return f"薪资上限 {upper:g}K 未达到画像门槛。"
     return ""
 
 
@@ -520,8 +646,8 @@ def keyword_evaluation(profile, page_state, success_rows, total_delivered=None):
     rows = list(success_rows)
     total = int(total_delivered) if total_delivered is not None else len(rows)
     start = int(page_state.get("page_start_delivered") or 0)
-    page_count = max(0, total - start)
-    page = rows[-page_count:] if page_count else []
+    page = rows[max(start, 0):]
+    page_count = len(page) if rows else max(0, total - start)
     industries = Counter(job.get("industry") or "未知" for job in page)
     words = Counter(word for job in page for word in re.findall(r"[\u4e00-\u9fff]{2,}", job.get("title") or ""))
     city = profile.get("target_city", "")
@@ -531,11 +657,12 @@ def keyword_evaluation(profile, page_state, success_rows, total_delivered=None):
         return list(dict.fromkeys(word for word in cleaned if word and word not in tried))
     predefined = remaining(profile.get("search_keywords", []))
     evolved = remaining(page_state.get("evolved_keywords", []))
-    coverage = _coverage(profile, page_state, list(dict.fromkeys(predefined + evolved)))
+    pool = list(dict.fromkeys(predefined + evolved))
+    coverage = _coverage(profile, page_state, pool)
+    coverage["direction_keyword"] = coverage["next_keyword"]
+    coverage["next_keyword"] = next(iter(pool), None)
     prompt = ""
-    if coverage["needs_direction_groups"]:
-        prompt = "用画像中的方向说明对关键词进行归属标注并保存 direction_groups。只有一个方向时登记一个组；同权方向按用户所述次序登记。"
-    elif not coverage["next_keyword"]:
+    if not coverage["next_keyword"]:
         prompt = "结合本页成功行业、高频标题、画像专门方向和已尝试词，提出尚未尝试且可区分的新职位词并以 add-keyword 登记。没有合理的新词就结束。"
         if coverage["next_direction"]:
             prompt += f"本次应补「{coverage['next_direction']}」方向，先将新词归入该方向组。"

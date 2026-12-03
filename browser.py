@@ -17,7 +17,8 @@ from storage import check_stop_requested
 
 ROOT = Path(__file__).resolve().parent
 CHROME_EXTENSION = "fldmhceldgbpfpkbgopacenieobmligc"
-COMMANDS = {"navigate", "list_tabs", "attach_tab", "evaluate", "close_tab", "finish_browser_work", "mark_tab"}
+COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot",
+            "close_tab", "finish_browser_work", "mark_tab"}
 OPERATIONS = set("inspect cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
 
 
@@ -73,6 +74,9 @@ def load_local_plan():
                     "delivery_wait_seconds","delivery_poll_seconds","max_popup_layers","landing_poll_seconds"):
             if not isinstance(plan["timing"][key], (int,float)) or not 0 < plan["timing"][key] < 86400:
                 raise ValueError("时序参数无效："+key)
+        for key, default in (("read_attempts",3),("check_every_scrolls",2)):
+            if type(plan["timing"].setdefault(key,default)) is not int or not 1 <= plan["timing"][key] <= 10:
+                raise ValueError("次数参数无效："+key)
         if type(plan["timing"]["landing_checks"]) is not int or not 1 <= plan["timing"]["landing_checks"] <= 10:
             raise ValueError("列表落点检查次数无效")
         if not (0 < plan["limits"]["warning"] <= plan["limits"]["fatal"]):
@@ -125,6 +129,7 @@ def _chrome_peer(port):
 class Browser:
     def __init__(self, tab_id=None, session="boss-submit", daemon_url=None, expected_url=None):
         self.tab_id = tab_id
+        self.borrowed_tab = None
         self.expected_user = ""
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
@@ -193,7 +198,10 @@ class Browser:
                     except URLError:
                         time.sleep(.2)
             elif info.get("running"):
-                return self._request("/status", timeout=3)
+                try:
+                    return self._request("/status", timeout=3)
+                except URLError:
+                    continue
         raise BrowserError("bridge_error", "现有的 WebBridge 本地服务未能启动，请查看其状态")
 
     def _check_chrome(self, info):
@@ -223,7 +231,7 @@ class Browser:
         return {key:info.get(key) for key in ("version","extension_version","extension_id","port",
                                                "extension_connected","capabilities","tab_id_arg")}
 
-    def _command(self, action, args=None):
+    def _command(self, action, args=None, *, read_only=False):
         # An already submitted greeting still needs its receipt and durable outcome.
         if not getattr(self, "attempted", False):
             check_stop_requested()
@@ -231,12 +239,22 @@ class Browser:
             raise BrowserError("bridge_error", "未支持的 WebBridge 指令")
         if not self.identified:
             self.check()
-        try:
-            status = self._request("/status", timeout=3)
-            self._check_chrome(status)
-            response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
-        except (OSError, ValueError, subprocess.SubprocessError) as err:
-            raise BrowserError("bridge_error", f"WebBridge {action} 通信中断：{err}") from err
+        attempts = self.timing["read_attempts"] if read_only or action in {"list_tabs","list_browser_tabs","snapshot"} else 1
+        for attempt in range(attempts):
+            try:
+                status = self._request("/status", timeout=3)
+                self._check_chrome(status)
+                response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
+                error = response.get("error") or {}
+                temporary = isinstance(error,dict) and error.get("code") in {"timeout","command_timeout","transport_error"}
+                if not response.get("ok") and temporary and attempt+1 < attempts:
+                    time.sleep(self.timing["panel_poll_seconds"])
+                    continue
+                break
+            except (OSError, ValueError, subprocess.SubprocessError) as err:
+                if attempt+1 == attempts or isinstance(err, HTTPError) and err.code < 500:
+                    raise BrowserError("bridge_error", f"WebBridge {action} 通信中断：{err}") from err
+                time.sleep(self.timing["panel_poll_seconds"])
         if not response.get("ok"):
             issue = response.get("error") or {}
             raise BrowserError("bridge_error", f"{action}：{issue.get('message', issue)}")
@@ -255,7 +273,8 @@ class Browser:
             parameters["expectedUser"] = self.expected_user
         inputs = ",".join(json.dumps(item, ensure_ascii=False) for item in (self.plan, name, parameters))
         code = f"{self.runtime}({inputs})"
-        result = self._command("evaluate", {"tabId":self.tab_id,"code":code}).get("value")
+        result = self._command("evaluate", {"tabId":self.tab_id,"code":code},
+                               read_only=name in {"inspect","cards","detail","inspect_delivery"}).get("value")
         if not isinstance(result, dict):
             raise BrowserError("bridge_error", f"本地指令 {name} 返回格式异常")
         if result.get("error"):
@@ -264,18 +283,22 @@ class Browser:
 
     def _op(self, name, arg=None):
         result = self._observe(name,arg)
-        if not result.get("weak"):
+        if not (result.get("weak") or result.get("quota_notice")):
             return result
-        # A weak response is returned by the page guard before any action occurs.
+        # The page guard returns before any action. A persistent notice is left
+        # open and the only verification before a blocked command is a read.
         time.sleep(self.timing["panel_poll_seconds"])
+        def check_notice(page):
+            if page.get("quota_notice"):
+                raise BrowserError("comm_limit",page["quota_notice"])
+            if page.get("weak"):
+                raise BrowserError("risk_control","平台持续提示："+page["weak"])
         observed = self._observe("inspect",{})
-        if observed.get("weak"):
-            raise BrowserError("risk_control","平台持续提示："+observed["weak"])
+        check_notice(observed)
         if name=="inspect":
             return observed
         result = self._observe(name,arg)
-        if result.get("weak"):
-            raise BrowserError("risk_control","平台反复提示："+result["weak"])
+        check_notice(result)
         return result
 
     def _owned_tab(self, tidy=False):
@@ -284,8 +307,8 @@ class Browser:
         result = self._command("list_tabs")
         tabs = result.get("tabs", [])
         for tab in tabs:
-            if tab.get("tabId") == self.tab_id and tab.get("borrowed") is False:
-                if tidy:
+            if tab.get("tabId") == self.tab_id and (tab.get("borrowed") is False or self.borrowed_tab == self.tab_id):
+                if tidy and self.borrowed_tab is None:
                     self._tidy_extra_tabs(tabs)
                 return tab
         raise BrowserError("stale_page", "原专用标签页已关闭或不再属于本次 WebBridge 会话")
@@ -370,6 +393,52 @@ class Browser:
         self.expected_url = page["target_url"]
         return page
 
+    def attach_current(self):
+        """Borrow the foreground BOSS list, or the only matching list across windows."""
+        tabs = self._command("list_browser_tabs").get("tabs", [])
+        active_boss = [t for t in tabs if t.get("active") and
+                       (urlsplit(t.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin","com"]]
+        candidates = active_boss or [t for t in tabs if self._page_key(t.get("url"))]
+        if len(candidates) != 1:
+            raise BrowserError("stale_page","请将一个 BOSS 职位列表置于 Chrome 前台后重试")
+        tid = candidates[0]["tabId"]
+        result = self._command("attach_tab", {"tabId":tid})
+        if result.get("tabId") != tid:
+            raise BrowserError("stale_page","WebBridge 未能绑定所选职位标签页")
+        self.tab_id = tid
+        self.borrowed_tab = tid
+        return self.resume()
+
+    def diagnostics(self, *, screenshot=None, snapshot=False):
+        self._owned_tab()
+        selected = self._command("attach_tab", {"tabId":self.tab_id})
+        if selected.get("tabId") != self.tab_id:
+            raise BrowserError("stale_page","无法确认待诊断的职位页")
+        result = {}
+        if snapshot:
+            result["snapshot"] = self._command("snapshot",{"tabId":self.tab_id,"format":"aria","max_chars":60000})
+        if screenshot:
+            result["screenshot"] = self._command("screenshot",{"tabId":self.tab_id,"format":"png","path":str(screenshot)})
+        return result
+
+    def check_profile(self, page, profile, *, search=False):
+        user = page["user"].strip()
+        expected = str(profile.get("user_name") or "").strip()
+        if not user:
+            raise BrowserError("auth_fail","职位页没有可核实的登录账号")
+        if (self.expected_user and user != self.expected_user) or (expected and expected not in user and user not in expected):
+            raise BrowserError("account_mismatch","Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
+        self.expected_user = user
+        target = str(profile.get("target_city") or "").strip()
+        code = str(profile.get("city_code") or "")
+        if code and page["city_code"] and code != page["city_code"]:
+            raise BrowserError("account_mismatch","当前页面城市代码与用户画像不一致")
+        text_match = bool(target and target in (page["title"]+" "+page["city"]))
+        page["city_verified"] = bool(text_match or code and code==page["city_code"])
+        if target and ((page["city"] and target not in page["city"]) or (search and not page["city_verified"])):
+            raise BrowserError("account_mismatch","页面未显示画像的目标城市 "+target)
+        return page
+
     def open(self, profile, keyword=None):
         urls = self.plan["urls"]
         if keyword is None:
@@ -400,18 +469,32 @@ class Browser:
                     raise BrowserError("auth_fail", "页面没有可验证的已登录账户信息，请人工确认登录状态")
                 raise BrowserError("selector_broken", "页面未显示职位列表或无结果提示。"+page["diagnostic"][:160])
             time.sleep(self.timing["panel_poll_seconds"])
-        expected_name = self.expected_user or str(profile.get("user_name") or "").strip()
-        if expected_name and expected_name != page["user"].strip():
-            raise BrowserError("account_mismatch", "Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
-        target = str(profile.get("target_city") or "").strip()
-        if page["city_code"] and str(profile.get("city_code") or "") != page["city_code"]:
-            raise BrowserError("account_mismatch", "当前页面城市代码与用户画像不一致")
-        page["city_verified"] = bool(target and target in (page["title"]+" "+page["city"]))
-        if target and (keyword is not None or page["city"]):
-            if not page["city_verified"]:
-                raise BrowserError("account_mismatch", "页面未显示画像的目标城市 "+target)
+        self.check_profile(page, profile, search=keyword is not None)
         self._owned_tab(tidy=True)
         return {**info, **page, "workId":self.work_id}
+
+    def surface(self):
+        self.list_page()
+        return self._op("cards")["jobs"]
+
+    def list_page(self):
+        return self._verified_page(require_cards=True,allow_empty=True)
+
+    def align_card(self, job, *, allow_rebind=True):
+        rows = self.surface()
+        same_id = [row for row in rows if str(row["jobId"]) == str(job["jobId"])]
+        match = next((r for r in same_id if r["page_order"]==job.get("page_order")),None)
+        if match is None and same_id:
+            match = next((r for r in same_id if all(not job.get(k) or r.get(k)==job[k] for k in ("title","company"))),same_id[0])
+        if match is None and allow_rebind:
+            exact = [row for row in rows if job.get("title") and row["title"] == job["title"]
+                     and (not job.get("company") or row.get("company") == job["company"])]
+            match = exact[0] if len(exact)==1 else None
+        wrong_source = job.get("source_url") and (not match or self._page_key(job["source_url"])!=match.get("source_url"))
+        stale_approval = not allow_rebind and match and any(job.get(k) and job[k]!=match.get(k) for k in ("title","company"))
+        if not match or wrong_source or stale_approval:
+            raise BrowserError("stale_job","当前页面未能唯一匹配岗位的 ID、标题、公司和来源")
+        return {**job, **match, "page_index":match["page_order"]+1}
 
     def collect(self, seen_ids, batch_state):
         self._verified_page(require_cards=True,allow_empty=True)
@@ -419,11 +502,13 @@ class Browser:
         seen = set(map(str, seen_ids))
         state = dict(batch_state)
         total = int(state.get("total_scrolls",0))
-        stable = int(state.get("stable",0))
+        stable = 0
         found = {}
         previous = None
         previous_position = None
         scrolls = 0
+        last_sample = int(state.get("total_cards",0))
+        offset = int(state.get("total_extracted",0))
         while True:
             obs = self._op("cards")
             rows = obs["jobs"]
@@ -444,28 +529,43 @@ class Browser:
             for row in rows:
                 if str(row["jobId"]) not in seen:
                     found[row["jobId"]] = row
-            if previous is not None:
-                stable = stable+1 if ids == previous else 0
+            virtual = bool(state.get("virtualized") or obs.get("virtual"))
+            sample_due = scrolls and scrolls % t["check_every_scrolls"] == 0
+            if sample_due:
+                growing = len(ids)>last_sample or (virtual and ids!=previous)
+                stable = 0 if growing else stable+1
+                last_sample = max(last_sample,len(ids))
             reason = (obs["end"] or ("页面明确显示无结果" if obs["empty"] else "") or
                       ("达到单页滚动上限" if total >= t["max_total_scrolls"] else "") or
                       ("连续滚动没有新增" if stable >= t["stable_threshold"] else ""))
             if not rows and not reason:
                 raise BrowserError("selector_broken","页面没有可识别的岗位，也没有无结果提示")
-            if reason or state.get("exhausted") or len(found)>=t["batch_size"] or scrolls>=t["max_scrolls_per_batch"]:
+            new_count = len(found) if virtual else len(rows)-offset
+            if reason or state.get("exhausted") or (sample_due and new_count>=t["batch_size"]) or scrolls>=t["max_scrolls_per_batch"]:
                 break
-            if (state.get("virtualized") or obs.get("virtual")) and any(i not in seen for i in ids):
+            if virtual and any(i not in seen for i in ids):
                 break
             if previous and set(previous).difference(ids) and found:
+                state["virtualized"] = True
                 break
             previous = ids
             previous_position = self._op("scroll")["position"]
             total += 1
             scrolls += 1
-            time.sleep(t["render_wait_seconds"])
-        state.update(total_scrolls=total,stable=stable,exhausted=bool(reason or state.get("exhausted")),
+            time.sleep(t.get("scroll_wait_seconds",1.1))
+            if scrolls % t["check_every_scrolls"] == 0:
+                time.sleep(t["render_wait_seconds"])
+        if state.get("virtualized") or obs.get("virtual"):
+            state["virtualized"] = True
+            new_jobs = list(found.values())
+        else:
+            new_jobs = rows[offset:]
+            if not new_jobs and scrolls and not reason:
+                reason = "本批无新岗位"
+        state.update(total_scrolls=total,stable=stable,sample_count=last_sample,exhausted=bool(reason or state.get("exhausted")),
                      exhaust_reason=reason or state.get("exhaust_reason",""),remaining=obs.get("remaining"),
                      used=obs.get("used"))
-        return {"jobs":rows,"new_jobs":list(found.values()),"state":state}
+        return {"jobs":rows,"new_jobs":new_jobs,"state":state}
 
     def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
@@ -526,15 +626,15 @@ class Browser:
             summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
         return summary
 
-    def deliver(self, job, jd):
+    def deliver(self, job, jd, *, before_contact=None):
         self.attempted = False
         try:
-            return self._deliver(job, jd)
+            return self._deliver(job, jd, before_contact)
         except BrowserError as err:
             err.attempted = self.attempted
             raise
 
-    def _deliver(self, job, jd):
+    def _deliver(self, job, jd, before_contact=None):
         self._verified_page(require_cards=True)
         if not jd.get("jd_text") or str(job["jobId"]) != str(jd.get("jobId")):
             raise BrowserError("stale_job","投递决策与已读岗位详情不对应")
@@ -556,6 +656,8 @@ class Browser:
             start = self._op("inspect_delivery",arg)
         if start.get("proof"):
             raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
+        if before_contact:
+            before_contact()
         self.attempted = True
         try:
             action = self._op("begin",arg)
@@ -569,39 +671,53 @@ class Browser:
             self.attempted = False
             raise BrowserError("stale_job","点击前的岗位身份核验未通过")
         sent = False
+        clicked_send = False
         deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
         while True:
-            outcome = self._op("inspect_delivery",arg)
+            try:
+                outcome = self._op("inspect_delivery",arg)
+            except BrowserError as exc:
+                if clicked_send and exc.code=="stale_job":
+                    outcome = {"remaining":None,"used":None}
+                    break
+                raise
             if outcome.get("failure"):
                 return {"status":"failed","detail":outcome["failure"]}
             if outcome.get("unavailable"):
                 return {"status":"skip","detail":outcome["unavailable"]}
+            if not outcome.get("verified") and clicked_send:
+                break
             if not outcome.get("verified"):
                 return {"status":"unknown","detail":"点击后岗位面板变化，无法归属送达证据"}
             evidence = outcome.get("snippet")
             if outcome["button"] in self.plan["words"]["contacted"]:
                 evidence = evidence or "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
-            if outcome.get("stay"):
-                evidence = evidence or "当前岗位出现送达确认框“留在此页”"
-                self._op("stay",arg)
+            if outcome.get("stay") and self._op("stay",arg).get("clicked"):
+                evidence = evidence or "已点击当前岗位送达确认框的“留在此页”"
             if evidence:
                 if outcome["dialog"] and not outcome["stay"]:
                     self._op("dismiss",arg)
                 return {"status":"success","detail":evidence,"evidence":evidence,
                         "remaining":outcome["remaining"],"used":outcome["used"]}
             if outcome["draft"] and not sent:
-                sent = bool(self._op("send",arg).get("clicked"))
+                submit = self._op("send",arg)
+                sent = bool(submit.get("clicked"))
+                clicked_send = sent and bool(submit.get("explicit_send"))
                 if sent:
                     deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
             if time.monotonic()>=deadline:
                 break
             time.sleep(self.timing["delivery_poll_seconds"])
+        if clicked_send:
+            evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"
+            return {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",
+                    "remaining":outcome["remaining"],"used":outcome["used"]}
         return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系"}
 
     def finish(self, work_id=None, handoff=False):
         if not self.identified:
             self.check()
-        if not self.lifecycle or not self.tab_id:
+        if not self.lifecycle or not self.tab_id or self.borrowed_tab == self.tab_id:
             return {"success":True,"closed":0,"retained":bool(self.tab_id)}
         self._owned_tab()
         if handoff:

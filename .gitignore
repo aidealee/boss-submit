@@ -3,6 +3,9 @@
 user_profile.json
 serial_progress.json
 stream_progress.json
+boss_submit_*.json
+batch_delivery_*.json
+recommend_progress.json
 surface_cache.json
 page_state.json
 page_window.json
@@ -16,6 +19,7 @@ failed_archive_*.json
 *.jsonl
 投递汇总.html
 .run.lock
+run.lock
 .run.stop.*
 
 # Local environments and installation artifacts

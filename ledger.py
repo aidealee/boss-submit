@@ -11,11 +11,12 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from storage import CHINA, now as local_now, read_json, write_json
+from legacy_history import legacy_stream, read_history
+from storage import CHINA, Checkpoint, now as local_now, read_json, write_json
 
 
 # A later dedup rejection has no bearing on whether a prior contact went through.
-STATUS_ORDER = ("rejected", "skipped", "failed", "unknown", "success")
+STATUS_ORDER = ("unknown", "rejected", "skipped", "failed", "success")
 CARD_FIELDS = ("title", "salary", "company", "industry", "city")
 
 TERMINAL_FAILURE_TEXT = (
@@ -28,7 +29,10 @@ TRANSIENT_FAILURE_TEXT = ("标签页", "tab", "webbridge", "落点", "选择器"
 
 def terminal_failure(row):
     """Classify a confirmed failure using its delivery response, ahead of the AI rationale."""
-    text = str(row.get("detail") or row.get("deliver_detail") or row.get("reason") or "").lower()
+    if row.get("legacy_source"):
+        text = " ".join(str(row.get(field) or "") for field in ("detail", "deliver_detail", "reason", "deliver_status")).lower()
+    else:
+        text = str(row.get("detail") or row.get("deliver_detail") or row.get("reason") or "").lower()
     # Older reviews copied fields from the unknown record, including its
     # provisional stop code. Classify the reviewed outcome from the new evidence.
     if not row.get("manual_review") and row.get("outcome_code") in {"comm_limit", "daily_limit"}:
@@ -96,8 +100,8 @@ def _group(records):
             current = best[key] = dict(row)
         else:
             previous = row
-        for field in CARD_FIELDS:
-            if not current.get(field) and previous.get(field):
+        for field in (*CARD_FIELDS, "index", "page_order", "decision", "reason", "detail"):
+            if current.get(field) in ("", None) and previous.get(field) not in ("", None):
                 current[field] = previous[field]
     return list(best.values())
 
@@ -131,7 +135,59 @@ class Ledger:
                 CREATE INDEX IF NOT EXISTS job_outcomes ON records(job_id, outcome);
                 CREATE INDEX IF NOT EXISTS day_outcomes ON records(day, outcome, job_id);
                 CREATE INDEX IF NOT EXISTS session_jobs ON records(session_id, job_id);
+                CREATE TABLE IF NOT EXISTS legacy_receipts (operation_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS history_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+        self._import_history(self.directory)
+
+    def _import_history(self, source, *, required=False, allow_export=False):
+        self._require_writer()
+        rows, session, stream, serial = read_history(source, allow_export=allow_export)
+        if required and not (stream or serial):
+            raise ValueError("未找到可导入的原版 stream_progress.json 或 serial_progress.json。")
+        inserted = 0
+        if rows or serial:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                for row in rows:
+                    op = row["operation_id"]
+                    claim = db.execute("INSERT OR IGNORE INTO legacy_receipts VALUES(?)", (op,))
+                    if not claim.rowcount:
+                        continue
+                    db.execute("INSERT INTO records VALUES(?,?,?,?,?,?)", (
+                        op, row["jobId"], row["session_id"], row["date"], row["status"],
+                        json.dumps(row, ensure_ascii=False, allow_nan=False),
+                    ))
+                    inserted += 1
+                if serial:
+                    db.execute("INSERT INTO history_meta VALUES('serial_session',?) "
+                               "ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+                               (session,))
+        return {"inserted": inserted, "already_imported": len(rows) - inserted,
+                "stream": stream, "serial": serial, "session_id": session}
+
+    def import_history(self, source_dir):
+        return self._import_history(Path(source_dir), required=True)
+
+    def _snapshot(self):
+        rows, session, receipts = [], "", set()
+        if self.database.exists():
+            with closing(self._connect()) as db:
+                db.execute("BEGIN")
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "records" in tables:
+                    rows = [json.loads(r[0]) for r in db.execute("SELECT payload FROM records ORDER BY rowid")]
+                if "history_meta" in tables:
+                    current = db.execute("SELECT value FROM history_meta WHERE name='serial_session'").fetchone()
+                    session = current[0] if current else ""
+                if self.readonly and "legacy_receipts" in tables:
+                    receipts = {r[0] for r in db.execute("SELECT operation_id FROM legacy_receipts")}
+        if self.readonly:
+            foreign, new_session, _, has_serial = read_history(self.directory)
+            rows.extend(r for r in foreign if r["operation_id"] not in receipts)
+            if has_serial:
+                session = new_session
+        return rows, session
 
     def _connect(self):
         if self.readonly:
@@ -158,24 +214,25 @@ class Ledger:
             raise ValueError("岗位表层缓存结构异常，请检查 " + str(self.cache_path))
         return rows
 
+    def stream_path(self):
+        path = self.directory / "stream_progress.json"
+        alternate = self.directory / "boss_submit_stream_progress.json"
+        if legacy_stream(read_json(path, {})) or (not path.exists() and alternate.exists()):
+            return alternate
+        return path
+
     def cache_surface(self, jobs, reset=False):
         self._require_writer()
         rows = [] if reset else self.surface()
-        indexed = {_job_id(row): row for row in rows}
         for raw in jobs:
             key = _job_id(raw)
             if not key:
                 continue
-            row = indexed.get(key)
-            if row is None:
-                row = {"jobId": key, "page_order": len(rows)}
-                rows.append(row)
-                indexed[key] = row
-            for field, value in raw.items():
-                if field not in {"jobId", "job_id", "page_order"} and value not in ("", None):
-                    row[field] = value
+            row = dict(raw, jobId=key)
+            row.setdefault("page_order", len(rows))
             for field in CARD_FIELDS:
                 row.setdefault(field, "")
+            rows.append(row)
         write_json(self.cache_path, rows)
         return rows
 
@@ -198,11 +255,14 @@ class Ledger:
         return json.loads(found[0][0]) if found else None
 
     def seen(self, job_id, include_retryable_failed=False):
-        records = self._read(
-            "SELECT payload FROM records WHERE job_id=? AND outcome IN ('success','failed','skipped','unknown')",
-            (str(job_id),),
-        )
-        for row in _current_outcomes([json.loads(raw[0]) for raw in records]):
+        if self.readonly:
+            records = [r for r in self._snapshot()[0] if r["jobId"] == str(job_id) and r["status"] != "rejected"]
+        else:
+            records = [json.loads(raw[0]) for raw in self._read(
+                "SELECT payload FROM records WHERE job_id=? AND outcome IN ('success','failed','skipped','unknown')",
+                (str(job_id),),
+            )]
+        for row in _current_outcomes(records):
             outcome = row["status"]
             if outcome in {"success", "unknown"} or (include_retryable_failed and outcome == "failed"):
                 return True
@@ -213,22 +273,24 @@ class Ledger:
     def reset_failed(self, include_terminal=False):
         """Archive selected failed attempts before removing them from the active ledger."""
         self._require_writer()
-        checkpoint = read_json(self.directory / "serial_progress.json", {})
+        checkpoint = Checkpoint(self.directory).state
         if checkpoint.get("inflight"):
             raise ValueError("有一次已登记的沟通尚未核对，处理后才能归档失败记录。")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             selected = []
+            failed_snapshot = []
             kept = 0
             for (payload,) in db.execute("SELECT payload FROM records WHERE outcome='failed' ORDER BY rowid"):
                 row = json.loads(payload)
+                failed_snapshot.append(row)
                 if not include_terminal and terminal_failure(row):
                     kept += 1
                     continue
                 selected.append(row)
             operations = [row["operation_id"] for row in selected]
             archive = None
-            if selected:
+            if failed_snapshot:
                 targets = {target for row in selected if (target := _review_target(row)) is not None}
                 originals = []
                 for op, jid, sid in sorted(targets):
@@ -244,6 +306,9 @@ class Ledger:
                 write_json(archive, {
                     "archived_at": now.isoformat(), "include_terminal": bool(include_terminal), "records": selected,
                     "reviewed_unknowns": originals,
+                    "stream_failed": [r["legacy_record"] for r in failed_snapshot if r.get("legacy_source") == "failed"]
+                                     + [r for r in _group(failed_snapshot) if not r.get("legacy_source")],
+                    "serial_results": [r.get("legacy_record", r) for r in selected if r.get("legacy_source") in (None, "serial")],
                 })
                 db.executemany("DELETE FROM records WHERE operation_id=? AND outcome='failed'",
                                ((item,) for item in operations))
@@ -293,35 +358,129 @@ class Ledger:
             raise ValueError("这条操作编号已绑定到其他岗位或会话")
         return stored
 
+    def finalize_attempt(self, operation_id, status, *, detail="", evidence=None, **extra):
+        """Atomically settle precisely the durable intent created before a browser click."""
+        self._require_writer()
+        if status not in STATUS_ORDER:
+            raise ValueError("无效的投递回执状态")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            item = db.execute("SELECT payload FROM records WHERE operation_id=?", (operation_id,)).fetchone()
+            if not item:
+                raise ValueError("找不到该操作的投递意图")
+            row = json.loads(item[0])
+            reviewed = db.execute("SELECT payload FROM records WHERE operation_id=?", (operation_id + "/review",)).fetchone()
+            if reviewed or row.get("legacy_source"):
+                raise ValueError("该意图已由本人核对，或是只读的历史观察。")
+            if not row.get("pending_receipt"):
+                if row.get("receipt_settled") and row["status"] == status:
+                    return row
+                raise ValueError("该操作没有可结算的待核对投递意图")
+            if row["status"] != "unknown":
+                raise ValueError("该操作的投递意图状态异常")
+            immutable = {"jobId", "session_id", "operation_id", "date", "attempted_at", "timestamp",
+                         "pending_receipt", "receipt_settled", "intent", "manual_review", "status"}
+            if immutable.intersection(extra):
+                raise ValueError("回执不能覆盖意图标识或时间")
+            row["intent"] = {field: row.get(field) for field in ("timestamp", "detail", "evidence", "outcome_code")}
+            row.update(extra)
+            row.update(status=status, detail=detail, evidence=evidence, pending_receipt=False, receipt_settled=True,
+                       timestamp=local_now().isoformat(timespec="seconds"))
+            db.execute("UPDATE records SET outcome=?, payload=? WHERE operation_id=?",
+                       (status, json.dumps(row, ensure_ascii=False, allow_nan=False), operation_id))
+            return row
+
+    def review_attempt(self, operation_id, outcome, reason):
+        """Preserve the unresolved observation and attach its verified resolution as a new event."""
+        self._require_writer()
+        if outcome not in {"success", "failed"} or not str(reason or "").strip():
+            raise ValueError("人工核对需要 success 或 failed 及本人核对的依据。")
+        review_op = operation_id + "/review"
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            item = db.execute("SELECT payload FROM records WHERE operation_id=? AND outcome='unknown'",
+                              (operation_id,)).fetchone()
+            if not item:
+                raise ValueError("该操作没有待人工核对的结果。")
+            original = json.loads(item[0])
+            previous = db.execute("SELECT payload FROM records WHERE operation_id=?", (review_op,)).fetchone()
+            if previous:
+                row = json.loads(previous[0])
+                if row["status"] != outcome or not row.get("manual_review"):
+                    raise ValueError("此操作已登记了另一份核对结果。")
+                return row
+            row = dict(original, operation_id=review_op, status=outcome, detail=str(reason).strip(),
+                       manual_review=True, pending_receipt=False, timestamp=local_now().isoformat(timespec="seconds"),
+                       receipt={"manual": True}, reviewed_operation=operation_id)
+            for prior_only in ("legacy_source", "legacy_record", "outcome_code", "evidence_kind"):
+                row.pop(prior_only, None)
+            db.execute("INSERT INTO records VALUES(?,?,?,?,?,?)", (
+                review_op, row["jobId"], row["session_id"], row["date"], outcome,
+                json.dumps(row, ensure_ascii=False, allow_nan=False),
+            ))
+            return row
+
+    def cumulative_success(self):
+        if self.readonly:
+            return self.stats(include_audit=False)["cumulative"]["success"]
+        rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE outcome='success'")
+        return rows[0][0] if rows else 0
+
     def today_success(self):
+        if self.readonly:
+            return self.stats(include_audit=False)["today"]["success"]
         day = local_now().date().isoformat()
         rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE day=? AND outcome='success'", (day,))
         return rows[0][0] if rows else 0
 
-    def stats(self, session_id="", *, include_audit=None):
+    def stats(self, session_id="", *, include_audit=None, surface_patch=True):
         now = local_now()
         day = now.date().isoformat()
-        history = [json.loads(raw[0]) for raw in self._read("SELECT payload FROM records ORDER BY rowid")]
+        history, legacy_session = self._snapshot()
+        session_id = session_id or legacy_session
         rows = _current_outcomes(history)
         selected = [row for row in rows if row["session_id"] == session_id]
         daily = [row for row in rows if row["date"] == day]
         merged = _group(rows)
-        current = _group(selected)
-        cache = {_job_id(job): job for job in self.surface()}
-        statuses = {}
+        membership = {r["jobId"] for r in selected}
+        current = [r for r in merged if r["jobId"] in membership]
+        cache = {_job_id(job): job for job in self.surface()} if surface_patch else {}
+        strongest = {}
+        conflicts = 0
+        stream_ids = set()
+        serial_ids = set()
         for row in rows:
-            statuses.setdefault(row["jobId"], set()).add(row["status"])
+            key = row["jobId"]
+            if row.get("legacy_source") in {"delivered", "failed"}:
+                stream_ids.add(key)
+            elif row.get("legacy_source") == "serial":
+                serial_ids.add(key)
+            earlier = strongest.get(key)
+            if earlier and earlier != row["status"] and row.get("legacy_source") not in {"delivered", "failed"}:
+                conflicts += 1
+            if not earlier or STATUS_ORDER.index(row["status"]) > STATUS_ORDER.index(earlier):
+                strongest[key] = row["status"]
         for row in merged:
-            fallback = cache.get(row["jobId"], {})
+            key = row["jobId"]
+            row["source"] = ("serial+stream" if key in serial_ids and key in stream_ids else
+                             "stream" if key in stream_ids else "serial" if key in serial_ids else "ledger")
+            fallback = cache.get(key) or (row.get("legacy_surface") if surface_patch else {}) or {}
             for field in CARD_FIELDS:
                 if not row.get(field):
                     row[field] = fallback.get(field, "")
         by_status = {status: [] for status in STATUS_ORDER}
         for row in merged:
             by_status[row["status"]].append(row)
-        by_status["success"].sort(key=lambda row: row.get("attempted_at") or row["timestamp"])
+        def success_order(row):
+            try:
+                order = int(row.get("index") or 0)
+            except (KeyError, ValueError, TypeError):
+                order = 0
+            return order, row.get("attempted_at") or row["timestamp"]
+        by_status["success"].sort(key=success_order)
         industries = Counter(row.get("industry") or "未知" for row in by_status["success"])
-        rejected = [row for row in current if row["status"] == "rejected"]
+        decisions = _group(selected)
+        rejected = [row for row in decisions if row["status"] == "rejected"]
         rule_count = sum(
             bool(row.get("rule_reject") or row.get("decision_source") == "rule"
                  or str(row.get("reason") or "").startswith(("规则", "重复", "索引漂移")))
@@ -330,6 +489,8 @@ class Ledger:
         terminal_ids = {r["jobId"] for r in rows if r["status"] == "failed" and terminal_failure(r)}
         for failure in by_status["failed"]:
             failure["failure_class"] = "terminal" if failure["jobId"] in terminal_ids else "retryable"
+        native_receipts = {r["jobId"] for r in rows if not r.get("legacy_source") and r["status"] in {"success", "failed"}}
+        legacy_stream_count = sum(r.get("legacy_source") in {"delivered", "failed"} for r in history)
         result = {
             "date": day, "generated_at": now.isoformat(timespec="seconds"),
             "session_id": session_id, "session_available": bool(selected),
@@ -339,13 +500,16 @@ class Ledger:
             "unresolved_attempts": [row for row in rows if row["status"] == "unknown"],
             "industries": dict(industries.most_common()),
             "sources": {"records_raw": len(history), "session_raw": sum(r["session_id"] == session_id for r in history),
-                        "dedup_total": len(merged)},
+                        "dedup_total": len(merged),
+                        "stream_raw": legacy_stream_count + len(native_receipts - stream_ids),
+                        "serial_raw": len(selected),
+                        "stream_only": len((native_receipts | stream_ids) - membership)},
             "session_decisions": {
-                "approved": sum(row.get("decision") == "APPROVE" for row in current),
+                "approved": sum(row.get("decision") == "APPROVE" for row in decisions),
                 "rule_rejected": rule_count, "semantic_rejected": len(rejected) - rule_count,
             },
             "latest_session_records": selected[-5:],
-            "conflicts": sum(len(options) > 1 for options in statuses.values()),
+            "conflicts": conflicts,
         }
         if include_audit is None:
             include_audit = self.readonly
@@ -357,22 +521,31 @@ class Ledger:
                 result["audit"] = {"error": str(exc)}
         return result
 
-    def write_unified(self, session_id=""):
+    def write_unified(self, session_id="", *, stream=True):
         self._require_writer()
         result = self.stats(session_id, include_audit=True)
         write_json(self.directory / "delivery_unified.json", result)
-        stream = {"generated_at": result["generated_at"]}
+        if not stream:
+            return result
+        stream = {"producer": "boss-submit", "generated_at": result["generated_at"]}
         for bucket, code in (("delivered", "success"), ("failed", "fail"), ("skipped", "skipped"),
                              ("rejected", "rejected"), ("unknown", "unknown")):
             entries = []
-            for row in result[bucket]:
+            for row in (result["unresolved_attempts"] if bucket == "unknown" else result[bucket]):
                 item = {field: row.get(field, "") for field in ("jobId", *CARD_FIELDS)}
                 item.update(result=code, date=row["date"], operation_id=row["operation_id"])
+                receipt = row.get("receipt") or {}
+                kind = (receipt.get("evidence_kind") if isinstance(receipt, dict) else None) or row.get("evidence_kind")
+                if kind:
+                    item["evidence_kind"] = kind
+                for field in ("index", "attempted_at", "detail"):
+                    if row.get(field) is not None:
+                        item[field] = row[field]
                 if code != "success":
                     item["reason"] = row.get("detail") or row.get("reason") or ""
                 if code == "fail":
                     item["failure_class"] = row["failure_class"]
                 entries.append(item)
             stream[bucket] = entries
-        write_json(self.directory / "stream_progress.json", stream)
+        write_json(self.stream_path(), stream)
         return result

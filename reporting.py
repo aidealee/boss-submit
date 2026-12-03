@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import tempfile
 from html import escape
 from pathlib import Path
 
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
-from storage import exclusive, read_json
+from storage import Checkpoint, RunLocked, exclusive, work_dir
 
 
 LABELS = {
@@ -61,11 +63,23 @@ def _metric(value, label):
     return f'<div class="metric"><b>{_text(value)}</b>{_text(label)}</div>'
 
 
+def _receipt_kind(row):
+    receipt = row.get("receipt") or {}
+    return (receipt.get("evidence_kind") if isinstance(receipt, dict) else None) or row.get("evidence_kind")
+
+
 def _note(row):
     reason = row.get("reason") or ""
     detail = row.get("detail") or ""
     evidence = row.get("evidence") or {}
     parts = []
+    kind = _receipt_kind(row)
+    if kind == "send_button":
+        parts.append('<p>回执类型 send_button。页面记录了发送按钮点击，未观察到独立的送达确认。</p>')
+    elif kind:
+        parts.append(f'<p>回执类型 {_text(kind)}</p>')
+    if row["status"] == "unknown":
+        parts.append(f'<p>人工核对所需的岗位 ID 为 {_text(row["jobId"])}，操作 ID 为 {_text(row["operation_id"])}。</p>')
     if row.get("failure_class") == "terminal":
         parts.append('<p>终止态失败，后续自动跳过。</p>')
     elif row.get("failure_class") == "retryable":
@@ -75,7 +89,7 @@ def _note(row):
     if detail and detail != reason:
         parts.append(f"<p>{_text(detail)}</p>")
     for title, value in (("四项判定", row.get("sub_verdicts") or row.get("sub")),
-                         ("岗位原文依据", evidence)):
+                         ("岗位原文依据" if isinstance(evidence, dict) else "页面回执", evidence)):
         if value:
             rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
             parts.append(f"<details><summary>{title}</summary><pre>{_text(rendered)}</pre></details>")
@@ -90,7 +104,7 @@ def _jobs(title, rows, *, empty=False, fold=False):
             ("序号", "岗位 / 公司", "薪资", "行业", "结果", "判定与回执"),
             ((str(i), f'<b>{_text(r.get("title") or r["jobId"])}</b><br>{_text(r.get("company"))}',
               _text(r.get("salary")), _text(r.get("industry") or "未知"),
-              f'{_text(LABELS[r["status"]])}<br><small>{_text(r["date"])}</small>', _note(r))
+              f'{_text("按点击计入成功" if _receipt_kind(r) == "send_button" else LABELS[r["status"]])}<br><small>{_text(r["date"])}</small>', _note(r))
              for i, r in enumerate(rows, 1)),
         )
     else:
@@ -202,10 +216,27 @@ def _directions(state):
     return "".join(content)
 
 
-def write_report(data_dir, session_id="", *, target=None, state=None, plan_version=""):
+def write_report(data_dir, session_id="", *, target=None, state=None, plan_version="", output=None, progress=None):
     root = Path(data_dir)
-    stats = Ledger(root).write_unified(session_id)
-    state = state or {}
+    path = Path(output) if output is not None else root / "投递汇总.html"
+    if progress is not None:
+        source = Path(progress).expanduser().resolve()
+        if not source.is_file():
+            raise ValueError(f"找不到进度文件 {source}")
+        if source == path.resolve():
+            raise ValueError("汇报输出路径与输入的进度文件相同。")
+        with tempfile.TemporaryDirectory(prefix="boss-submit-report-") as tmp:
+            ledger = Ledger(tmp)
+            imported = ledger._import_history(source, required=True, allow_export=True)
+            stats = ledger.stats(session_id or imported["session_id"], include_audit=False)
+        from insights import audit_summary
+        stats["audit"] = audit_summary(source.parent)
+        if state is None:
+            state = Checkpoint(source.parent).state
+    else:
+        if state is None:
+            state = Checkpoint(root).state
+        stats = Ledger(root).write_unified(session_id or state.get("session_id", ""))
     target = target if target is not None else state.get("daily_target")
     total, today = stats["cumulative"], stats["today"]
     rows = []
@@ -215,13 +246,26 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
     metrics = "".join([
         _metric(total["success"], "累计成功投递"), _metric(total["failed"], "累计投递失败"),
         _metric(len(stats["industries"]), "已投递行业分组"),
-        _metric(today["success"] if target is None else f'{today["success"]} / {target}', "今日已投 / 目标" if target is not None else "今日已投"),
+        _metric(f'{total["success"]} / {target}', "累计成功 / 本轮目标") if target is not None
+        else _metric(today["success"], "今日已投"),
     ])
     split = stats["session_decisions"]
     paragraph = (f'本次会话通过 {split["approved"]} 个岗位，规则排除 {split["rule_rejected"]} 个，'
                  f'语义判定排除 {split["semantic_rejected"]} 个。')
     if stats["conflicts"]:
-        paragraph += f' 有 {stats["conflicts"]} 个岗位存在多种状态，累计统计采用优先级最高的结果。'
+        paragraph += f' 有 {stats["conflicts"]} 次状态与同岗位既有记录不同，累计统计采用优先级最高的结果。'
+    clicks = sum(_receipt_kind(row) == "send_button" for row in stats["delivered"])
+    if clicks:
+        paragraph += f' 累计成功数中有 {clicks} 份按发送按钮点击计入，未观察到独立的送达确认。'
+    outstanding = list(stats["unresolved_attempts"])
+    intent = state.get("inflight") or {}
+    if intent.get("operation_id") and all(r["operation_id"] != intent["operation_id"] for r in outstanding):
+        stored = Ledger(source.parent if progress is not None else root, readonly=True).get_operation(intent["operation_id"])
+        if stored is None:
+            job = next((j for j in state.get("queue", []) if j["jobId"] == intent["jobId"]), {})
+            outstanding.append(dict(job, **{"jobId": intent["jobId"], "operation_id": intent["operation_id"],
+                                    "date": str(intent.get("started_at") or "")[:10], "status": "unknown",
+                                    "detail": "运行断点保存了发送意图，等待本人核对。"}))
     industry_detail = ""
     if stats["industries"]:
         items = "、".join(f"{_text(name)}（{count}）" for name, count in stats["industries"].items())
@@ -237,26 +281,51 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
         _status(state, plan_version), _directions(state), _audit(stats["audit"]),
         _jobs("成功投递明细", stats["delivered"], empty=True),
         _jobs("失败记录", stats["failed"]),
-        _jobs("结果待确认", stats["unknown"]),
+        _jobs("结果待确认的操作", outstanding),
         _jobs("排除的岗位", stats["rejected"], fold=True),
         _jobs("跳过的岗位", stats["skipped"], fold=True),
         '</main></body></html>',
     ])
-    path = root / "投递汇总.html"
     atomic_text(path, html)
     return path
 
 
-if __name__ == "__main__":
+def refresh_report_on_exit(data_dir):
+    root = Path(data_dir)
+    path = root / "投递汇总.html"
+    try:
+        timestamps = [p.stat().st_mtime_ns for name in (
+            "job_records.sqlite3", "job_records.sqlite3-wal", "serial_progress.json",
+            "boss_submit_serial_progress.json", "stream_progress.json", "rule_audit.jsonl", "decision_audit.jsonl",
+        ) if (p := root / name).is_file()]
+        if not timestamps or (path.is_file() and path.stat().st_mtime_ns >= max(timestamps)):
+            return
+        with exclusive(root, "exit-report"):
+            counts = Ledger(root, readonly=True).stats(include_audit=False)["cumulative"]
+            if counts["success"] or counts["failed"]:
+                write_report(root)
+    except RunLocked:
+        return
+    except (ValueError, OSError) as exc:
+        print(f"退出时未能更新投递汇报：{exc}", file=sys.stderr)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description="从本地账本生成离线投递汇报")
-    parser.add_argument("--data-dir", type=Path, required=True, help="boss-submit 运行数据目录")
+    parser.add_argument("--data-dir", "--work-dir", type=Path, help="boss-submit 运行数据目录")
+    parser.add_argument("--progress", type=Path, help="指定原版或导出的进度 JSON 文件")
+    parser.add_argument("--output", type=Path, help="汇报 HTML 输出路径")
     parser.add_argument("--session-id", help="要显示的会话，默认读取当前进度")
     parser.add_argument("--target", type=int, help="每日目标份数")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    root = work_dir(args.data_dir or (args.progress.parent if args.progress else None))
     try:
-        with exclusive(args.data_dir):
-            checkpoint = read_json(args.data_dir / "serial_progress.json", {})
-            session = args.session_id or checkpoint.get("session_id", "")
-            print(write_report(args.data_dir, session, target=args.target, state=checkpoint))
+        with exclusive(root, "report"):
+            print(write_report(root, args.session_id or "", target=args.target,
+                               progress=args.progress, output=args.output))
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

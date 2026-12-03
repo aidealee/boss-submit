@@ -1,34 +1,99 @@
 {
-  "_说明": "首次使用请按自己的实际意愿填写目标城市、BOSS 城市编码和搜索关键词。例：target_city 为 杭州 时，city_code 为 101210100，search_keywords 可填 [\"内容运营\",\"活动策划\"]。下列偏好列表供本人填写。optional 的方向分组用于同权覆盖，按方向排列，组内填写对应搜索词。",
+  "_说明": "北京运营岗为公开配置示例。首次使用请替换为自己的城市、岗位方向、排除项、薪资和目标。没有搜索词时，可从推荐页开始。direction_groups 可选，用于多方向的覆盖统计。",
   "user_name": "",
   "role_summary": "",
   "experience": "",
   "domain_description": "",
-  "target_city": "",
-  "city_code": "",
+  "target_city": "北京",
+  "city_code": "101010100",
   "min_salary_k": 0,
   "daily_target": 100,
   "session_name": "boss-submit",
-  "prefer": [],
-  "avoid": [],
+  "prefer": [
+    "运营",
+    "内容运营",
+    "活动策划",
+    "品牌策划",
+    "项目管理",
+    "市场推广",
+    "客户成功"
+  ],
+  "avoid": [
+    "基础前台",
+    "售票员",
+    "线下销售",
+    "纯销售",
+    "电话客服",
+    "保险",
+    "房产中介",
+    "猎头代招",
+    "匿名公司名",
+    "小时计薪岗位",
+    "元/时",
+    "日结结算"
+  ],
   "prefer_no_big_company": false,
   "prefer_no_headhunter": true,
-  "search_keywords": [],
+  "search_keywords": [
+    "运营",
+    "内容运营",
+    "活动策划",
+    "品牌策划",
+    "项目管理",
+    "市场推广"
+  ],
   "insurance_forbidden": true,
   "part_time_policy": {
     "allowed": true,
     "hurdle": "兼职岗位须同时满足以下三项，信息不足则不投。",
-    "requirements": ["核心方向明确相符", "雇主已成立至少五年", "雇主有可信的企业性质、融资或百人规模依据"]
+    "requirements": [
+      "核心方向明确相符",
+      "雇主已成立至少五年",
+      "雇主有可信的企业性质、融资或百人规模依据"
+    ]
   },
   "anon_company_forbidden": true,
   "anon_company_rule": "排除用某公司、某集团、某大型企业或知名公司等模糊称呼代替真实雇主身份的招聘。",
   "direction_priority": "",
   "direction_groups": {},
   "salary_rule": "月薪上限达到最低门槛即可谈，面议交由正文核实。实习岗位可按日等单位报价，按画像审核。明确兼职的岗位，以及按时、天、周、次计薪的非实习岗位，执行兼职门槛。",
-  "core_prefer": [],
-  "generic_prefer": [],
-  "black_title": [],
-  "black_industry": [],
+  "core_prefer": [
+    "运营",
+    "内容运营",
+    "活动策划",
+    "品牌策划",
+    "项目管理",
+    "市场推广",
+    "客户成功"
+  ],
+  "generic_prefer": [
+    "运营",
+    "策划",
+    "内容",
+    "市场",
+    "营销",
+    "品牌",
+    "项目"
+  ],
+  "black_title": [
+    "销售",
+    "导购",
+    "营业员",
+    "工程师",
+    "客服",
+    "主播",
+    "合伙人",
+    "联合创始人",
+    "开发",
+    "测试"
+  ],
+  "black_industry": [
+    "代理招募",
+    "中介",
+    "贷款",
+    "理财",
+    "催收"
+  ],
   "t_exclude": [],
   "c_exclude": [],
   "training_org_rule": false

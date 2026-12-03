@@ -5,11 +5,11 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit** 是一款在 Windows 11 上通过 WorkBuddy 使用的 BOSS 直聘求职 Skill。你设定城市、岗位方向、薪资和每日目标，WorkBuddy 逐条阅读职位描述，给出筛选理由。你确认本次任务后，它通过 Chrome 中的 Kimi WebBridge 向符合条件的岗位发起沟通。报告中的一次成功投递，指页面已确认送达的一次岗位招呼。
+**boss-submit** 是一款在 Windows 11 上通过 WorkBuddy 使用的 BOSS 直聘求职 Skill。你设定城市、岗位方向、薪资和累计成功目标，WorkBuddy 逐条阅读职位描述，给出筛选理由。你确认本次任务后，它通过 Chrome 中的 Kimi WebBridge 向符合条件的岗位发起沟通。报告记录每次岗位沟通的证据，区分页面确认和已观测到的发送点击。
 
 ## 安装
 
-1. 在 Windows 11 上安装 WorkBuddy 桌面端并登录。使用 WorkBuddy 自带的 Python 3.10 或更高版本，或安装同版本要求的 Windows Python 并让 `python.exe` 在命令行可用。Skill 只依赖 Python 标准库。[WorkBuddy 官网](https://www.workbuddy.cn/) · [Python for Windows](https://www.python.org/downloads/windows/)
+1. 在 Windows 11 上安装 WorkBuddy 桌面端并登录。使用 WorkBuddy 自带的 Python 3.9 或更高版本，或安装同版本要求的 Windows Python 并让 `python.exe` 在命令行可用。Skill 只依赖 Python 标准库。[WorkBuddy 官网](https://www.workbuddy.cn/) · [Python for Windows](https://www.python.org/downloads/windows/)
 2. 在平时登录 BOSS 直聘的 Google Chrome 配置文件中启用 **Kimi 浏览器扩展（原 Kimi WebBridge）**，并登录 BOSS 直聘。首次配置时，从 Chrome 应用商店安装扩展，按 Kimi 官方指南的 Windows「搭配 Local Agent」步骤连接本机服务。已有本机服务可直接复用，确认连接的是当前求职账号所在的 Chrome 配置文件。Skill 只调用 WebBridge 普通接口，CDP 由现有扩展在内部管理。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
 3. 在本仓库选择 **Code → Download ZIP**，解压后进入含有 `install.ps1` 的目录，在 PowerShell 中运行以下命令。
 
@@ -23,7 +23,7 @@
 
 > 使用 boss-submit，帮我建立求职画像。
 
-按提示填写目标城市、在 BOSS 直聘选择该城市时网址中的九位城市码、搜索词、期望月薪下限（千元）和每日目标。可补充经历、同权求职方向、公司黑名单及兼职偏好。WorkBuddy 可以运行 `doctor` 检查 Chrome 连接和画像。字段及默认值见[画像模板](user_profile.example.json)。
+按提示填写目标城市、在 BOSS 直聘选择该城市时网址中的九位城市码、搜索词、期望月薪下限（千元）和累计成功目标。可补充经历、同权求职方向、公司黑名单及兼职偏好。WorkBuddy 可以运行 `doctor` 检查 Chrome 连接和画像。字段及默认值见[画像模板](user_profile.example.json)。
 
 | 目的 | 在 WorkBuddy 中输入 |
 | --- | --- |
@@ -35,11 +35,11 @@
 
 ## 如何筛选和记录
 
-- **找岗位。** 从推荐页开始，按列表顺序分批处理。每个页面搜完后，结合已送达岗位的职责、职位名称和画像选择下一个搜索词。配置多个同权方向时，分别跟踪各方向的关键词覆盖和投递数。
+- **找岗位。** 从推荐页开始，按列表顺序分批处理。每个页面搜完后，先取未试的预设词，再根据成功记录及画像生成新词。配置多个同权方向时，分别跟踪各方向的关键词覆盖和投递数。
 - **读岗位。** 先用卡片信息排除明确不符的职位，再对其余岗位逐条读完整 JD。WorkBuddy 从当前岗位原文提取工作地点、主要职能、薪资和方向的依据，并结合猎头、匿名雇主、保险和兼职等偏好作出判断。
 - **区分实习与兼职。** 标题中的「实习」以及实习岗的日薪报价均可进入正常筛选。若标题或 JD 明确标注用工性质为兼职，按画像中的兼职条件审核。可在画像中指定要排除的实习职位。
 - **核对送达。** 发送前再次核对岗位 ID，发送后检查页面回执。已沟通的岗位跨会话去重。结果不明的操作保留为待核对，待你查看原沟通记录后结算。遇到登录验证、验证码、平台限制或沟通限额时，流程暂停并保存断点。
-- **查看报告。** 本机 HTML 报告区分今日、当前会话和累计结果，列出成功、失败、跳过、排除和待核对的岗位、原因及回执。今日按北京时间计算。
+- **查看报告。** 本机 HTML 报告区分今日、当前会话和累计结果，列出成功、失败、跳过、排除和待核对的岗位、原因及回执。今日按北京时间计算。字段 `daily_target` 按工作目录累计去重成功数停止，当日沟通上限单独计算。
 
 画像、缓存、SQLite 台账、断点和 `投递汇总.html` 默认保存在 `%USERPROFILE%\.boss-submit`。可在启动 WorkBuddy 前用 `BOSS_WORK_DIR` 指定其他数据目录。Skill 免费使用，浏览器操作和筛选规则随包安装，无需激活码或付费指令服务。更新、迁移和中断恢复详见 [Windows 使用说明](INSTALL.md)。
 
@@ -50,6 +50,7 @@
 | [SKILL.md](SKILL.md) · [serial_loop.py](scripts/serial_loop.py) | WorkBuddy 调用说明与逐步执行入口 |
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | 本地页面选择器、操作时序、页面动作与 Chrome WebBridge 连接 |
 | [rules.json](rules.json) · [policy.py](policy.py) · [画像模板](user_profile.example.json) | 筛选规则、薪资解析、判断依据与个人偏好 |
+| [独立工具](scripts/) · [使用说明](INSTALL.md#独立工具) | 按 ID 读岗、分批采集、离线初筛、读取旧台账、预审批批执行及指定报告输出 |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | 任务调度、岗位记录与 HTML 汇报 |
 
 本项目的自有代码按 [MIT License](LICENSE) 发布，相关项目及署名见[第三方说明](THIRD_PARTY_NOTICES.md)。欢迎通过 [Pull Request](https://github.com/aidealee/boss-submit/pulls) 提交改进。

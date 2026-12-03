@@ -5,11 +5,11 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose a city, target roles, minimum salary and daily goal. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. The report counts a successful application when the site confirms delivery of the opening chat greeting.
+**boss-submit** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose a city, target roles, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each successful contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 
-1. Install the WorkBuddy desktop app on Windows 11 and sign in. Use WorkBuddy’s bundled Python if it is version 3.10 or later, or install Python 3.10+ for Windows with `python.exe` on your PATH. The skill uses the Python standard library. [WorkBuddy](https://www.workbuddy.cn/) · [Python for Windows](https://www.python.org/downloads/windows/)
+1. Install the WorkBuddy desktop app on Windows 11 and sign in. Use WorkBuddy’s bundled Python if it is version 3.9 or later, or install Python 3.9+ for Windows with `python.exe` on your PATH. The skill uses the Python standard library. [WorkBuddy](https://www.workbuddy.cn/) · [Python for Windows](https://www.python.org/downloads/windows/)
 2. Enable **Kimi Browser Extension (formerly Kimi WebBridge)** in the Google Chrome profile you use for BOSS Zhipin, and sign in to the job site. For a first installation, get the extension from the Chrome Web Store and follow the Windows instructions under “Pair with Local Agents” in Kimi’s guide to connect its local service. You can reuse an existing local service by connecting the Chrome profile where you use your job seeker account. The skill uses only the standard WebBridge interface. The extension manages its own CDP use internally. [Chrome Web Store](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi setup guide](https://www.kimi.ai/help/kimi-browser-extension/kimi-browser-extension-introduction)
 3. Choose **Code → Download ZIP** in this repository. Extract the archive, open PowerShell in the directory that contains `install.ps1`, and run the following command.
 
@@ -23,7 +23,7 @@ The installer places the skill in `%USERPROFILE%\.workbuddy\skills\boss-submit`.
 
 > Use boss-submit to set up my job search profile.
 
-Enter your target city, the nine-digit city code from the URL when you select that city on BOSS Zhipin, search terms, minimum monthly salary (in thousands of yuan) and daily target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Ask WorkBuddy to run `doctor` to check the Chrome connection and profile. The [profile template](user_profile.example.json) lists the fields and defaults.
+Enter your target city, the nine-digit city code from the URL when you select that city on BOSS Zhipin, search terms, minimum monthly salary (in thousands of yuan) and cumulative target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Ask WorkBuddy to run `doctor` to check the Chrome connection and profile. The [profile template](user_profile.example.json) lists the fields and defaults.
 
 | Goal | Ask WorkBuddy |
 | --- | --- |
@@ -39,7 +39,7 @@ Enter your target city, the nine-digit city code from the URL when you select th
 - **Read each vacancy.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for location, primary duties, pay and career direction, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
 - **Distinguish internships from part-time jobs.** Internships, including those quoting daily pay, follow the usual profile and job-description checks. A title or description that explicitly identifies the employment type as part-time triggers the part-time criteria. You can exclude internship roles in your profile.
 - **Confirm delivery.** The skill checks the job ID before contact and looks for a receipt on the page afterward. It remembers previous contacts across runs. An uncertain outcome stays pending until you check the original conversation. Login challenges, CAPTCHAs, platform restrictions and contact limits pause the run and preserve the checkpoint.
-- **Review results.** The local HTML report shows results for today (Beijing time), the current session and the full history. It lists delivered greetings, failures, skips, exclusions and pending outcomes with their recorded reasons and receipts.
+- **Review results.** The local HTML report shows results for today (Beijing time), the current session and the full history. The `daily_target` setting uses distinct successful jobs across the data directory. The platform’s daily contact cap is checked separately. It lists delivered greetings, failures, skips, exclusions and pending outcomes with their recorded reasons and receipts.
 
 The profile, cache, SQLite records, checkpoints and Chinese-language HTML report (`投递汇总.html`) live in `%USERPROFILE%\.boss-submit` by default. To use another data directory, set `BOSS_WORK_DIR` before starting WorkBuddy. The skill is free to use. Its browser actions and filtering rules ship with it and require no activation code or paid instruction service. The [Windows guide (Chinese)](INSTALL.md) covers upgrades, data migration and recovery.
 
@@ -50,6 +50,7 @@ The profile, cache, SQLite records, checkpoints and Chinese-language HTML report
 | [SKILL.md](SKILL.md) · [serial_loop.py](scripts/serial_loop.py) | WorkBuddy instructions and command entry point |
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | Local selectors, timing, page actions and Chrome WebBridge connection |
 | [rules.json](rules.json) · [policy.py](policy.py) · [profile template](user_profile.example.json) | Filtering rules, salary parsing, decision criteria and preferences |
+| [Standalone tools](scripts/) · [Usage guide](INSTALL.md#独立工具) | Read a job by ID, collect batches, screen offline, import historical records, process preapproved jobs and choose a report destination |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | Task scheduling, job records and HTML reporting |
 
 Original project code is available under the [MIT License](LICENSE). See the [third-party notices](THIRD_PARTY_NOTICES.md) for related projects and attribution. Contributions are welcome via [pull request](https://github.com/aidealee/boss-submit/pulls).

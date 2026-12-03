@@ -8,8 +8,9 @@ from uuid import uuid4
 from browser import Browser, BrowserError
 from ledger import Ledger
 from insights import audit_summary
-from policy import (clean_keyword, decision_override, decision_prompt, keyword_evaluation,
-                    load_profile, parse_salary_max_k, rule_screen, validate_decision)
+from policy import (LABELS, card_reject_reason, clean_keyword, decision_metadata, decision_override, decision_prompt,
+                    keyword_evaluation, load_profile, parse_salary_max_k, rule_screen,
+                    startup_selfcheck, validate_decision)
 from reporting import write_report
 from storage import Checkpoint, StopRequested, append_log, check_stop_requested, lock_info, now, read_json, write_json
 
@@ -17,7 +18,7 @@ SKILL = Path(__file__).resolve().parent
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
-    "target_reached": "当日目标已达成", "consecutive_unknown": "连续三次未确认投递结果",
+    "target_reached": "累计成功数已达到画像目标", "consecutive_unknown": "连续三次未确认投递结果",
     "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号或城市不符",
     "bridge_error": "Chrome WebBridge 连接中断", "interrupted_delivery": "投递过程中断，结果待核对",
     "profile_changed": "本次确认的画像已变更", "day_changed": "运行已跨自然日",
@@ -115,7 +116,7 @@ class Workflow:
         return str(write_report(self.root, self.s.get("session_id", ""), target=self.s.get("daily_target"),
                                 state=self.s, plan_version=self.plan["plan_version"]))
 
-    def halt(self, code, detail):
+    def halt(self, code, detail, *, handoff_driver=None):
         s = self.s
         if not s:
             return {"code": code, "detail": detail}
@@ -128,9 +129,10 @@ class Workflow:
         self.save()
         self.log("stop", code=code, detail=str(detail))
         result = {"code": code, "detail": str(detail), "report": self.report()}
-        if s.get("tab_id") and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
+        if (handoff_driver or s.get("tab_id")) and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
             try:
-                result["handoff"] = self.browser().finish(s.get("work_id"), handoff=True)
+                driver = handoff_driver or self.browser()
+                result["handoff"] = driver.finish(driver.work_id or s.get("work_id"), handoff=True)
             except (BrowserError, OSError) as exc:
                 result["handoff_note"] = str(exc)
         return result
@@ -159,8 +161,12 @@ class Workflow:
                        inflight=s.get("inflight"), audit=stats["audit"], next=self.next_step(), profile=str(self.profile_path),
                        data_dir=str(self.root), plan_version=self.plan["plan_version"],
                        target_page=s.get("target_page"), lock=lock_info(self.root))
+        summary["checkpoint"] = str(self.cp.path)
+        summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
         summary.update({key: stats[key] for key in ("today", "session", "cumulative", "conflicts", "sources")})
         summary["remaining_today"] = max(0, (s.get("daily_target") or 0) - stats["today"]["success"])
+        summary["target_basis"] = "cumulative.success"
+        summary["remaining"] = max(0, (s.get("daily_target") or 0) - stats["cumulative"]["success"])
         return summary
 
     def set_tab(self, info):
@@ -197,52 +203,67 @@ class Workflow:
             raise ValueError("有一次已经登记的投递待核对。请先执行 reconcile。")
         if s.get("phase") == "halted":
             code = s["stop_reason"]
-            if code in {"daily_limit", "target_reached"} and s["date"] == today:
+            if ((code == "daily_limit" and s["date"] == today) or
+                    (code == "target_reached" and self.ledger.cumulative_success() >= self.profile["daily_target"])):
                 return {"stop": code, "next": "finish", "report": self.report()}
             if s["stop_manual"] and not self.args.ack_risk:
                 raise ValueError(f"需要人工处理 {code} 后再执行 init --ack-risk。")
             # A new verified page replaces a stale window. The ledger remains authoritative.
             self.log("acknowledge", code=code)
-        elif s and s["phase"] not in {"finished", "opening"}:
-            if s["date"] != today:
-                return self.halt("day_changed", "请重新初始化今日任务。")
-            if digest(self.profile) != s.get("profile_hash"):
-                return self.halt("profile_changed", "请按变更后的画像重新确认。")
-            return {"phase": s["phase"], "next": self.next_step(), "message": "已有任务，已保留断点。"}
         if s and s["phase"] == "finished" and s["date"] == today and s.get("stop_reason") == "daily_limit":
             raise ValueError("平台的当日硬上限仍生效。")
         if s and s["phase"] == "finished" and s.get("stop_manual") and not self.args.ack_risk:
             raise ValueError(f"人工处理 {s['stop_reason']} 后用 init --ack-risk 恢复。")
-        prior_page = s.get("page", {}) if s.get("date") == today else {}
         restoring = bool(s.get("tab_id") and not self.has_legacy_tab() and s.get("phase") == "halted"
                          and s.get("stop_reason") not in {"stale_page", "bridge_error", "wrong_landing"})
-        reusing = restoring or (s.get("phase") == "opening" and s.get("browser_kind") == "chrome")
+        reusing = restoring or (s.get("phase") not in {"halted","finished"} and
+                                s.get("browser_kind") == "chrome" and digest(self.profile) == s.get("profile_hash"))
         old_browser = {k: s.get(k) for k in ("tab_id", "work_id", "bridge_session")} if reusing else {}
         if reusing and s.get("tab_id"):
             old_browser["target_page"] = {"session": s["bridge_session"], "tab_id": s["tab_id"],
                                           "url": self.expected_url()}
-        state = fresh_state(self.profile, digest(self.profile), prior_page.get("direction_groups", {}))
-        if self.has_legacy_tab() and digest(self.profile) == s.get("profile_hash"):
+        state = fresh_state(self.profile, digest(self.profile), self.profile.get("direction_groups") or {})
+        if not s:
+            keywords = read_json(self.cp.view_path("page_state.json", fallback=True), {})
+            if isinstance(keywords, dict) and keywords.get("date") == today:
+                for field in ("tried_keywords", "evolved_keywords", "direction_groups"):
+                    if isinstance(keywords.get(field), type(state["page"][field])):
+                        state["page"][field] = keywords[field]
+        if (reusing or self.has_legacy_tab()) and digest(self.profile) == s.get("profile_hash"):
             state["account_name"] = s.get("account_name", "")
-        if prior_page:
-            for field in ("keyword_runs", "tried_keywords", "evolved_keywords"):
-                state["page"][field] = prior_page.get(field, [])
+        limit_hit = self.ledger.today_success() >= self.plan["limits"]["fatal"]
+        target_hit = self.ledger.cumulative_success() >= state["daily_target"]
+        if not (limit_hit or target_hit):
+            # Leave the previous checkpoint recoverable if Chrome is unavailable.
+            driver = Browser(tab_id=old_browser.get("tab_id"), session=state["bridge_session"],
+                             expected_url=old_browser.get("target_page", {}).get("url"),
+                             daemon_url=self.args.daemon_url)
+            driver.expected_user = state.get("account_name", "")
+            driver.check()
+            self.driver = driver
         state.update(old_browser)
         self.cp.state = self.s = state
-        self.save()
-        if self.ledger.today_success() >= self.profile["daily_target"]:
-            return self.halt("target_reached", "今日去重成功数已达到画像目标。")
-        self.browser().check()
-        try:
-            return self.open_page()
-        except BrowserError as exc:
-            if not (restoring and self.args.ack_risk and exc.code == "stale_page"):
-                raise
-            # The original owned tab was closed by the user. Create a fresh owned tab.
-            self.driver = None
-            self.s.update(tab_id=None, work_id=None, target_page=None, bridge_session="boss-submit-" + uuid4().hex[:18])
+        if not s:
             self.save()
-            return self.open_page()
+        if limit_hit or target_hit:
+            return self.halt("daily_limit" if limit_hit else "target_reached",
+                             "已达当日沟通硬顶。" if limit_hit else "历史去重成功数已达到画像目标。")
+        try:
+            try:
+                return self.open_page()
+            except BrowserError as exc:
+                if not (restoring and self.args.ack_risk and exc.code == "stale_page"):
+                    raise
+                self.driver = None
+                self.s.update(tab_id=None, work_id=None, target_page=None, bridge_session="boss-submit-" + uuid4().hex[:18])
+                return self.open_page()
+        except BrowserError as exc:
+            if not s:
+                raise
+            failed_driver = self.driver
+            self.cp.state = self.s = s
+            self.driver = None
+            return self.halt(exc.code, str(exc), handoff_driver=failed_driver)
 
     def confirm(self):
         self.require("confirm")
@@ -267,11 +288,29 @@ class Workflow:
         return self.valid_groups(read_json(Path(self.args.groups_file))) if self.args.groups_file else None
 
     def next_batch(self):
+        if self.s.get("phase") == "confirm":
+            self.confirm()
         self.require("batch")
         s = self.s
         seen = set(s["seen_ids"])
         old = s["batch"]
-        result = self.browser().collect(seen, old.copy())
+        driver = self.browser()
+        source_url = driver._page_key(self.expected_url())
+        try:
+            result = driver.collect(seen, old.copy())
+        except BrowserError as exc:
+            if exc.code != "empty_list" or not source_url:
+                raise
+            page = driver.resume()
+            driver.check_profile(page, self.profile, search=s["page"]["page_type"] == "search")
+            if driver._page_key(page.get("target_url")) != source_url:
+                raise BrowserError("wrong_landing", "现场列表与缓存来源不符。")
+            cached = [j for j in self.ledger.surface() if j.get("source_url") == source_url]
+            if not cached:
+                raise
+            size = old.get("total_cards") or len(cached)
+            result = {"jobs": cached[-size:], "new_jobs": [], "state": dict(old, exhausted=True,
+                      exhaust_reason="现场窗口暂不可读，已使用同一职位页的缓存尾部"), "cache_fallback": True}
         jobs = result["jobs"]
         new = result.get("new_jobs", jobs)
         for card in [*jobs, *new]:
@@ -279,34 +318,40 @@ class Workflow:
                 return self.halt("selector_broken", "采集返回无岗位 ID 的卡片。请检查本地 plan。")
             card["jobId"] = str(card["jobId"])
             card["salary_max_k"] = parse_salary_max_k(card.get("salary", ""))
-        self.ledger.cache_surface([*new, *jobs])
+            card["source_url"] = source_url
+        if new:
+            self.ledger.cache_surface(new)
         new_ids = list(dict.fromkeys(str(j["jobId"]) for j in [*new, *jobs] if str(j["jobId"]) not in seen))
         s["seen_ids"].extend(new_ids)
         batch = {**old, **result["state"]}
-        batch.update(total_cards=len(jobs), total_extracted=len(s["seen_ids"]), batch_num=old["batch_num"]+1)
+        extracted = len(s["seen_ids"]) if batch.get("virtualized") else old["total_extracted"] + len(new)
+        batch.update(total_cards=len(jobs), total_extracted=extracted, batch_num=old["batch_num"]+1)
         s["total_scrolls_all"] += max(0,batch["total_scrolls"] - old["total_scrolls"])
         s["total_batches_all"] += 1
-        s["total_new_all"] += len(new_ids)
+        s["total_new_all"] += len(new)
         s.update(window=jobs, batch=batch, queue=[], processed=[], next_index=1, current_index=0,
                  decision=None, current_jd=None, phase="build" if jobs else "evolve")
         if not jobs:
             batch.update(exhausted=True, exhaust_reason=batch.get("exhaust_reason") or "当前页没有职位")
             self.end_page()
         self.save()
-        self.log("batch", cards=len(jobs), new=len(new_ids), exhausted=batch["exhausted"])
-        return {"batch": batch, "new_count": len(new_ids), "next": self.next_step()}
+        self.log("batch", cards=len(jobs), new=len(new), exhausted=batch["exhausted"])
+        return {"batch": batch, "new_count": len(new), "cache_fallback": bool(result.get("cache_fallback")),
+                "next": self.next_step()}
 
     def build_queue(self):
         self.require("build")
         s = self.s
         done = set(s["page_done_ids"])
-        counts = {}
+        counts = dict.fromkeys(("PASS", "REVIEW", "REJECT"), 0)
         triggers = {}
         for i, job in enumerate(s["window"], 1):
             rule = rule_screen(job, self.profile)
             triggers[rule["rule"]] = triggers.get(rule["rule"], 0) + 1
             verdict = rule["verdict"]
             counts[verdict] = counts.get(verdict, 0) + 1
+            if self.args.index and self.args.index > 0 and i > self.args.index:
+                continue
             item = dict(job, page_index=i, page_order=i-1, rule_verdict=verdict, rule_name=rule["rule"],
                         rule_reason=rule["reason"], skip=(verdict == "REJECT"))
             s["queue"].append(item)
@@ -341,17 +386,32 @@ class Workflow:
         self.require("queue", "judgment", "decide")
         s = self.s
         job = self.job()
-        if s["phase"] != "queue":
+        if s["phase"] != "queue" and not self.args.reread:
             return self.read_output()
         reason = None
-        if self.ledger.seen(job["jobId"]):
+        if job["jobId"] in s["page_done_ids"] or self.ledger.seen(job["jobId"]):
             reason = "重复投递拦截，台账已有投递记录或待核对结果"
         elif job["skip"]:
             reason = "规则排除：" + job["rule_reason"]
         jd = {}
         if reason is None:
             try:
-                jd = self.browser().read(job)
+                driver = self.browser()
+                aligned = driver.align_card(job)
+                if aligned["jobId"] != job["jobId"]:
+                    old_id = job["jobId"]
+                    rule = rule_screen(aligned, self.profile)
+                    job.update(aligned, rule_verdict=rule["verdict"], rule_name=rule["rule"],
+                               rule_reason=rule["reason"], skip=rule["verdict"] == "REJECT")
+                    if job["jobId"] in s["page_done_ids"] or self.ledger.seen(job["jobId"]):
+                        reason = "已重新对齐的岗位存在处理记录"
+                    elif job["skip"]:
+                        reason = "规则排除：" + job["rule_reason"]
+                    self.log("realign_card", previous_id=old_id, jobId=job["jobId"], index=s["next_index"])
+                else:
+                    job.update(aligned)
+                if reason is None:
+                    jd = driver.read(job)
             except BrowserError as exc:
                 if exc.code != "stale_job":
                     raise
@@ -362,14 +422,17 @@ class Workflow:
         s["current_index"] = i
         s["current_jd"] = job | jd | {"index": i, "surface_info": job}
         s["current_jd"]["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
-        s["decision"] = {"decision":"REJECT","reason":reason,"jobId":job["jobId"],"automatic":True} if reason else None
+        s["decision"] = decision_metadata({"decision":"REJECT","reason":reason,"jobId":job["jobId"],
+                                           "automatic":True}) if reason else None
         s["phase"] = "decide" if reason else "judgment"
         self.save()
         return self.read_output()
 
     def read_output(self):
         s = self.s
-        result = {"next": self.next_step(), "decision": s["decision"], "job": s["current_jd"]}
+        result = {"next": self.next_step(), "decision": s["decision"], "job": s["current_jd"],
+                  "jd_file": str(self.cp.view_path("current_jd.json")),
+                  "decision_file": str(self.cp.view_path("decision.json"))}
         if s["phase"] == "judgment":
             result["instructions"] = decision_prompt(self.profile)
         return result
@@ -381,18 +444,39 @@ class Workflow:
             raise ValueError("该条已由规则或去重自动排除。")
         a = self.args
         data = read_json(Path(a.decision_file)) if a.decision_file else {"decision":a.decision, "reason":a.reason}
-        if not isinstance(data,dict) or str(data.get("decision","")).upper() not in {"APPROVE","REJECT","NEED_JD"}:
-            raise ValueError("决策须为 APPROVE、REJECT 或 NEED_JD。")
+        if not isinstance(data,dict) or str(data.get("decision","")).upper() not in {"APPROVE","REJECT"}:
+            raise ValueError("最终决策须为 APPROVE 或 REJECT。需要补读 JD 时执行 read --reread。")
+        warnings = []
         for key in ("sub","evidence"):
             path, raw = getattr(a, key+"_file"), getattr(a, key+"_json")
-            if path or raw:
-                data[key] = read_json(Path(path)) if path else json.loads(raw)
-        if (a.decision_file and "jobId" not in data) or data.get("jobId", job["jobId"]) != job["jobId"] or not str(data.get("reason") or "").strip():
-            raise ValueError("决策身份不符或缺少理由。")
-        data.update(decision=data["decision"].upper(), jobId=job["jobId"])
-        self.s.update(decision=data, phase="queue" if data["decision"] == "NEED_JD" else "decide")
+            parsed = None
+            if path:
+                try:
+                    parsed = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError) as exc:
+                    warnings.append(f"--{key}-file 不可读：{exc}")
+            if parsed is None and raw:
+                try:
+                    parsed = json.loads(raw)
+                except ValueError as exc:
+                    warnings.append(f"--{key}-json 无效：{exc}")
+            if parsed:
+                data[key] = parsed
+        if (data.get("jobId", job["jobId"]) != job["jobId"] or
+                (self.s.get("current_jd") or {}).get("jobId") != job["jobId"]):
+            raise ValueError("决策身份与当前岗位不符。")
+        if data["decision"].upper() == "REJECT" and not str(data.get("reason") or "").strip():
+            raise ValueError("REJECT 须说明排除理由。")
+        data.update(decision=data["decision"].upper(), jobId=job["jobId"], reason=str(data.get("reason") or ""))
+        data = decision_metadata(data)
+        sub = data.get("sub") or {}
+        missing = [f"sub.{key}" for key in LABELS if not sub.get(key)] if isinstance(sub, dict) else ["sub"]
+        if not data.get("evidence"):
+            missing.append("evidence")
+        self.s.update(decision=data, phase="decide")
         self.save()
-        return {"next": self.next_step(), "decision":data, "jd_file":str(self.root / "current_jd.json")}
+        return {"next": self.next_step(), "decision": data, "warnings": warnings, "missing_fields": missing,
+                "jd_file": str(self.cp.view_path("current_jd.json"))}
 
     def audit(self, decision, gate):
         append_log(self.root / "decision_audit.jsonl", {
@@ -425,10 +509,9 @@ class Workflow:
 
     def target_state(self):
         s = self.s
-        count = self.ledger.today_success()
-        if count >= self.plan["limits"]["fatal"]:
+        if self.ledger.today_success() >= self.plan["limits"]["fatal"]:
             return "daily_limit"
-        if count < s["daily_target"]:
+        if self.ledger.cumulative_success() < s["daily_target"]:
             return ""
         if s.get("direction_makeup"):
             completed, _ = self.coverage()
@@ -462,7 +545,7 @@ class Workflow:
             return self.halt("selector_broken", "连续三次未能定位沟通控件。")
         limit = self.target_state()
         if limit in {"daily_limit", "target_reached"}:
-            return self.halt(limit, "已达当日沟通硬顶。" if limit == "daily_limit" else "已完成当日目标。")
+            return self.halt(limit, "已达当日沟通硬顶。" if limit == "daily_limit" else "累计去重成功数已达画像目标。")
         if limit == "makeup" and s["page"]["page_type"] == "recommend":
             # Leave the recommendation page at a committed job boundary. Subsequent
             # work consumes only a newly collected and identity-checked search queue.
@@ -474,7 +557,7 @@ class Workflow:
 
     def decide(self):
         if self.s.get("phase") == "judgment":
-            edited = self.root / "decision.json"
+            edited = self.cp.view_path("decision.json")
             if isinstance(read_json(edited), dict):
                 self.args.decision_file = str(edited)
                 self.write_decision()
@@ -485,7 +568,7 @@ class Workflow:
         if decision.get("jobId") != job["jobId"] or s["current_jd"].get("jobId") != job["jobId"]:
             raise ValueError("决策与当前岗位不匹配。")
         jd = s["current_jd"]
-        gate = validate_decision(decision, jd.get("full_text") or jd.get("jd_text", ""))
+        gate = validate_decision(decision, jd.get("jd_text", ""))
         self.audit(decision, gate)
         if decision["decision"] == "APPROVE":
             reason = ""
@@ -494,7 +577,8 @@ class Workflow:
             elif gate.get("forced_decision") == "REJECT":
                 reason = "取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
             else:
-                reason = decision_override(dict(job) | jd, self.profile, jd.get("jd_text", ""), decision)
+                reason = card_reject_reason(job, self.profile) or decision_override(
+                    dict(job) | jd, self.profile, jd.get("jd_text", ""), decision)
             if reason:
                 decision.update(decision="REJECT", reason=reason, automatic=True)
         op = f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/{s["next_index"]}'
@@ -508,7 +592,7 @@ class Workflow:
             group = (s["page"]["keyword_runs"][-1].get("direction") if s["page"]["keyword_runs"] else "")
             if group not in completed or completed[group] >= 2 or successes[group] > 0:
                 return self.complete(self.commit(job, decision, "skipped",
-                         "当日目标已完成，当前仅核对同权方向的岗位覆盖。", op))
+                         "累计目标已完成，当前仅核对同权方向的岗位覆盖。", op))
         check_stop_requested()
         # Commit the intent before a click can reach the other side of the bridge.
         s.update(phase="sending", decision=decision, inflight=dict(operation_id=op, jobId=job["jobId"],
@@ -597,9 +681,7 @@ class Workflow:
                 raise ValueError("此岗位没有待人工核对的结果。")
             if self.args.outcome not in {"success", "failed"} or not self.args.reason.strip():
                 return {"needs_user":True, "job":prior, "instructions":"本人核对后传入 --outcome success 或 failed 并附 --reason；否则保留待确认。"}
-            self.ledger.record(prior["session_id"], prior, self.args.outcome, prior["decision"], prior["reason"],
-                               self.args.reason, prior.get("evidence"), operation_id=prior["operation_id"]+"/review",
-                               attempted_at=prior.get("attempted_at") or prior["timestamp"], manual_review=True)
+            self.ledger.review_attempt(prior["operation_id"], self.args.outcome, self.args.reason)
             self.log("manual_review", jobId=prior["jobId"], outcome=self.args.outcome)
             return {"status":self.args.outcome, "report":self.report()}
         found = self.ledger.get_operation(intent["operation_id"])
@@ -625,7 +707,8 @@ class Workflow:
         advice = keyword_evaluation(self.profile, p, stats["delivered"], stats["cumulative"]["success"])
         self.s["phase"] = "keyword"
         self.save()
-        return dict(advice, next="navigate-search / add-keyword / finish", remaining_today=max(0,
+        return dict(advice, next="navigate-search / add-keyword / finish", remaining=max(0,
+                    self.s["daily_target"] - stats["cumulative"]["success"]), remaining_today=max(0,
                     self.s["daily_target"] - stats["today"]["success"]))
 
     def add_keyword(self):
@@ -696,6 +779,21 @@ class Workflow:
     def run(self):
         check_stop_requested()
         a, s = self.args, self.s
+        batch_stop_path = self.root / "batch_delivery_stop.json"
+        if a.step in {"init", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}:
+            batch_stop = read_json(batch_stop_path)
+            if batch_stop:
+                code = batch_stop["code"]
+                same_day = str(batch_stop.get("at", ""))[:10] == now().date().isoformat()
+                if (a.step == "init" and a.ack_risk and not (code == "daily_limit" and same_day)):
+                    batch_stop_path.unlink()
+                else:
+                    return {"code": code, "detail": batch_stop.get("detail", "独立批次已暂停，请先查看原页。"),
+                            "next": "次日重新初始化" if code == "daily_limit" and same_day else "人工处理后 init --ack-risk"}
+        if a.step == "import-history":
+            if not a.source_dir:
+                raise ValueError("请用 --source-dir 指定旧台账目录。")
+            return self.ledger.import_history(Path(a.source_dir).expanduser().resolve())
         if a.step == "probe-read":
             if s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"} and s.get("phase") == "halted":
                 raise ValueError("原任务保留了登录验证或平台限制，请先按原停机原因处理。")
@@ -716,7 +814,7 @@ class Workflow:
         if a.step == "doctor":
             import sys
             from policy import rules
-            result = {"python": sys.version.split()[0], "bridge": self.browser().check(),
+            result = {"python": sys.version.split()[0], "selfcheck": startup_selfcheck(), "bridge": self.browser().check(),
                       "plan": self.plan["plan_version"], "rules_version": rules()["version"],
                       "data_dir": str(self.root), "profile_path": str(self.profile_path),
                       "profile_exists": self.profile_path.exists(), "page_check": "首次 init 时核对账号和城市"}
@@ -781,7 +879,7 @@ class Workflow:
                 raise ValueError("请先执行 resume 在 Chrome 中重新绑定原任务的职位页。")
             limit = self.target_state()
             if limit in {"daily_limit", "target_reached"}:
-                return self.halt(limit, "已达到当日投递目标或平台硬顶。")
+                return self.halt(limit, "累计去重成功数达到画像目标，或当日沟通已达硬顶。")
         action = getattr(self, a.step.replace("-","_"))
         try:
             return action()

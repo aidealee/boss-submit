@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.1",
+  "plan_version": "2026.11.26b-local.2",
   "runtime": "page-ops.js",
   "operations": ["inspect", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {
@@ -25,9 +25,9 @@
     "card_city": ".company-location, .job-area, .job-area-wrapper",
     "card_tags": ".tag-list li, .job-labels span",
     "active_card": ".active, .selected, .is-active, [aria-selected='true']",
-    "panels": ".job-detail-box, .job-detail-container, .job-detail-info",
-    "body": ".job-detail-body .desc, .job-detail-body .job-sec-text, .job-sec-text, .job-detail-body .job-detail-section .text",
-    "panel_title": ".job-detail-header .job-name, .job-detail-header h1, .job-name, .job-title",
+    "panels": ".job-detail-box, .job-detail-container, .job-detail-info, .job-detail-wrap, .job-detail-slider, .job-detail, [data-job-detail]",
+    "body": ".job-detail-body .desc, .job-detail-body .job-sec-text, .job-sec-text, .job-detail-section .text, .job-description, .job-desc, [itemprop='description']",
+    "panel_title": ".job-detail-header .job-name, .job-detail-header h1, .job-name, .job-title, [itemprop='title']",
     "panel_tags": ".job-detail-header .tag-list li, .job-detail-header .job-info span",
     "panel_salary": ".job-detail-header .job-salary, .job-detail-header .salary, .job-salary",
     "panel_company": ".company-name, .company-info .name, .company-info .title, .brand-name",
@@ -37,7 +37,7 @@
     "panel_city": ".job-detail-header .tag-list li a, .job-area, .work-address",
     "expand": "button, a, [role='button'], .more, .expand, .show-all",
     "start_chat": ".op-btn-chat, .btn-startchat, .job-chat-btn",
-    "dialog": ".dialog-wrap, .dialog-container, .greet-pop, .boss-popup, .layer-dialog, .tips-pop, .boss-tip, .modal-wrap, .layer-layer, .ant-modal-wrap, [role='dialog']",
+    "dialog": ".dialog-wrap, .dialog-container, .greet-pop, .boss-popup, .layer-dialog, .tips-pop, .boss-tip, .modal-wrap, .layer-layer, .ant-modal-wrap, .layui-layer, .greet-boss-dialog, [role='dialog']",
     "feedback": ".toast, .boss-toast, .greet-msg, .ant-message, .message, .tips-content, [role='alert']",
     "dialog_button": "button, a, [role='button'], .btn, .btn-sure, .dialog-btn, .btn-confirm, .layer-btn-confirm, .layui-layer-btn0",
     "empty": ".no-data, .search-no-result, .job-list-empty, .job-empty",
@@ -63,12 +63,15 @@
     "proof": ["已向BOSS发送消息", "如需修改打招呼内容", "招呼已发送", "招呼发送成功"],
     "draft": ["自我介绍一下", "打招呼内容", "发送招呼", "打招呼"],
     "send": ["发送", "发送招呼", "发送消息", "确定", "好"],
+    "explicit_send": ["发送", "发送招呼", "发送消息"],
     "stay": ["留在此页", "留在本页"],
     "dismiss": ["关闭", "知道了", "我知道了", "下次再说", "明白了", "好"],
-    "failure": ["发送失败", "沟通失败", "招呼发送失败"]
+    "failure": ["发送失败", "沟通失败", "招呼发送失败"],
+    "jd_headings": ["职位描述", "工作职责", "职位职责", "岗位职责", "任职要求", "岗位要求", "职位要求", "工作内容"]
   },
   "timing": {
     "batch_size": 50, "max_scrolls_per_batch": 8, "max_total_scrolls": 80,
+    "read_attempts": 3, "check_every_scrolls": 2, "scroll_wait_seconds": 1.1,
     "stable_threshold": 4, "render_wait_seconds": 3, "page_ready_seconds": 18,
     "locate_wait_seconds": 1.5, "panel_wait_seconds": 7, "panel_poll_seconds": 0.45,
     "delivery_wait_seconds": 6, "delivery_poll_seconds": 0.4, "max_popup_layers": 8,

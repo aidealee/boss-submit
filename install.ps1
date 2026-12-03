@@ -61,8 +61,12 @@ if ($package.TrimEnd('\') -eq $destination.TrimEnd('\')) {
 # under the unpacked folder are never candidate sources.
 $payload = @(
     'SKILL.md', 'INSTALL.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'install.ps1', 'requirements.txt', 'user_profile.example.json',
-    'plan.json', 'rules.json', 'page-ops.js', 'browser.py', 'ledger.py', 'reporting.py',
-    'storage.py', 'policy.py', 'workflow.py', 'insights.py', 'scripts\serial_loop.py', 'scripts\run_lock.py'
+    'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'browser.py', 'ledger.py',
+    'legacy_history.py', 'reporting.py', 'storage.py', 'policy.py', 'workflow.py', 'insights.py',
+    'scripts\serial_loop.py', 'scripts\run_lock.py', 'scripts\standalone.py', 'scripts\jd_reader.py',
+    'scripts\deliver_engine.py', 'scripts\recommend_loader.py', 'scripts\surface_cache.py',
+    'scripts\job_filter.py', 'scripts\keyword_evolver.py', 'scripts\selfcheck.py', 'scripts\env_check.py',
+    'scripts\stats_core.py', 'scripts\report_builder.py'
 )
 $oldHashes = @{}
 if (Test-Path -LiteralPath $receiptPath) {

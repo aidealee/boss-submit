@@ -41,6 +41,7 @@
     return failure("daily_limit", quota?.[0] || left?.[0] || limitText);
   }
   if (quota && ((quota[2] && num >= Number(quota[2])) || limitText)) return failure("comm_limit", quota[0]);
+  if (quota && notice.includes(quota[0])) return {quota_notice:quota[0],url};
   const weak = word(body, w.weak_risk);
   if (weak) return {weak, url};
   if (!plan.urls.paths.includes(path.replace(/\/$/,""))) return failure("wrong_landing","当前专用标签页已离开职位列表："+path);
@@ -76,37 +77,42 @@
   };
   const viewModel = el => {
     const props = el?.__vue__?.$props ?? el?.__vueParentComponent?.props ?? {};
-    return props.data || props.job || props.jobInfo || {};
+    return props.data || props.job || props.jobInfo || props.item || el?.__vue__?.$data?.jobInfo || {};
   };
   const jobCards = () => {
-    const map = new Map();
+    const records = [];
+    const byId = new Map();
     for (const el of all(s.cards)) {
       if (!visible(el)) continue;
-      const links = all(s.card_link, el);
+      const links = el.matches(s.card_link) ? [el, ...all(s.card_link,el)] : all(s.card_link, el);
       const model = viewModel(el);
       const ids = new Set(links.map(a => cardId(a.href)).filter(Boolean));
       // A list wrapper can enclose many cards; never use it as a job.
       if (ids.size > 1) continue;
-      const link = links[0], id = plain(model.encryptJobId || el.dataset.jobId || cardId(link?.href));
-      if (!id || map.has(id) || (ids.size && !ids.has(id))) continue;
+      const link = links[0], id = plain(model.encryptJobId || el.dataset.jobId || el.dataset.encryptJobId || cardId(link?.href));
+      if (!id || (ids.size && !ids.has(id))) continue;
       // If nested containers represent exactly the same job, choose its own row.
       const row = el.matches(s.card_wrapper) ? el.querySelector(s.card_inner) || el : el;
+      const wrappers = byId.get(id) || [];
+      if (wrappers.some(other=>other.contains(el) || el.contains(other))) continue;
       const title = plain(model.jobName) || text(first(s.card_title, row)) || text(link).split("\n")[0];
       if (!title) continue;
       const locationText = text(first(s.card_city, row));
       const tags = values(s.card_tags, row);
       const salary = decode(model.salaryDesc || text(first(s.card_salary, row)));
       const city = plain(model.cityName) || locationText.split(/[·\s]/)[0];
-      map.set(id, {el:row, wrapper:el, info:{
+      wrappers.push(el);
+      byId.set(id,wrappers);
+      records.push({el:row, wrapper:el, info:{
         jobId:id, source_url:source, title, salary, company:plain(model.brandName) || text(first(s.card_company, row)),
         city, location:locationText || city, tags, href:link?.getAttribute("href") || "",
         industry:plain(model.brandIndustry), stage:plain(model.brandStageName), scale:plain(model.brandScaleName),
         welfare:Array.isArray(model.welfareList) ? model.welfareList.join("|") : "",
         degree:plain(model.jobDegree), experience:plain(model.jobExperience),
-        online:Boolean(model.bossOnline), page_order:map.size
+        online:Boolean(model.bossOnline), page_order:records.length
       }});
     }
-    return map;
+    return records;
   };
   let account = s.user.split(",").map(sel => text(first(sel.trim()))).find(t=>t && t.length<=20 && !/^(登录|注册|登录\/注册)$/.test(t));
   if (!account) {
@@ -119,14 +125,14 @@
   }
   if (op === "inspect") {
     return {url:pageKey(url,false),target_url:source,title:document.title,city,city_code:new URL(url).searchParams.get("city")||"",user:account,
-      rows:jobCards().size,empty:Boolean(first(s.empty) || word(body, w.empty)),remaining,used:num,
+      rows:jobCards().length,empty:Boolean(first(s.empty) || word(body, w.empty)),remaining,used:num,
       diagnostic:body.length < 200 ? body : ""};
   }
   const cards = jobCards();
-  if (op === "cards") return {jobs:[...cards.values()].map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
+  if (op === "cards") return {jobs:cards.map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
     empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
   if (op === "scroll" || op === "restore_list") {
-    const row = [...cards.values()].at(-1)?.el;
+    const row = cards.at(-1)?.el;
     if (!row) return failure("selector_broken", "列表中没有可用于加载下一批的卡片");
     let scrollRoot = row.parentElement;
     while (scrollRoot && scrollRoot !== document.body && !(/(auto|scroll)/.test(getComputedStyle(scrollRoot).overflowY) && scrollRoot.scrollHeight > scrollRoot.clientHeight)) {
@@ -141,15 +147,38 @@
     }
     return {scrolled:true,position};
   }
-  const target = cards.get(String(job.jobId));
+  const sameId = row=>row?.info.jobId===String(job.jobId);
+  const target = sameId(cards[job.page_order]) ? cards[job.page_order] :
+    cards.find(row=>sameId(row) && compact(row.info.title)===compact(job.title)
+      && (!job.company || compact(row.info.company)===compact(job.company)));
   if (!target || compact(target.info.title)!==compact(job.title) ||
       job.company && target.info.company && compact(target.info.company)!==compact(job.company)) {
     return failure("stale_job", "卡片已离开当前列表，或岗位 ID 与原卡片不再一致");
   }
-  const panel = first(s.panels);
+  // Older layouts nest several panel wrappers or keep an outgoing panel mounted.
+  const panels = all(s.panels).filter(visible);
+  const titleFits = el => compact(text(first(s.panel_title,el))) === compact(target.info.title);
+  const candidates = panels.filter(titleFits).filter(el => {
+    const ids = [viewModel(el)?.encryptJobId,el.dataset.jobId,el.dataset.encryptJobId].filter(Boolean);
+    return ids.every(id=>String(id)===String(job.jobId));
+  });
+  const identified = candidates.filter(el => first(s.body,el));
+  const choices = identified.length ? identified : candidates;
+  const leaves = choices.filter(el => !choices.some(child => child!==el && el.contains(child)));
+  const panel = leaves.length === 1 ? leaves[0] : (candidates.length ? null : panels[0]);
   const panelTitle = panel && text(first(s.panel_title, panel));
   const desc = panel && first(s.body, panel);
-  const jd = text(desc);
+  const panelText = text(panel);
+  // Custom templates can expose the JD as plain panel text after a section heading.
+  // Keep action labels out of the comparison so receipt-button changes are harmless.
+  const lines = panelText.split("\n").map(plain).filter(Boolean);
+  const heading = lines.findIndex(line=>w.jd_headings.includes(line.replace(/[：:]$/,"")));
+  const controls = new Set([...w.start,...w.contacted,...w.expand,...w.send,...w.stay]);
+  const metadata = new Set([target.info.title,target.info.salary,target.info.company,target.info.city,
+    target.info.degree,target.info.experience,target.info.location,...target.info.tags].filter(Boolean));
+  const content = (heading < 0 ? lines : lines.slice(heading+1)).filter(line=>!controls.has(line));
+  const fallback = content.some(line=>!metadata.has(line)) ? content.join("\n") : "";
+  const jd = text(desc) || fallback;
   if (op === "locate" || op === "select") {
     const baseline = {title:panelTitle || "",body:jd || ""};
     if (dialogs.length) return failure("selector_broken", "当前有对话框遮挡岗位卡片，需先确认其内容");
@@ -170,15 +199,15 @@
   const selected = [target.el,target.wrapper].some(el=>el.matches(s.active_card));
   const sameTitle = Boolean(panelTitle && compact(panelTitle)===compact(target.info.title));
   const sameCompany = Boolean(panelCompany && target.info.company && compact(panelCompany)===compact(target.info.company));
-  const matches = [...cards.values()].filter(c => compact(c.info.title)===compact(target.info.title) &&
-    (!sameCompany || compact(c.info.company)===compact(target.info.company)));
+  const matches = new Set(cards.filter(c => compact(c.info.title)===compact(target.info.title) &&
+    (!sameCompany || compact(c.info.company)===compact(target.info.company))).map(c=>c.info.jobId));
   const changed = job.before && compact(job.before.body)!==compact(jd);
   const drift = panelIds.size && (panelIds.size!==1 || !panelIds.has(String(job.jobId))) ||
     panelCompany && target.info.company && !sameCompany;
   let identityBasis = "";
   if (!drift && sameTitle && jd) {
     if (panelIds.size === 1) identityBasis = "panel_id";
-    else if (matches.length === 1) {
+    else if (matches.size === 1) {
       if (sameCompany) identityBasis = "unique_title_company";
       else if (selected) identityBasis = "selected_card";
       else if (changed) identityBasis = "changed_panel";
@@ -219,7 +248,7 @@
     const fields = values(s.panel_tags,panel);
     const boss = first(s.panel_boss,panel);
     const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
-    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,full_text:decode(text(panel)),account_name:account,
+    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(panelText),account_name:account,
       salary:rawSalary,salary_decrypted:decode(rawSalary),city:text(first(s.panel_city,panel)) || target.info.city,
       company:panelCompany || target.info.company,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
       degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
@@ -235,7 +264,11 @@
     button.click(); return {clicked:true};
   }
   if (op==="send") {
-    if (sendEl && !proof && !sentFailure) {sendEl.click();return {clicked:true};}
+    if (sendEl && !proof && !sentFailure) {
+      const explicit_send = exact(sendEl,w.explicit_send);
+      sendEl.click();
+      return {clicked:true,explicit_send};
+    }
     return {clicked:false};
   }
   if (op==="stay") {if(stayEl)stayEl.click();return{clicked:!!stayEl};}

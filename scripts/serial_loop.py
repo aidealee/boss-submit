@@ -1,7 +1,7 @@
 """Windows CLI for WorkBuddy and the independent boss-submit skill."""
 import argparse
+import atexit
 import json
-import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -11,12 +11,16 @@ sys.path.insert(0, str(SKILL_DIR))
 sys.dont_write_bytecode = True
 
 from browser import BrowserError
-from storage import exclusive
+from ledger import Ledger
+from policy import startup_selfcheck
+from reporting import refresh_report_on_exit
+from storage import RunLocked, exclusive, work_dir
 from workflow import Workflow
 
 STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
          "init", "confirm", "resume", "next-batch", "build-queue", "read", "write-decision",
-         "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed", "finish", "status")
+         "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
+         "import-history", "finish", "status")
 
 
 def parser():
@@ -25,9 +29,11 @@ def parser():
     p.add_argument("--step", required=True, choices=STEPS)
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="指定个人画像 JSON。")
+    p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
     p.add_argument("--daemon-url", help="已连接 Chrome 的 Kimi 本地桥接地址。")
-    p.add_argument("--index", type=int, help="当前队列的序号，从 1 开始。")
-    p.add_argument("--decision", choices=("APPROVE","REJECT","NEED_JD"))
+    p.add_argument("--index", type=int, help="read/decide 的岗位序号；build-queue 时取前 N 个，0 表示全部。")
+    p.add_argument("--decision", choices=("APPROVE","REJECT"))
+    p.add_argument("--reread", action="store_true", help="在当前岗位重新读取完整 JD 以补充判断依据。")
     p.add_argument("--decision-file", help="WorkBuddy 对当前岗位的完整 JSON 决策。")
     p.add_argument("--reason", default="", help="判定、人工核对或结束的具体理由。")
     p.add_argument("--sub-file", help="地点、职能、薪资、方向四项判定 JSON。")
@@ -52,12 +58,32 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser().parse_args()
-    directory = Path(args.work_dir or os.environ.get("BOSS_WORK_DIR") or Path.home()/".boss-submit").expanduser().resolve()
+    directory = work_dir(args.work_dir)
     try:
         if args.ack_risk and args.step != "init":
             raise ValueError("--ack-risk 仅用于 init。")
+        if args.reread and args.step != "read":
+            raise ValueError("--reread 仅用于 read。")
         if args.include_terminal and args.step != "reset-failed":
             raise ValueError("--include-terminal 仅用于 reset-failed。")
+        if args.step == "status" and directory.is_dir():
+            atexit.register(refresh_report_on_exit, directory)
+            try:
+                with exclusive(directory, step="status"):
+                    current = Workflow(directory, args)
+                    Ledger(directory).write_unified(current.s.get("session_id", ""), stream=False)
+            except RunLocked:
+                pass  # Readers can still inspect the committed snapshot during an active step.
+        operational = {"init", "confirm", "resume", "next-batch", "build-queue", "read", "decide",
+                       "write-decision", "evolve", "add-keyword", "navigate-search", "reconcile",
+                       "reset-failed", "import-history", "finish"}
+        if args.step in operational:
+            check = startup_selfcheck()
+            if check["critical"]:
+                raise ValueError("启动自检失败：" + "；".join(map(str, check["critical"])))
+            if check["warnings"]:
+                print("启动自检：" + "；".join(map(str, check["warnings"])), file=sys.stderr)
+            atexit.register(refresh_report_on_exit, directory)
         guard = nullcontext() if args.step in {"status", "probe-read"} else exclusive(directory, step=args.step)
         with guard:
             result = Workflow(directory, args).run()

@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.10 或更高版本，运行依赖均在 Python 标准库内。
+WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -19,7 +19,7 @@ WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记
 
 在 Google Chrome 中打开求职时使用的浏览器配置文件，登录 BOSS 直聘。在同一配置文件启用 Kimi WebBridge 并连接本机服务。首次安装请使用官方 Chrome 扩展和 Kimi 指南中的 Windows「搭配 Local Agent」步骤。已有服务可以沿用。Skill 只调用普通 WebBridge 接口，扩展在内部执行所需的 CDP 操作。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
 
-WorkBuddy 可以代为执行以下命令。手动运行时，先切换到已安装的技能目录；若电脑使用 `python` 命令，请把下面的 `py -3` 替换成相应的 Python 3.10+ 解释器。
+WorkBuddy 可以代为执行以下命令。手动运行时，先切换到已安装的技能目录；若电脑使用 `python` 命令，请把下面的 `py -3` 替换成相应的 Python 3.9+ 解释器。
 
 ```powershell
 Set-Location (Join-Path $env:USERPROFILE '.workbuddy\skills\boss-submit')
@@ -27,7 +27,7 @@ py -3 .\scripts\serial_loop.py --step setup
 py -3 .\scripts\serial_loop.py --step doctor
 ```
 
-`setup` 在数据目录创建 `user_profile.json`。请填写目标城市 `target_city`、城市选择器对应的九位 `city_code`、搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和当日目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界；`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
+`setup` 在数据目录创建 `user_profile.json`。请填写目标城市 `target_city`、城市选择器对应的九位 `city_code`、搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和累计成功目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界；`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
 
 要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，或追加 `--keyword "搜索词"`，在画像指定的城市查找。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
 
@@ -39,7 +39,7 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 | 目的 | WorkBuddy 指令示例 | 对应步骤 |
 | --- | --- | --- |
-| 开始或进入已有会话 | 使用 boss-submit 开始今天的任务 | `--step init` |
+| 开始新会话，重置当轮页面、队列与换词进度 | 使用 boss-submit 开始今天的任务 | `--step init` |
 | 查看今日、会话及累计数量 | 查看 boss-submit 进度 | `--step status` |
 | 接着上一次的岗位处理 | 使用 boss-submit 从断点继续 | `--step resume` |
 | 结束并生成 HTML | 结束本次 boss-submit 投递并生成汇报 | `--step finish` |
@@ -50,15 +50,34 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 ### 归档失败记录与查看占用
 
-已明确未送达的定位或连接错误在下轮仍可进入候选。成功、已沟通和职位已下线等结果继续参与去重。曾经点击沟通而送达情况不明的岗位保留待核对状态。用 `status` 查看进度和占用信息；并行查询直接读取已保存的快照。
+已明确未送达的定位或连接错误在下轮仍可进入候选。成功、已沟通和职位已下线等结果继续参与去重。曾经点击沟通而送达情况不明的岗位保留待核对状态。用 `status` 查看进度和占用信息；空闲时 status 刷新统一统计；有写入步骤正在执行时读取已提交的快照。
 
 - `py -3 .\scripts\serial_loop.py --step reset-failed` 将可重试的失败事件先归档到数据目录，再从活动记录中移除。保存归档失败时，中止清理。只有主动指定 `--include-terminal` 才一并清理终止类失败。成功记录和未核实的发送有独立保护。
 - `py -3 .\scripts\run_lock.py --info` 显示持有者、步骤和开始时间。进程退出后 Windows 自动释放互斥锁。可用 `--clear` 清理残留的占用说明。
 - `py -3 .\scripts\run_lock.py --clear --force` 请求当前版本的持有者在安全边界退出。已发出的沟通优先核对回执，再释放锁。命令返回 `pending` 时可用 `--info` 查看进展。旧版进程没有停止令牌时，需等待它退出。
 
+## 独立工具
+
+在安装目录运行以下入口，或让 WorkBuddy 调用相应脚本。各工具的 `--help` 列出完整参数。画像模板中的城市、方向和词表示例供首次填写时参考。
+
+| 用途 | PowerShell 调用 |
+| --- | --- |
+| 按当前列表中的岗位 ID 读取详情并保存 | `py -3 scripts/jd_reader.py JOB_ID --output jd.json` |
+| 从推荐页按指定批大小加载至穷尽，在完成每批后保存进度 | `py -3 scripts/recommend_loader.py --batch-size 50`，加 `--reset` 从头采集 |
+| 导出当前列表卡片及薪资摘要 | `py -3 scripts/surface_cache.py --output cards.json` |
+| 在本地初筛一个岗位或岗位数组 | `py -3 scripts/job_filter.py --input cards.json --profile user_profile.json --json` |
+| 限定串行队列的长度 | `py -3 scripts/serial_loop.py --step build-queue --index 10` |
+| 查看选词依据、下一个词或重置换词状态 | `py -3 scripts/keyword_evolver.py --action evaluate`，可换成 `next-keyword` 或 `reset` |
+| 合并指定目录的旧版双台账，可重复执行 | `py -3 scripts/serial_loop.py --step import-history --source-dir .\old-data` |
+| 查看统一统计、选择进度源并生成报告 | `py -3 scripts/stats_core.py`；`py -3 scripts/report_builder.py --progress stream_progress.json --output report.html` |
+| 诊断规则、环境与当前职位页 | `py -3 scripts/selfcheck.py`；`py -3 scripts/env_check.py --snapshot page.json --screenshot page.png` |
+| 发送已审批的岗位批次，限制本次处理数并保存进度 | `py -3 scripts/deliver_engine.py approved.json --max 3 --progress batch.json` |
+
+最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。预审批文件的岗位须能在已绑定的实际列表上重新定位，进度按岗位和发送操作去重。
+
 ## 配置与数据
 
-默认数据目录是当前用户的 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
+显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录；其余情况使用 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
 
 ```powershell
 $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
@@ -75,7 +94,7 @@ $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 | `delivery_unified.json`、`投递汇总.html` | 按岗位 ID 汇总的同源统计、明细和可离线打开的中文网页。 |
 | `stream_progress.json` | 从同一次统计快照导出的兼容视图，成功和失败列表沿用原版的 `delivered`、`failed` 字段。跳过、排除及待确认结果各列一组。 |
 
-迁移时先结束当前步骤，再将整个数据目录复制到新位置并让 WorkBuddy 指向该目录。只迁移 HTML 或单个进度文件会丢失去重与恢复所需的信息。更换 `BOSS_WORK_DIR` 会切换正在使用的历史记录。北京时间的自然日决定目标计数，报告分别展示今日、当前会话与跨会话累计数。设有多个方向时，报告还会列出各方向当天已搜、完整搜毕和仍需补足的关键词数量，以及这些搜索带来的成功投递数。
+迁移时先结束当前步骤，再将整个数据目录复制到新位置并让 WorkBuddy 指向该目录。只迁移 HTML 或单个进度文件会丢失去重与恢复所需的信息。更换 `BOSS_WORK_DIR` 会切换正在使用的历史记录。画像目标使用工作目录内累计去重成功数。北京时间的自然日用于今日统计和平台限额。报告分别展示今日、当前会话与跨会话累计数。设有多个方向时，报告还会列出各方向当天已搜、完整搜毕和仍需补足的关键词数量，以及这些搜索带来的成功投递数。
 
 ## 规则来源与维护
 
@@ -83,6 +102,6 @@ $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 
 薪资筛选取月薪区间的上限。实习岗位可按日等单位报价，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。标题或 JD 明确用工性质为兼职的岗位，以及其他按时、天、周或次计酬的非实习岗位，按兼职条件核实核心方向、雇主成立年限和企业背景。
 
-投递后缺少送达证据时，账本将该条记录列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
+平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 
-多方向投递默认遵守当日目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。
+多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。
