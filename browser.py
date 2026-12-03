@@ -1,12 +1,10 @@
 """Google Chrome Kimi WebBridge client for the local BOSS page instructions."""
 
-import ctypes
 import json
 import os
 import re
 import subprocess
 import time
-from ctypes import wintypes
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -17,6 +15,15 @@ from storage import check_stop_requested
 
 ROOT = Path(__file__).resolve().parent
 CHROME_EXTENSION = "fldmhceldgbpfpkbgopacenieobmligc"
+# Evaluated in the extension's actual target browser, before any site operation.
+CHROME_KIND_JS = r"""(() => {
+  const ua = navigator.userAgent || "";
+  const brands = (navigator.userAgentData?.brands || []).map(item => item.brand);
+  if (!/\bChrome\/\d+/.test(ua) || /\b(?:Edg(?:A|iOS)?|OPR|Vivaldi|YaBrowser|SamsungBrowser)\//i.test(ua)
+      || navigator.brave || brands.some(b => /Edge|Opera|Brave|Vivaldi|Yandex|Samsung/i.test(b))) return "other";
+  if (brands.includes("Google Chrome")) return "chrome";
+  return brands.length ? "other" : "unbranded";
+})()"""
 COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot",
             "close_tab", "finish_browser_work", "mark_tab"}
 OPERATIONS = set("inspect cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
@@ -92,6 +99,8 @@ def _chrome_peer(port):
     """Check for a connected Chrome process; the daemon reports the active extension."""
     if os.name != "nt":
         return False
+    import ctypes
+    from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.OpenProcess.restype = wintypes.HANDLE
@@ -101,6 +110,7 @@ def _chrome_peer(port):
     netstat = Path(os.environ["SystemRoot"]) / "System32" / "netstat.exe"
     table = subprocess.check_output([str(netstat), "-ano", "-p", "tcp"], timeout=8,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
+    chrome_seen = False
     for line in table.decode("ascii", errors="ignore").splitlines():
         fields = line.split()
         if (len(fields) != 5 or fields[2] != f"127.0.0.1:{port}" or fields[3] != "ESTABLISHED"
@@ -117,13 +127,15 @@ def _chrome_peer(port):
             length = wintypes.DWORD(len(image))
             if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
                 continue
-            # An inactive browser can keep an HTTP connection to the daemon.
-            # Its socket says nothing about which extension receives commands.
-            if Path(image.value).name.lower() == "chrome.exe":
-                return True
+            name = Path(image.value).name.lower()
+            if name == "chrome.exe":
+                chrome_seen = True
+            elif name in {"msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe", "firefox.exe"}:
+                # Open connections from two browsers cannot identify the active extension.
+                return False
         finally:
             kernel.CloseHandle(handle)
-    return False
+    return chrome_seen
 
 
 class Browser:
@@ -144,6 +156,8 @@ class Browser:
             raise BrowserError("wrong_landing","已保存的目标页不属于 BOSS 职位列表，请恢复任务")
         self.timing = self.plan["timing"]
         self.identified = False
+        self.identity_source = None
+        self.identity_tab = None
 
     def _page_key(self, url):
         """Compare list addresses and strip tracking values before persisting them."""
@@ -173,6 +187,8 @@ class Browser:
             return json.loads(response.read().decode("utf-8"))
 
     def _recover_endpoint(self):
+        if os.name != "nt":
+            raise BrowserError("bridge_error", "无法访问 WebBridge。请检查宿主服务以及当前环境可达的 KIMI_WEBBRIDGE_URL 回环地址")
         binary = Path.home() / ".kimi-webbridge" / "bin" / "kimi-webbridge.exe"
         if not binary.is_file():
             raise BrowserError("bridge_error", "找不到 WebBridge 本地服务，请先在 Chrome 中配置 Kimi 扩展与本机服务")
@@ -205,17 +221,63 @@ class Browser:
                     continue
         raise BrowserError("bridge_error", "现有的 WebBridge 本地服务未能启动，请查看其状态")
 
-    def _check_chrome(self, info):
-        if not info.get("extension_connected") or info.get("extension_id") != CHROME_EXTENSION:
+    def _check_extension(self, info):
+        if info.get("extension_connected") is not True or info.get("extension_id") != CHROME_EXTENSION:
             raise BrowserError("bridge_error", "请在 Google Chrome 的 Kimi 扩展中连接此 WebBridge 本机服务")
         if not info.get("tab_id_arg"):
             raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
-        if not _chrome_peer(self.port):
-            raise BrowserError("bridge_error", "无法确认 WebBridge 的浏览器连接来自 Chrome，请检查 Kimi 扩展的本机服务地址")
         self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
         # This build omits "keep" only for unmarked tabs. Recheck the version
         # after reconnects before interpreting missing markers as disposable.
         self.known_keep_metadata = self.lifecycle and info.get("extension_version") == "2.0.37"
+
+    def _native_witness(self):
+        try:
+            return _chrome_peer(self.port)
+        except (OSError, KeyError, AttributeError, subprocess.SubprocessError):
+            return False
+
+    def _identity_command(self, action, args):
+        # Borrowing in a separate session leaves the business session's tab and workId intact.
+        reply = self._request("/command", {"session": "boss-submit-chrome-identity", "action": action, "args": args})
+        return (reply.get("data") or {}) if reply.get("ok") else {}
+
+    def _tab_brand(self, tab_id):
+        result = self._identity_command("evaluate", {"tabId": tab_id, "code": CHROME_KIND_JS})
+        return result.get("value")
+
+    def _confirm_browser(self):
+        # Cache only the tab address. Read brand evidence again after each reconnect or new command.
+        cached_tab = self.identity_tab
+        brand = self._tab_brand(cached_tab) if cached_tab is not None else None
+        if brand not in ("chrome", "other"):
+            # Some HTTPS pages can hide client hints. Try another visible page
+            # before relying on host evidence. A detached witness can be reattached.
+            unbranded_tab = cached_tab if brand == "unbranded" else None
+            self.identity_tab = None
+            tabs = self._identity_command("list_browser_tabs", {}).get("tabs", [])
+            candidates = [t for t in tabs if type(t.get("tabId")) is int and
+                          urlsplit(t.get("url") or "").scheme == "https"]
+            candidates.sort(key=lambda t: (not bool(self._page_key(t["url"])), not t.get("active")))
+            for tab in candidates:
+                tid = tab["tabId"]
+                if tid == unbranded_tab:
+                    continue
+                if self._identity_command("attach_tab", {"tabId": tid}).get("tabId") != tid:
+                    continue
+                brand = self._tab_brand(tid)
+                if brand in ("chrome", "other"):
+                    self.identity_tab = tid
+                    break
+        if brand == "chrome":
+            self.identity_source = "webbridge_page"
+        elif brand in (None, "unbranded") and self._native_witness():
+            self.identity_source = "windows_peer"
+        else:
+            self.identity_source = None
+            if brand == "other":
+                raise BrowserError("bridge_error", "WebBridge 当前连接的浏览器不是 Google Chrome，请检查扩展所连接的浏览器")
+            raise BrowserError("bridge_error", "无法核实 Google Chrome 身份。请在连接扩展的 Chrome 中打开 BOSS 直聘 HTTPS 职位页后重试")
 
     def check(self):
         try:
@@ -225,14 +287,16 @@ class Browser:
                 if isinstance(err, HTTPError):
                     raise
                 info = self._recover_endpoint()
-            self._check_chrome(info)
+            self._check_extension(info)
+            self._confirm_browser()
         except (OSError, ValueError, subprocess.SubprocessError) as err:
             raise BrowserError("bridge_error", f"无法识别 Chrome 的 WebBridge 服务：{err}") from err
         self.identified = True
-        return {key:info.get(key) for key in ("version","extension_version","extension_id","port",
-                                               "extension_connected","capabilities","tab_id_arg")}
+        result = {key:info.get(key) for key in ("version","extension_version","extension_id","port",
+                                                 "extension_connected","capabilities","tab_id_arg")}
+        return dict(result, chrome_identity=self.identity_source)
 
-    def _command(self, action, args=None, *, read_only=False):
+    def _command(self, action, args=None, *, read_only=False, page_guarded=False):
         # An already submitted greeting still needs its receipt and durable outcome.
         if not getattr(self, "attempted", False):
             check_stop_requested()
@@ -244,7 +308,10 @@ class Browser:
         for attempt in range(attempts):
             try:
                 status = self._request("/status", timeout=3)
-                self._check_chrome(status)
+                self._check_extension(status)
+                # Site evaluate checks the target's brand in the same call as its DOM operation.
+                if not (action == "evaluate" and page_guarded):
+                    self._confirm_browser()
                 response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
                 error = response.get("error") or {}
                 temporary = isinstance(error,dict) and error.get("code") in {"timeout","command_timeout","transport_error"}
@@ -272,10 +339,14 @@ class Browser:
             parameters["expectedUrl"] = self.expected_url
         if self.expected_user:
             parameters["expectedUser"] = self.expected_user
+        if not self.identified:
+            self.check()
+        native = self.identity_source == "windows_peer" and self._native_witness()
         inputs = ",".join(json.dumps(item, ensure_ascii=False) for item in (self.plan, name, parameters))
-        code = f"{self.runtime}({inputs})"
+        code = f"{self.runtime}({inputs}, {CHROME_KIND_JS}, {json.dumps(native)})"
         result = self._command("evaluate", {"tabId":self.tab_id,"code":code},
-                               read_only=name in {"inspect","cards","detail","inspect_delivery"}).get("value")
+                               read_only=name in {"inspect","cards","detail","inspect_delivery"},
+                               page_guarded=True).get("value")
         if not isinstance(result, dict):
             raise BrowserError("bridge_error", f"本地指令 {name} 返回格式异常")
         if result.get("error"):

@@ -1,17 +1,19 @@
 ---
 name: boss-submit
-description: 在 Windows 11 的 WorkBuddy 中使用现有 Google Chrome Kimi WebBridge 按个人画像搜索 BOSS 直聘职位、逐条读完整 JD、判断并投递，支持同权方向换词、进度查询、断点恢复和 HTML 汇报。当用户要求使用 boss-submit、开始或继续 BOSS 求职投递、配置画像或查看其投递结果时使用。
+description: 在 WorkBuddy 或 Dot 中使用已连接的 Google Chrome Kimi WebBridge 按个人画像搜索 BOSS 直聘职位、逐条读完整 JD、判断并投递，支持同权方向换词、进度查询、断点恢复和 HTML 汇报。当用户要求使用 boss-submit、开始或继续 BOSS 求职投递、配置画像或查看其投递结果时使用。
 metadata:
-  version: "1.3.1"
+  version: "1.3.2"
 ---
 
 # boss-submit
 
-WorkBuddy 负责逐条判断与循环调度。调用本技能目录内的 `scripts/serial_loop.py`。安装、更新、数据路径、上游公开版本与差异见 [Windows 使用说明](INSTALL.md)。
+当前 Agent 负责逐条判断与循环调度。调用本技能目录内的 `scripts/serial_loop.py`。安装、更新、数据路径、上游公开版本与差异见 [Windows 使用说明](INSTALL.md)。
 
 ## 启动
 
-在 PowerShell 使用下方入口。后续示例中的 `STEP` 代表 `& $python $entry --step`，实际运行时展开成这条命令。每次调用读回 JSON 的 `ok`、`data.next` 和停机原因。每次 shell 独立时重新确定路径。
+在 Dot 中，从技能目录用 `python3 scripts/serial_loop.py --step status` 调用；后续步骤沿用同一解释器和数据目录。WebBridge 地址使用 Dot 可访问的现有回环端点，可通过 `KIMI_WEBBRIDGE_URL` 指定。环境诊断用 `--step doctor`，可在返回的 `bridge.chrome_identity` 查看 Chrome 身份证据来源。
+
+在 Windows WorkBuddy 的 PowerShell 中使用下方入口。后续示例中的 `STEP` 代表 `& $python $entry --step`，实际运行时展开成这条命令。每次调用读回 JSON 的 `ok`、`data.next` 和停机原因。每次 shell 独立时重新确定路径。
 
 ```powershell
 $skill = Join-Path $env:USERPROFILE '.workbuddy\skills\boss-submit'

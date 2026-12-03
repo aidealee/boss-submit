@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.3",
+  "plan_version": "2026.11.26b-local.4",
   "runtime": "page-ops.js",
   "operations": ["inspect", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {

@@ -1,5 +1,5 @@
 // Called by the local WebBridge adapter with a JSON argument; no network or storage APIs.
-(function runPageOperation(plan, op, job) {
+(function runPageOperation(plan, op, job, browserKind, windowsChromePeer) {
   "use strict";
   const s = plan.selectors, w = plan.words;
   const plain = x => String(x ?? "").trim();
@@ -12,10 +12,8 @@
   const exact = (el, terms) => terms.includes(text(el));
   const values = (sel, scope) => all(sel, scope).map(text).filter(Boolean);
   const failure = (error, detail) => ({error, detail});
-  const brands = navigator.userAgentData?.brands;
-  const chromePage = /\bChrome\/\d+/.test(navigator.userAgent) && !/\b(?:Edg|OPR)\//.test(navigator.userAgent)
-    && (!brands?.length || brands.some(entry => entry.brand === "Google Chrome"));
-  if (!chromePage) return failure("bridge_error", "当前页面没有 Google Chrome 身份标记");
+  if (browserKind !== "chrome" && !(browserKind === "unbranded" && windowsChromePeer === true))
+    return failure("bridge_error", "当前页面没有可核实的 Google Chrome 身份标记");
   const path = location.pathname, url = location.href;
   if (plan.urls.verification_paths.some(p => path.toLowerCase().includes(p))) return failure("risk_control", "平台跳转至验证页面：" + path);
   const loginHost = /^(?:login|passport)\.zhipin\.com$/.test(location.hostname);

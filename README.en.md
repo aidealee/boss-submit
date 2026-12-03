@@ -19,6 +19,8 @@
 
 The installer places the skill in `%USERPROFILE%\.workbuddy\skills\boss-submit`. Open a new WorkBuddy conversation. If the skill still does not appear, restart WorkBuddy and open a new conversation.
 
+In Dot, run `python3 scripts/serial_loop.py --step doctor` from the skill directory to verify the connected Chrome browser. The skill can read the browser brand through WebBridge when host processes are inaccessible. [Dot connection guide (Chinese)](INSTALL.md#在-dot-中连接-chrome)
+
 ## First use
 
 > Use boss-submit to set up my job search profile.

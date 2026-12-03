@@ -19,6 +19,8 @@
 
 安装目录是 `%USERPROFILE%\.workbuddy\skills\boss-submit`。安装后打开新的 WorkBuddy 对话。若技能还未出现在列表中，重启 WorkBuddy 再打开新对话。
 
+Dot 中可从技能目录用 `python3 scripts/serial_loop.py --step doctor` 核验已连接的 Chrome WebBridge。配置说明见 [Dot 连接方式](INSTALL.md#在-dot-中连接-chrome)。
+
 ## 第一次使用
 
 > 使用 boss-submit，帮我建立求职画像。

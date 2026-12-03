@@ -78,6 +78,12 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。预审批文件的岗位须能在已绑定的实际列表上重新定位，进度按岗位和发送操作去重。
 
+## 在 Dot 中连接 Chrome
+
+使用 Dot 已连通的 Kimi WebBridge 回环端点。在技能目录运行 `python3 scripts/serial_loop.py --step doctor`。如端口不同，将 `KIMI_WEBBRIDGE_URL` 设置为 Dot 内可达的 `http://127.0.0.1:端口`。在 Dot 与 WorkBuddy 中继续同一任务时，应指向同一份可访问的数据目录及画像。
+
+诊断结果 `bridge.chrome_identity` 为 `webbridge_page` 时，程序已通过扩展读取实际浏览器的 Google Chrome 品牌。它优先借用已开的 BOSS 职位页，只读取浏览器标记。如当前没有可核实的页面，可在连接扩展的 Chrome 打开一个 HTTPS 职位页后重试。`windows_peer` 表示使用了本机 Windows 的 Chrome 连接证据。登录账号、城市、岗位 ID 和详情继续在实际职位页内核对。
+
 ## 配置与数据
 
 显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录；其余情况使用 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
