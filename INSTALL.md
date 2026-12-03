@@ -40,9 +40,12 @@ py -3 .\scripts\serial_loop.py --step doctor
 | 目的 | WorkBuddy 指令示例 | 对应步骤 |
 | --- | --- | --- |
 | 开始新会话，重置当轮页面、队列与换词进度 | 使用 boss-submit 开始今天的任务 | `--step init` |
+| 本轮新增确认送达 N 个岗位 | 使用 boss-submit，再投 3 个 | `--step init --additional 3` |
 | 查看今日、会话及累计数量 | 查看 boss-submit 进度 | `--step status` |
 | 接着上一次的岗位处理 | 使用 boss-submit 从断点继续 | `--step resume` |
 | 结束并生成 HTML | 结束本次 boss-submit 投递并生成汇报 | `--step finish` |
+
+定量追加任务使用原画像，从本轮 0 个开始计数，沿用全部历史去重。送达提示、沟通按钮在本次操作后变为已沟通，或人工核实成功可计入。单独点击发送和普通弹窗保留在待核对列表。若这些发送占满剩余名额，先核对回执；核实失败后腾出名额继续。同名岗位按各自 ID 处理，无法确认身份的单条会跳过。`status`、`resume` 可查看或继续这轮任务。
 
 上表的步骤参数均接在 `py -3 .\scripts\serial_loop.py` 后。每条命令只负责一个步骤，完整执行由 WorkBuddy 根据返回的 `next` 调度。登录验证、验证码、平台安全限制和明确的沟通限额会暂停流程并保留状态。请在原 Chrome 标签处理，看过停机原因后再让 WorkBuddy 继续。若投递过程中断，应核对原页面或沟通记录，由 `reconcile` 处理已登记的操作；待确认岗位会阻止重复联系。
 
@@ -102,6 +105,6 @@ $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 
 薪资筛选取月薪区间的上限。实习岗位可按日等单位报价，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。标题或 JD 明确用工性质为兼职的岗位，以及其他按时、天、周或次计酬的非实习岗位，按兼职条件核实核心方向、雇主成立年限和企业背景。
 
-平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
+常规累计模式中，平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 
 多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。

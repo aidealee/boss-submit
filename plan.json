@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.2",
+  "plan_version": "2026.11.26b-local.3",
   "runtime": "page-ops.js",
   "operations": ["inspect", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {
@@ -61,6 +61,7 @@
     "contacted": ["继续沟通", "已沟通", "已沟通过"],
     "expand": ["展开全部", "展开全文", "查看全部", "展开更多"],
     "proof": ["已向BOSS发送消息", "如需修改打招呼内容", "招呼已发送", "招呼发送成功"],
+    "delivery_proof": ["已向BOSS发送消息", "招呼已发送", "招呼发送成功"],
     "draft": ["自我介绍一下", "打招呼内容", "发送招呼", "打招呼"],
     "send": ["发送", "发送招呼", "发送消息", "确定", "好"],
     "explicit_send": ["发送", "发送招呼", "发送消息"],

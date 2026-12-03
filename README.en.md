@@ -30,6 +30,7 @@ Enter your target city, the nine-digit city code from the URL when you select th
 | Check that Chrome can read a vacancy | Use boss-submit to read one job card and its full description without contacting the employer. |
 | Start contacting employers | Use boss-submit to start today’s applications using my profile. |
 | Check progress | Show today’s boss-submit progress. |
+| Request three more confirmed contacts | Use boss-submit to contact three more employers. The round starts at zero and keeps the existing profile and contact history. |
 | Continue an existing run | Resume boss-submit from the last checkpoint. |
 | Finish and read the report | Finish this boss-submit run and generate the HTML report. |
 

@@ -27,6 +27,8 @@ def parser():
     p = argparse.ArgumentParser(description="通过 Chrome Kimi WebBridge 按画像逐条读取和投递 BOSS 直聘岗位。",
                                 allow_abbrev=False)
     p.add_argument("--step", required=True, choices=STEPS)
+    p.add_argument("--additional", type=int, metavar="N",
+                   help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="指定个人画像 JSON。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
@@ -60,6 +62,8 @@ def main():
     args = parser().parse_args()
     directory = work_dir(args.work_dir)
     try:
+        if args.additional is not None and (args.step != "init" or args.additional <= 0):
+            raise ValueError("--additional 只用于 init，需要一个正整数。")
         if args.ack_risk and args.step != "init":
             raise ValueError("--ack-risk 仅用于 init。")
         if args.reread and args.step != "read":

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
-from storage import Checkpoint, RunLocked, exclusive, work_dir
+from storage import Checkpoint, RunLocked, exclusive, read_json, work_dir
 
 
 LABELS = {
@@ -104,7 +104,7 @@ def _jobs(title, rows, *, empty=False, fold=False):
             ("序号", "岗位 / 公司", "薪资", "行业", "结果", "判定与回执"),
             ((str(i), f'<b>{_text(r.get("title") or r["jobId"])}</b><br>{_text(r.get("company"))}',
               _text(r.get("salary")), _text(r.get("industry") or "未知"),
-              f'{_text("按点击计入成功" if _receipt_kind(r) == "send_button" else LABELS[r["status"]])}<br><small>{_text(r["date"])}</small>', _note(r))
+              f'{_text("按点击计入成功" if r["status"] == "success" and _receipt_kind(r) == "send_button" else LABELS[r["status"]])}<br><small>{_text(r["date"])}</small>', _note(r))
              for i, r in enumerate(rows, 1)),
         )
     else:
@@ -225,6 +225,8 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
             raise ValueError(f"找不到进度文件 {source}")
         if source == path.resolve():
             raise ValueError("汇报输出路径与输入的进度文件相同。")
+        exported = read_json(source)
+        round_progress = exported.get("round_progress") if isinstance(exported, dict) else None
         with tempfile.TemporaryDirectory(prefix="boss-submit-report-") as tmp:
             ledger = Ledger(tmp)
             imported = ledger._import_history(source, required=True, allow_export=True)
@@ -237,17 +239,23 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
         if state is None:
             state = Checkpoint(root).state
         stats = Ledger(root).write_unified(session_id or state.get("session_id", ""))
+        round_progress = stats.get("round_progress")
     target = target if target is not None else state.get("daily_target")
     total, today = stats["cumulative"], stats["today"]
     rows = []
     for label, scope in (("今日", "today"), ("当前会话", "session"), ("全部会话", "cumulative")):
         rows.append([_text(label)] + [str(stats[scope][key]) for key in LABELS])
     headline = _table(["统计范围", *LABELS.values()], rows)
+    if (isinstance(round_progress, dict) and type(round_progress.get("confirmed")) is int
+            and type(round_progress.get("target")) is int):
+        goal = _metric(f'{round_progress["confirmed"]} / {round_progress["target"]}', "本轮新增确认送达 / 本轮目标")
+    elif target is not None:
+        goal = _metric(f'{total["success"]} / {target}', "累计成功 / 画像目标")
+    else:
+        goal = _metric(today["success"], "今日已投")
     metrics = "".join([
         _metric(total["success"], "累计成功投递"), _metric(total["failed"], "累计投递失败"),
-        _metric(len(stats["industries"]), "已投递行业分组"),
-        _metric(f'{total["success"]} / {target}', "累计成功 / 本轮目标") if target is not None
-        else _metric(today["success"], "今日已投"),
+        _metric(len(stats["industries"]), "已投递行业分组"), goal,
     ])
     split = stats["session_decisions"]
     paragraph = (f'本次会话通过 {split["approved"]} 个岗位，规则排除 {split["rule_rejected"]} 个，'

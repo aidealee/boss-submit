@@ -131,6 +131,7 @@ class Browser:
         self.tab_id = tab_id
         self.borrowed_tab = None
         self.expected_user = ""
+        self.wait_for_confirmation = False
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
         self.http = build_opener(ProxyHandler({}), _NoRedirect())
@@ -481,19 +482,20 @@ class Browser:
         return self._verified_page(require_cards=True,allow_empty=True)
 
     def align_card(self, job, *, allow_rebind=True):
+        """Recover a moved card's position while retaining its original job ID."""
         rows = self.surface()
-        same_id = [row for row in rows if str(row["jobId"]) == str(job["jobId"])]
-        match = next((r for r in same_id if r["page_order"]==job.get("page_order")),None)
-        if match is None and same_id:
-            match = next((r for r in same_id if all(not job.get(k) or r.get(k)==job[k] for k in ("title","company"))),same_id[0])
-        if match is None and allow_rebind:
-            exact = [row for row in rows if job.get("title") and row["title"] == job["title"]
-                     and (not job.get("company") or row.get("company") == job["company"])]
-            match = exact[0] if len(exact)==1 else None
-        wrong_source = job.get("source_url") and (not match or self._page_key(job["source_url"])!=match.get("source_url"))
-        stale_approval = not allow_rebind and match and any(job.get(k) and job[k]!=match.get(k) for k in ("title","company"))
-        if not match or wrong_source or stale_approval:
-            raise BrowserError("stale_job","当前页面未能唯一匹配岗位的 ID、标题、公司和来源")
+        same_id = [row for row in rows if job.get("jobId") and str(row["jobId"]) == str(job["jobId"])]
+        if not same_id:
+            if job.get("title") and any(row["title"] == job["title"] for row in rows):
+                raise BrowserError("job_identity_unverified","原岗位 ID 已离开列表，当前同名卡片不能替代原岗位")
+            raise BrowserError("stale_job","原岗位 ID 已离开当前列表")
+        if len({(row.get("title"), row.get("company")) for row in same_id}) > 1:
+            raise BrowserError("job_identity_unverified","同一岗位 ID 在当前列表对应多条相互冲突的卡片")
+        match = next((r for r in same_id if r["page_order"]==job.get("page_order")),same_id[0])
+        if job.get("source_url") and self._page_key(job["source_url"]) != match.get("source_url"):
+            raise BrowserError("wrong_landing","当前岗位卡的来源与登记的职位页不一致")
+        if any(job.get(k) and job[k]!=match.get(k) for k in ("title","company")):
+            raise BrowserError("job_identity_unverified","该 ID 的职位或公司与登记的卡片不一致")
         return {**job, **match, "page_index":match["page_order"]+1}
 
     def collect(self, seen_ids, batch_state):
@@ -574,6 +576,8 @@ class Browser:
             if detail.get("ready") and not (expanded and detail.get("has_more")):
                 return detail
             if time.monotonic()>=deadline:
+                if detail.get("identity_unverified"):
+                    raise BrowserError("job_identity_unverified","现有面板证据无法在同名或相互冲突的卡片之间确认当前岗位")
                 raise BrowserError("selector_broken","卡片仍在当前列表，但其右侧详情超时或未能唯一核验；已保留列表现场")
             time.sleep(self.timing["panel_poll_seconds"])
 
@@ -585,8 +589,12 @@ class Browser:
         arg = dict(job, before=before)
         detail = self._wait_detail(arg)
         arg["expectedJD"] = detail["jd_text"]
-        expanded = self._op("expand", arg).get("expanded")
-        if expanded:
+        expansion = self._op("expand", arg)
+        if expansion.get("identity_unverified"):
+            raise BrowserError("job_identity_unverified","展开详情前已不能核实原岗位")
+        if detail.get("has_more") and not expansion.get("expanded"):
+            return self._wait_detail(arg, expanded=True)
+        if expansion.get("expanded"):
             time.sleep(self.timing["panel_poll_seconds"])
             detail = self._wait_detail(dict(job,before=before), expanded=True)
         return detail
@@ -645,6 +653,8 @@ class Browser:
         if not latest.get("ready") or latest["jd_text"]!=jd["jd_text"]:
             raise BrowserError("stale_job","决策后页面或岗位详情已变化，不能递交")
         start = self._op("inspect_delivery",arg)
+        if not start.get("verified"):
+            raise BrowserError("job_identity_unverified","当前详情已无法归属至已审核的岗位")
         if start.get("unavailable") or start.get("button") in self.plan["words"]["contacted"]:
             return {"status":"skip","detail":start["unavailable"] or "该岗位已沟通过"}
         for _ in range(self.timing["max_popup_layers"]):
@@ -654,6 +664,8 @@ class Browser:
                 raise BrowserError("selector_broken","有未识别的弹层遮挡投递，已暂停")
             time.sleep(self.timing["delivery_poll_seconds"])
             start = self._op("inspect_delivery",arg)
+            if not start.get("verified"):
+                raise BrowserError("job_identity_unverified","关闭提示后无法确认原岗位详情")
         if start.get("proof"):
             raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
         if before_contact:
@@ -672,34 +684,43 @@ class Browser:
             raise BrowserError("stale_job","点击前的岗位身份核验未通过")
         sent = False
         clicked_send = False
+        weak_receipt = None
         deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
         while True:
             try:
                 outcome = self._op("inspect_delivery",arg)
             except BrowserError as exc:
-                if clicked_send and exc.code=="stale_job":
+                if (clicked_send or weak_receipt) and exc.code in {"stale_job","job_identity_unverified"}:
                     outcome = {"remaining":None,"used":None}
                     break
                 raise
+            if not outcome.get("verified") and (clicked_send or weak_receipt):
+                break
+            if not outcome.get("verified"):
+                return {"status":"unknown","detail":"点击后岗位面板变化，无法归属送达证据"}
             if outcome.get("failure"):
                 return {"status":"failed","detail":outcome["failure"]}
             if outcome.get("unavailable"):
                 return {"status":"skip","detail":outcome["unavailable"]}
-            if not outcome.get("verified") and clicked_send:
-                break
-            if not outcome.get("verified"):
-                return {"status":"unknown","detail":"点击后岗位面板变化，无法归属送达证据"}
             evidence = outcome.get("snippet")
+            kind = "delivery_notice" if outcome.get("delivery_notice") else "contextual_notice"
             if outcome["button"] in self.plan["words"]["contacted"]:
-                evidence = evidence or "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
+                if not outcome.get("delivery_notice"):
+                    kind = "contact_transition"
+                    evidence = "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
             if outcome.get("stay") and self._op("stay",arg).get("clicked"):
-                evidence = evidence or "已点击当前岗位送达确认框的“留在此页”"
+                if not evidence:
+                    kind = "stay_dialog"
+                    evidence = "已点击当前岗位提示框的“留在此页”"
             if evidence:
                 if outcome["dialog"] and not outcome["stay"]:
                     self._op("dismiss",arg)
-                return {"status":"success","detail":evidence,"evidence":evidence,
-                        "remaining":outcome["remaining"],"used":outcome["used"]}
-            if outcome["draft"] and not sent:
+                receipt = {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":kind,
+                           "remaining":outcome["remaining"],"used":outcome["used"]}
+                if kind in {"delivery_notice", "contact_transition"} or not self.wait_for_confirmation:
+                    return receipt
+                weak_receipt = receipt
+            if outcome["draft"] and not sent and weak_receipt is None:
                 submit = self._op("send",arg)
                 sent = bool(submit.get("clicked"))
                 clicked_send = sent and bool(submit.get("explicit_send"))
@@ -708,6 +729,8 @@ class Browser:
             if time.monotonic()>=deadline:
                 break
             time.sleep(self.timing["delivery_poll_seconds"])
+        if weak_receipt is not None:
+            return weak_receipt
         if clicked_send:
             evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"
             return {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",

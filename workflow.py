@@ -6,7 +6,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from browser import Browser, BrowserError
-from ledger import Ledger
+from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
 from policy import (LABELS, card_reject_reason, clean_keyword, decision_metadata, decision_override, decision_prompt,
                     keyword_evaluation, load_profile, parse_salary_max_k, rule_screen,
@@ -116,19 +116,40 @@ class Workflow:
         return str(write_report(self.root, self.s.get("session_id", ""), target=self.s.get("daily_target"),
                                 state=self.s, plan_version=self.plan["plan_version"]))
 
+    def target_progress(self, state=None, *, cumulative=None):
+        state = self.s if state is None else state
+        if state.get("round_id"):
+            confirmed = self.ledger.confirmed_round_success(state["round_id"])
+            target = state["round_target"]
+            return {"target_basis": "round.confirmed", "round_id": state["round_id"], "round_target": target,
+                    "round_confirmed": confirmed, "remaining": max(0, target - confirmed)}
+        total = self.ledger.cumulative_success() if cumulative is None else cumulative
+        return {"target_basis": "cumulative.success", "remaining": max(0, (state.get("daily_target") or 0) - total)}
+
+    def round_wait(self):
+        if not self.s.get("round_id"):
+            return []
+        remaining = self.target_progress()["remaining"]
+        pending = self.ledger.pending_round_contacts(self.s["round_id"])
+        return pending if 0 < remaining <= len(pending) else []
+
     def halt(self, code, detail, *, handoff_driver=None):
         s = self.s
         if not s:
             return {"code": code, "detail": detail}
         if s["phase"] != "halted":
             s["halted_from"] = s["phase"]
-        s.update(phase="halted", stop_reason=code, stop_label=STOP_LABELS.get(code, code),
+        label = STOP_LABELS.get(code, code)
+        if code == "target_reached" and s.get("round_id"):
+            label = detail = f"本轮新增确认送达已达到 {s['round_target']} 个岗位。"
+        s.update(phase="halted", stop_reason=code, stop_label=label,
                  stop_detail=str(detail), stop_at=now().isoformat(),
                  stop_manual=code not in {"target_reached", "day_changed", "daily_limit"},
                  target_met=(code == "target_reached"))
         self.save()
         self.log("stop", code=code, detail=str(detail))
-        result = {"code": code, "detail": str(detail), "report": self.report()}
+        result = {"code": code, "detail": str(detail), "report": self.report(), "next": self.next_step(),
+                  **self.target_progress()}
         if (handoff_driver or s.get("tab_id")) and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
             try:
                 driver = handoff_driver or self.browser()
@@ -142,6 +163,8 @@ class Workflow:
         if self.has_legacy_tab() and phase not in {"opening", "sending", "halted", "finished"} and not self.s.get("inflight"):
             return "resume"
         if phase in {"queue", "judgment", "decide"}:
+            if phase == "decide" and (self.s.get("decision") or {}).get("decision") == "APPROVE" and self.round_wait():
+                return "reconcile"
             step = {"queue": "read", "judgment": "write-decision", "decide": "decide"}[phase]
             return f"{step} --index {self.s['next_index']}"
         return {None: "init", "opening": "init", "confirm": "confirm", "batch": "next-batch",
@@ -164,9 +187,9 @@ class Workflow:
         summary["checkpoint"] = str(self.cp.path)
         summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
         summary.update({key: stats[key] for key in ("today", "session", "cumulative", "conflicts", "sources")})
-        summary["remaining_today"] = max(0, (s.get("daily_target") or 0) - stats["today"]["success"])
-        summary["target_basis"] = "cumulative.success"
-        summary["remaining"] = max(0, (s.get("daily_target") or 0) - stats["cumulative"]["success"])
+        if not s.get("round_id"):
+            summary["remaining_today"] = max(0, (s.get("daily_target") or 0) - stats["today"]["success"])
+        summary.update(self.target_progress(cumulative=stats["cumulative"]["success"]))
         return summary
 
     def set_tab(self, info):
@@ -194,18 +217,23 @@ class Workflow:
             p["keyword_runs"].append(dict(keyword=keyword, direction=direction, exhausted=False, delivered=0))
         self.save()
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
-        return {"page": info, "profile": self.profile, "next": self.next_step()}
+        return {"page": info, "profile": self.profile, "next": self.next_step(), **self.target_progress()}
 
     def init(self):
         s = self.s
         today = now().date().isoformat()
+        additional = getattr(self.args, "additional", None)
         if s.get("inflight"):
             raise ValueError("有一次已经登记的投递待核对。请先执行 reconcile。")
+        # An unfinished round spans new browser sessions after a pause or a date change.
+        keep_round = bool(s.get("round_id") and s.get("phase") != "finished" and not s.get("target_met") and
+                          (additional is None or additional == s["round_target"]))
         if s.get("phase") == "halted":
             code = s["stop_reason"]
             if ((code == "daily_limit" and s["date"] == today) or
-                    (code == "target_reached" and self.ledger.cumulative_success() >= self.profile["daily_target"])):
-                return {"stop": code, "next": "finish", "report": self.report()}
+                    (code == "target_reached" and additional is None and
+                     (s.get("round_id") or self.ledger.cumulative_success() >= self.profile["daily_target"]))):
+                return {"stop": code, "code": code, "next": "finish", "report": self.report(), **self.target_progress()}
             if s["stop_manual"] and not self.args.ack_risk:
                 raise ValueError(f"需要人工处理 {code} 后再执行 init --ack-risk。")
             # A new verified page replaces a stale window. The ledger remains authoritative.
@@ -214,6 +242,11 @@ class Workflow:
             raise ValueError("平台的当日硬上限仍生效。")
         if s and s["phase"] == "finished" and s.get("stop_manual") and not self.args.ack_risk:
             raise ValueError(f"人工处理 {s['stop_reason']} 后用 init --ack-risk 恢复。")
+        if (additional is not None and keep_round and s["phase"] not in {"opening", "halted"} and
+                s["date"] == today and s.get("profile_hash") == digest(self.profile)):
+            if self.target_state() == "target_reached":
+                return self.halt("target_reached", "")
+            return {"phase": s["phase"], "next": self.next_step(), **self.target_progress()}
         restoring = bool(s.get("tab_id") and not self.has_legacy_tab() and s.get("phase") == "halted"
                          and s.get("stop_reason") not in {"stale_page", "bridge_error", "wrong_landing"})
         reusing = restoring or (s.get("phase") not in {"halted","finished"} and
@@ -223,6 +256,10 @@ class Workflow:
             old_browser["target_page"] = {"session": s["bridge_session"], "tab_id": s["tab_id"],
                                           "url": self.expected_url()}
         state = fresh_state(self.profile, digest(self.profile), self.profile.get("direction_groups") or {})
+        if keep_round:
+            state.update(round_id=s["round_id"], round_target=s["round_target"])
+        elif additional is not None:
+            state.update(round_id=uuid4().hex, round_target=additional)
         if not s:
             keywords = read_json(self.cp.view_path("page_state.json", fallback=True), {})
             if isinstance(keywords, dict) and keywords.get("date") == today:
@@ -232,15 +269,7 @@ class Workflow:
         if (reusing or self.has_legacy_tab()) and digest(self.profile) == s.get("profile_hash"):
             state["account_name"] = s.get("account_name", "")
         limit_hit = self.ledger.today_success() >= self.plan["limits"]["fatal"]
-        target_hit = self.ledger.cumulative_success() >= state["daily_target"]
-        if not (limit_hit or target_hit):
-            # Leave the previous checkpoint recoverable if Chrome is unavailable.
-            driver = Browser(tab_id=old_browser.get("tab_id"), session=state["bridge_session"],
-                             expected_url=old_browser.get("target_page", {}).get("url"),
-                             daemon_url=self.args.daemon_url)
-            driver.expected_user = state.get("account_name", "")
-            driver.check()
-            self.driver = driver
+        target_hit = self.target_progress(state)["remaining"] == 0
         state.update(old_browser)
         self.cp.state = self.s = state
         if not s:
@@ -249,6 +278,8 @@ class Workflow:
             return self.halt("daily_limit" if limit_hit else "target_reached",
                              "已达当日沟通硬顶。" if limit_hit else "历史去重成功数已达到画像目标。")
         try:
+            driver = self.browser()
+            driver.check()
             try:
                 return self.open_page()
             except BrowserError as exc:
@@ -262,6 +293,10 @@ class Workflow:
                 raise
             failed_driver = self.driver
             self.cp.state = self.s = s
+            if state.get("round_id"):
+                # Keep the new request on the recoverable queue even if the bridge
+                # failed before opening its first page. Recorded attempts retain their own round.
+                s.update(round_id=state["round_id"], round_target=state["round_target"])
             self.driver = None
             return self.halt(exc.code, str(exc), handoff_driver=failed_driver)
 
@@ -270,7 +305,8 @@ class Workflow:
         groups = self.read_groups() or self.profile.get("direction_groups") or self.s["page"].get("direction_groups")
         if groups:
             self.s["page"]["direction_groups"] = self.valid_groups(groups)
-        self.s["direction_makeup"] = bool(self.args.direction_makeup and len(self.s["page"]["direction_groups"]) >= 2)
+        self.s["direction_makeup"] = bool(not self.s.get("round_id") and self.args.direction_makeup
+                                          and len(self.s["page"]["direction_groups"]) >= 2)
         self.s["phase"] = "batch"
         self.save()
         self.log("profile_confirmed", digest=self.s["profile_hash"], direction_makeup=self.s["direction_makeup"])
@@ -382,12 +418,26 @@ class Workflow:
             raise ValueError(f"岗位序号与当前断点不符，应处理第 {i} 条。")
         return self.s["queue"][i-1]
 
+    def operation_id(self):
+        s = self.s
+        return f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/{s["next_index"]}'
+
+    def skip_unverified(self, job, code, detail):
+        # No verified JD or contact occurred. Keep this card's own identity in the ledger.
+        self.s.update(current_jd=None, current_index=self.s["next_index"])
+        decision = {"decision": "SKIP", "reason": str(detail), "automatic": True}
+        row = self.commit(job, decision, "skipped", str(detail), self.operation_id(), outcome_code=code)
+        return self.complete(row)
+
     def read(self):
         self.require("queue", "judgment", "decide")
         s = self.s
         job = self.job()
         if s["phase"] != "queue" and not self.args.reread:
             return self.read_output()
+        previous = self.ledger.get_operation(self.operation_id())
+        if previous:
+            return self.complete(previous)
         reason = None
         if job["jobId"] in s["page_done_ids"] or self.ledger.seen(job["jobId"]):
             reason = "重复投递拦截，台账已有投递记录或待核对结果"
@@ -399,25 +449,17 @@ class Workflow:
                 driver = self.browser()
                 aligned = driver.align_card(job)
                 if aligned["jobId"] != job["jobId"]:
-                    old_id = job["jobId"]
-                    rule = rule_screen(aligned, self.profile)
-                    job.update(aligned, rule_verdict=rule["verdict"], rule_name=rule["rule"],
-                               rule_reason=rule["reason"], skip=rule["verdict"] == "REJECT")
-                    if job["jobId"] in s["page_done_ids"] or self.ledger.seen(job["jobId"]):
-                        reason = "已重新对齐的岗位存在处理记录"
-                    elif job["skip"]:
-                        reason = "规则排除：" + job["rule_reason"]
-                    self.log("realign_card", previous_id=old_id, jobId=job["jobId"], index=s["next_index"])
-                else:
-                    job.update(aligned)
-                if reason is None:
-                    jd = driver.read(job)
+                    return self.skip_unverified(job, "job_identity_unverified", "现场卡片 ID 与队列岗位不符。")
+                job.update(aligned)
+                jd = driver.read(job)
             except BrowserError as exc:
-                if exc.code != "stale_job":
+                if exc.code not in {"stale_job", "job_identity_unverified"}:
                     raise
-                reason = "卡片已失联：" + str(exc)
-            if not reason and (not str(jd.get("jd_text") or "").strip() or jd.get("jobId") != job["jobId"]):
-                return self.halt("selector_broken", "职位详情与队列身份不符，或完整 JD 为空。")
+                return self.skip_unverified(job, exc.code, exc)
+            if jd.get("jobId") != job["jobId"]:
+                return self.skip_unverified(job, "job_identity_unverified", "现场详情不属于当前岗位。")
+            if not str(jd.get("jd_text") or "").strip():
+                return self.halt("selector_broken", "当前岗位的完整 JD 为空。")
         i = s["next_index"]
         s["current_index"] = i
         s["current_jd"] = job | jd | {"index": i, "surface_info": job}
@@ -487,6 +529,9 @@ class Workflow:
 
     def commit(self, job, decision, status, detail, operation_id, **extra):
         s = self.s
+        round_id = (s.get("inflight") or s).get("round_id")
+        if round_id:
+            extra["round_id"] = round_id
         snapshot = {**job, **{k: v for k, v in (s.get("current_jd") or {}).items()
                               if k not in {"surface_info", "index"} and v not in (None, "")}}
         return self.ledger.record(s["session_id"], snapshot, status, decision["decision"], decision["reason"],
@@ -511,8 +556,10 @@ class Workflow:
         s = self.s
         if self.ledger.today_success() >= self.plan["limits"]["fatal"]:
             return "daily_limit"
-        if self.ledger.cumulative_success() < s["daily_target"]:
+        if self.target_progress()["remaining"]:
             return ""
+        if s.get("round_id"):
+            return "target_reached"
         if s.get("direction_makeup"):
             completed, _ = self.coverage()
             if any(n < 2 for n in completed.values()):
@@ -553,7 +600,7 @@ class Workflow:
         self.save()
         if row["decision"] == "APPROVE":
             self.report()
-        return {"status": row["status"], "detail":row["detail"], "next":self.next_step()}
+        return {"status": row["status"], "detail":row["detail"], "next":self.next_step(), **self.target_progress()}
 
     def decide(self):
         if self.s.get("phase") == "judgment":
@@ -581,12 +628,16 @@ class Workflow:
                     dict(job) | jd, self.profile, jd.get("jd_text", ""), decision)
             if reason:
                 decision.update(decision="REJECT", reason=reason, automatic=True)
-        op = f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/{s["next_index"]}'
+        op = self.operation_id()
         if decision["decision"] == "REJECT":
             row = self.commit(job, decision, "rejected", decision["reason"], op)
             return self.complete(row)
         if decision["decision"] != "APPROVE":
             raise ValueError("等待 WorkBuddy 对完整 JD 作出最终判定。")
+        pending = self.round_wait()
+        if pending:
+            return {"status": "awaiting_receipts", "next": "reconcile", "needs_user": True, "pending": pending,
+                    "detail": "余下名额均有待核对的发送，确认原沟通记录后再决定是否继续发送。", **self.target_progress()}
         if self.target_state() == "makeup":
             completed, successes = self.coverage()
             group = (s["page"]["keyword_runs"][-1].get("direction") if s["page"]["keyword_runs"] else "")
@@ -597,10 +648,14 @@ class Workflow:
         # Commit the intent before a click can reach the other side of the bridge.
         s.update(phase="sending", decision=decision, inflight=dict(operation_id=op, jobId=job["jobId"],
                  index=s["next_index"], started_at=now().isoformat()))
+        if s.get("round_id"):
+            s["inflight"]["round_id"] = s["round_id"]
         self.save()
         self.log("contact_intent", **s["inflight"])
         try:
-            result = self.browser().deliver(job, jd)
+            driver = self.browser()
+            driver.wait_for_confirmation = bool(s.get("round_id"))
+            result = driver.deliver(job, jd)
         except StopRequested:
             if self.driver is None or not getattr(self.driver, "attempted", False):
                 s.update(inflight=None, phase="decide")
@@ -618,7 +673,9 @@ class Workflow:
                 row = self.commit(job, decision, "unknown", str(exc), op, halt_after=exc.code, outcome_code=exc.code)
                 return self.complete(row)
             if not getattr(exc, "attempted", True):
-                if exc.code in {"stale_job", "selector_broken"}:
+                if exc.code in {"stale_job", "job_identity_unverified"}:
+                    return self.skip_unverified(job, exc.code, exc)
+                if exc.code == "selector_broken":
                     row = self.commit(job, decision, "failed", str(exc), op, outcome_code=exc.code)
                     return self.complete(row)
                 s.update(inflight=None, phase="decide")
@@ -627,7 +684,11 @@ class Workflow:
         status = {"skip":"skipped","fail":"failed"}.get(result["status"], result["status"])
         if status not in {"success","skipped","unknown","failed"}:
             return self.halt("interrupted_delivery", f"投递结果待人工核对：{status}")
-        row = self.commit(job, decision, status, result["detail"], op, receipt=result)
+        detail = result["detail"]
+        if s.get("round_id") and status == "success" and not is_confirmed_delivery({"status": status, "receipt": result}):
+            status = "unknown"
+            detail = "缺少当前岗位的送达确认，待核账。" + detail
+        row = self.commit(job, decision, status, detail, op, receipt=result)
         return self.complete(row)
 
     def reset_failed(self):
@@ -668,6 +729,10 @@ class Workflow:
         intent = s.get("inflight")
         if not intent:
             if not self.args.job_id:
+                pending = self.round_wait()
+                if pending and not self.args.outcome:
+                    return {"needs_user": True, "pending": pending, **self.target_progress(),
+                            "instructions": "核实原沟通记录后，使用 --job-id、--operation-id、--outcome 和 --reason 登记结果。"}
                 raise ValueError("当前没有中断的发送。核对已记账的未知结果时请提供 --job-id。")
             outstanding = [r for r in self.ledger.stats()["unresolved_attempts"] if r["jobId"] == self.args.job_id]
             if self.args.operation_id:
@@ -683,7 +748,11 @@ class Workflow:
                 return {"needs_user":True, "job":prior, "instructions":"本人核对后传入 --outcome success 或 failed 并附 --reason；否则保留待确认。"}
             self.ledger.review_attempt(prior["operation_id"], self.args.outcome, self.args.reason)
             self.log("manual_review", jobId=prior["jobId"], outcome=self.args.outcome)
-            return {"status":self.args.outcome, "report":self.report()}
+            if (prior.get("round_id") and prior["round_id"] == s.get("round_id") and
+                    s.get("phase") not in {"finished", "halted"} and self.target_state() == "target_reached"):
+                return self.halt("target_reached", "")
+            return {"status": self.args.outcome, "next": self.next_step(), "report": self.report(),
+                    **self.target_progress()}
         found = self.ledger.get_operation(intent["operation_id"])
         if found:
             return self.complete(found)
@@ -707,9 +776,10 @@ class Workflow:
         advice = keyword_evaluation(self.profile, p, stats["delivered"], stats["cumulative"]["success"])
         self.s["phase"] = "keyword"
         self.save()
-        return dict(advice, next="navigate-search / add-keyword / finish", remaining=max(0,
-                    self.s["daily_target"] - stats["cumulative"]["success"]), remaining_today=max(0,
-                    self.s["daily_target"] - stats["today"]["success"]))
+        if not self.s.get("round_id"):
+            advice["remaining_today"] = max(0, self.s["daily_target"] - stats["today"]["success"])
+        return dict(advice, next="navigate-search / add-keyword / finish",
+                    **self.target_progress(cumulative=stats["cumulative"]["success"]))
 
     def add_keyword(self):
         self.require("keyword")
@@ -739,7 +809,8 @@ class Workflow:
         if self.s.get("inflight"):
             return self.reconcile()
         if self.s["phase"] in {"finished","halted"}:
-            return {"phase":self.s["phase"], "code":self.s.get("stop_reason"), "next":self.next_step()}
+            return {"phase":self.s["phase"], "code":self.s.get("stop_reason"), "next":self.next_step(),
+                    **self.target_progress()}
         if self.s["phase"] == "opening":
             return self.init()
         if self.has_legacy_tab():
@@ -755,13 +826,13 @@ class Workflow:
             info = self.browser().resume()
         self.set_tab(info)
         self.save()
-        return {"page": info, "next": self.next_step()}
+        return {"page": info, "next": self.next_step(), **self.target_progress()}
 
     def finish(self):
         s = self.s
         path = self.report()
         if not s or s.get("inflight") or s["phase"] == "finished":
-            return {"report":path, "phase":s.get("phase"), "next":self.next_step()}
+            return {"report":path, "phase":s.get("phase"), "next":self.next_step(), **self.target_progress()}
         blocked = s["phase"] == "halted" and not s.get("target_met")
         cleanup = {}
         if s.get("tab_id") and not blocked and not self.has_legacy_tab():
@@ -774,7 +845,8 @@ class Workflow:
         s["finish_note"] = self.args.reason or s["stop_label"] or "任务收尾"
         self.save()
         self.log("finish", report=path, detail=s["finish_note"])
-        return {"report":self.report(), "stop":s["stop_reason"], "page":cleanup, "phase":s["phase"]}
+        return {"report":self.report(), "stop":s["stop_reason"], "page":cleanup, "phase":s["phase"],
+                **self.target_progress()}
 
     def run(self):
         check_stop_requested()

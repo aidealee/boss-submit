@@ -86,13 +86,15 @@
       if (!visible(el)) continue;
       const links = el.matches(s.card_link) ? [el, ...all(s.card_link,el)] : all(s.card_link, el);
       const model = viewModel(el);
-      const ids = new Set(links.map(a => cardId(a.href)).filter(Boolean));
-      // A list wrapper can enclose many cards; never use it as a job.
-      if (ids.size > 1) continue;
-      const link = links[0], id = plain(model.encryptJobId || el.dataset.jobId || el.dataset.encryptJobId || cardId(link?.href));
-      if (!id || (ids.size && !ids.has(id))) continue;
-      // If nested containers represent exactly the same job, choose its own row.
       const row = el.matches(s.card_wrapper) ? el.querySelector(s.card_inner) || el : el;
+      const ids = new Set([model.encryptJobId, el.dataset.encryptJobId, el.dataset.jobId,
+        viewModel(row).encryptJobId, row.dataset.encryptJobId, row.dataset.jobId,
+        ...links.map(a => cardId(a.href))].filter(Boolean).map(String));
+      // A list wrapper can enclose many cards; never use it as a job.
+      if (ids.size !== 1) continue;
+      const [id] = ids;
+      const link = links.find(a => cardId(a.href) === id);
+      // If nested containers represent exactly the same job, choose its own row.
       const wrappers = byId.get(id) || [];
       if (wrappers.some(other=>other.contains(el) || el.contains(other))) continue;
       const title = plain(model.jobName) || text(first(s.card_title, row)) || text(link).split("\n")[0];
@@ -147,25 +149,48 @@
     }
     return {scrolled:true,position};
   }
-  const sameId = row=>row?.info.jobId===String(job.jobId);
-  const target = sameId(cards[job.page_order]) ? cards[job.page_order] :
-    cards.find(row=>sameId(row) && compact(row.info.title)===compact(job.title)
-      && (!job.company || compact(row.info.company)===compact(job.company)));
-  if (!target || compact(target.info.title)!==compact(job.title) ||
-      job.company && target.info.company && compact(target.info.company)!==compact(job.company)) {
-    return failure("stale_job", "卡片已离开当前列表，或岗位 ID 与原卡片不再一致");
+  const jobId = String(job.jobId);
+  const sameId = cards.filter(row => row.info.jobId === jobId);
+  if (!sameId.length) return failure("stale_job", "原岗位 ID 已离开当前列表");
+  if (sameId.some(row => row.info.title !== job.title || (job.company && row.info.company !== job.company))) {
+    return failure("job_identity_unverified", "当前卡片的岗位 ID 与标题、公司未能同时核实");
   }
-  // Older layouts nest several panel wrappers or keep an outgoing panel mounted.
+  const target = sameId.find(row => row.info.page_order === job.page_order) || sameId[0];
+  const titleGroup = cards.filter(row => compact(row.info.title) === compact(target.info.title));
+  const duplicateTitle = new Set(titleGroup.map(row => row.info.jobId)).size > 1;
   const panels = all(s.panels).filter(visible);
-  const titleFits = el => compact(text(first(s.panel_title,el))) === compact(target.info.title);
-  const candidates = panels.filter(titleFits).filter(el => {
-    const ids = [viewModel(el)?.encryptJobId,el.dataset.jobId,el.dataset.encryptJobId].filter(Boolean);
-    return ids.every(id=>String(id)===String(job.jobId));
-  });
-  const identified = candidates.filter(el => first(s.body,el));
-  const choices = identified.length ? identified : candidates;
-  const leaves = choices.filter(el => !choices.some(child => child!==el && el.contains(child)));
-  const panel = leaves.length === 1 ? leaves[0] : (candidates.length ? null : panels[0]);
+  const titled = panels.filter(el => compact(text(first(s.panel_title, el))) === compact(target.info.title));
+  const scopeWithBody = titled.filter(el => first(s.body, el));
+  const scopes = scopeWithBody.length ? scopeWithBody : titled;
+  const leaves = scopes.filter(el => !scopes.some(child => child !== el && el.contains(child)));
+  function panelIdentity(el) {
+    const ids = new Set();
+    const add = value => { if (value) ids.add(String(value)); };
+    // Nested wrappers can carry the ID above the heading/body. An outgoing sibling
+    // must never supply the ID, the employer, or the contact control for this panel.
+    for (const wrapper of panels.filter(parent => parent === el || parent.contains(el))) {
+      add(viewModel(wrapper).encryptJobId);
+      add(wrapper.dataset.encryptJobId);
+      add(wrapper.dataset.jobId);
+    }
+    const title = first(s.panel_title, el);
+    const button = first(s.start_chat, el);
+    for (const control of [title, button].filter(Boolean)) {
+      add(control.dataset.encryptJobId);
+      add(control.dataset.jobId);
+      add(cardId(control.closest("a")?.href));
+    }
+    for (const link of all(s.card_link, title)) add(cardId(link.href));
+    const company = text(first(s.panel_company, el)) || plain(viewModel(el).brandName);
+    return {el, ids, company};
+  }
+  const identities = leaves.map(panelIdentity);
+  const compatible = identities.filter(p => (!p.ids.size || p.ids.size === 1 && p.ids.has(jobId)) &&
+    (!p.company || !target.info.company || compact(p.company) === compact(target.info.company)));
+  const bound = compatible.filter(p => p.ids.has(jobId));
+  const pool = bound.length ? bound : compatible;
+  const candidate = pool.length === 1 ? pool[0] : null;
+  const panel = candidate?.el;
   const panelTitle = panel && text(first(s.panel_title, panel));
   const desc = panel && first(s.body, panel);
   const panelText = text(panel);
@@ -189,40 +214,54 @@
   const buttonInPanel = panel && first(s.start_chat,panel);
   // Some templates keep the action bar just outside the detail panel.
   const buttons = all(s.start_chat).filter(visible);
-  const button = buttonInPanel || (buttons.length === 1 ? buttons[0] : null);
-  const model = panel && viewModel(panel);
-  const panelIds = new Set([model?.encryptJobId, panel?.dataset?.jobId, panel?.dataset?.encryptJobId, button?.dataset?.jobId,
-    ...[...(panel?.querySelectorAll(s.card_link)||[])].filter(a=>a.closest(s.panel_title)).map(a=>cardId(a.href)),
-    ...[panel && first(s.panel_title,panel)?.closest("a"),button].map(a=>cardId(a?.getAttribute("href")))
-  ].filter(Boolean).map(String));
-  const panelCompany = panel && text(first(s.panel_company,panel));
-  const selected = [target.el,target.wrapper].some(el=>el.matches(s.active_card));
+  const outside = buttons.length === 1 && !buttons[0].closest(s.panels) ? buttons[0] : null;
+  const outsideIds = new Set([outside?.dataset.encryptJobId, outside?.dataset.jobId, cardId(outside?.getAttribute("href"))]
+    .filter(Boolean).map(String));
+  const outsideBound = outsideIds.size === 1 && outsideIds.has(jobId);
+  const onlyPanel = panel && panels.every(el => el.contains(panel) || panel.contains(el));
+  const button = buttonInPanel || (outsideBound || (onlyPanel && !duplicateTitle && !outsideIds.size) ? outside : null);
+  const panelCompany = candidate?.company;
+  const activeIds = new Set(cards.filter(row => [row.el,row.wrapper].some(el => el.matches(s.active_card))).map(row => row.info.jobId));
+  const selected = activeIds.size === 1 && activeIds.has(jobId);
   const sameTitle = Boolean(panelTitle && compact(panelTitle)===compact(target.info.title));
   const sameCompany = Boolean(panelCompany && target.info.company && compact(panelCompany)===compact(target.info.company));
-  const matches = new Set(cards.filter(c => compact(c.info.title)===compact(target.info.title) &&
-    (!sameCompany || compact(c.info.company)===compact(target.info.company))).map(c=>c.info.jobId));
+  const sameEmployer = titleGroup.filter(c => !sameCompany || !c.info.company ||
+    compact(c.info.company)===compact(target.info.company));
+  const matches = new Set(sameEmployer.map(c=>c.info.jobId));
+  const reportedPay = panel && compact(decode(text(first(s.panel_salary, panel))));
+  const reportedArea = panel && compact(text(first(s.panel_city, panel)));
+  // Use values actually displayed in both places. Card fallbacks in the JD
+  // output are convenient to the caller but cannot corroborate its identity.
+  const matchesArea = info => [info.location, info.city].some(v => compact(v) === reportedArea);
+  const surfaceConfirmed = selected && reportedPay && reportedArea && compact(target.info.salary) === reportedPay &&
+    matchesArea(target.info) && new Set(sameEmployer.filter(({info}) =>
+      (!info.salary || compact(info.salary) === reportedPay) &&
+      (!info.location && !info.city || matchesArea(info))).map(row => row.info.jobId)).size === 1;
   const changed = job.before && compact(job.before.body)!==compact(jd);
-  const drift = panelIds.size && (panelIds.size!==1 || !panelIds.has(String(job.jobId))) ||
-    panelCompany && target.info.company && !sameCompany;
   let identityBasis = "";
-  if (!drift && sameTitle && jd) {
-    if (panelIds.size === 1) identityBasis = "panel_id";
+  if (candidate && sameTitle && jd) {
+    if (candidate.ids.has(jobId)) identityBasis = "panel_id";
     else if (matches.size === 1) {
       if (sameCompany) identityBasis = "unique_title_company";
       else if (selected) identityBasis = "selected_card";
       else if (changed) identityBasis = "changed_panel";
       else if (job.expectedJD && jd === job.expectedJD) identityBasis = "matching_description";
     }
+    else if (surfaceConfirmed) identityBasis = "selected_salary_location";
   }
+  const identityUnverified = !identityBasis &&
+    (duplicateTitle || identities.length > 1 || compatible.length !== identities.length);
   const verified = Boolean(identityBasis);
   const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
-  const proof = word(notice,w.proof);
+  const confirmedProof = word(notice,w.delivery_proof);
+  const proof = confirmedProof || word(notice,w.proof);
   const sentFailure = word(notice,w.failure);
   const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
   const draft = dialogs.find(d=>word(text(d),w.draft) && !word(text(d),w.proof));
   const sendEl = draft && dialogButton(draft,w.send);
   const unavailable = word(notice,w.terminal_notice) || word(notice + "\n" + text(panel), w.unavailable);
-  const reply = {verified:Boolean(verified), button:text(button),proof:proof||"", stay:!!stayEl,
+  const reply = {verified:Boolean(verified), identity_unverified:identityUnverified,
+    button:text(button),proof:proof||"", delivery_notice:confirmedProof||"", stay:!!stayEl,
     draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
     remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
       notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
@@ -257,6 +296,9 @@
   }
   if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
   if (op==="begin") {
+    if (!button && (duplicateTitle || outsideIds.size)) {
+      return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
+    }
     if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
     if (!button || !exact(button,w.start) || dialogs.length || button.matches(":disabled,[aria-disabled='true']")) {
       return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");

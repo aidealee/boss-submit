@@ -6,13 +6,14 @@ if __package__:
 else:
     import standalone as cli
 
-from ledger import terminal_failure
+from ledger import is_confirmed_delivery, terminal_failure
 from policy import decision_override, rule_screen
 from storage import check_stop_requested
 
 
 BUCKETS = {"success":"delivered","unknown":"unknown","failed":"failed","skipped":"skipped","rejected":"rejected"}
 PLATFORM_STOPS = {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch"}
+IDENTITY_ERRORS = {"job_identity_unverified", "stale_job"}
 
 
 def approved(path):
@@ -79,6 +80,14 @@ def run_batch(args, root):
     cli.check_stop(root,acknowledge=args.ack_risk)
     profile = cli.profile(args,root)
     ledger = cli.Ledger(root)
+    state = cli.Checkpoint(root).state
+    round_id = state.get("round_id") if state.get("phase") != "finished" else None
+    if round_id:
+        from workflow import digest
+        if digest(profile) != state.get("profile_hash"):
+            raise ValueError("本轮增量目标已有确认的画像，请沿用相同画像。")
+        if state.get("date") != cli.now().date().isoformat():
+            raise ValueError("本轮串行任务已跨日，请先在主流程恢复。")
     custom = path != default
     if custom:
         # A process can exit after SQL commit and before updating its optional JSON mirror.
@@ -98,9 +107,13 @@ def run_batch(args, root):
     session = "batch-"+uuid4().hex
 
     def store(row):
-        ledger.write_unified(session)
+        stats = ledger.write_unified(session)
         if custom:
             save_item(progress,row)
+            if round_id:
+                progress["round_progress"] = stats["round_progress"]
+            else:
+                progress.pop("round_progress", None)
             cli.write_json(path,progress)
 
     driver = None
@@ -115,9 +128,15 @@ def run_batch(args, root):
             cli.write_json(root / "batch_delivery_stop.json",{"code":"daily_limit","detail":detail,"at":cli.now().isoformat()})
             result.update(ok=False,error={"code":"daily_limit","message":detail})
             break
-        if ledger.cumulative_success() >= profile["daily_target"]:
+        if round_id:
+            confirmed = ledger.confirmed_round_success(round_id)
+            if confirmed + len(ledger.pending_round_contacts(round_id)) >= state["round_target"]:
+                break
+        elif ledger.cumulative_success() >= profile["daily_target"]:
             result["stop"] = "target_reached"
             break
+        if round_id and state.get("phase") in {"opening", "confirm", "sending", "halted"}:
+            raise ValueError("请先在串行任务中完成当前的确认或恢复步骤。")
         job = {"jobId":approval["jobId"], **{k:approval[k] for k in ("title","company","source_url") if approval.get(k)}}
         op = uuid4().hex
         reason = approval.get("reason","")
@@ -127,13 +146,14 @@ def run_batch(args, root):
         def reserve():
             nonlocal reserved
             intent = ledger.record(session,job,"unknown","APPROVE",reason,"已登记发送意图，等待回执",
-                                   operation_id=op,pending_receipt=True)
+                                   operation_id=op,pending_receipt=True,round_id=round_id)
             reserved = True
             store(intent)
 
         try:
             if driver is None:
                 driver, _ = cli.page(args,root)
+                driver.wait_for_confirmation = bool(round_id)
             job = driver.align_card(job,allow_rebind=False)
             jd = driver.read(job)
             # A supplied prior JD must still describe the same employer, account and role.
@@ -147,20 +167,27 @@ def run_batch(args, root):
             outcome = ({"status":"skip","detail":blocked} if blocked else driver.deliver(job,jd,before_contact=reserve))
         except cli.BrowserError as exc:
             code = exc.code
-            status = "unknown" if reserved and getattr(exc,"attempted",True) else "failed"
+            if reserved and getattr(exc,"attempted",True):
+                status = "unknown"
+            else:
+                status = "skipped" if code in IDENTITY_ERRORS else "failed"
             outcome = {"status":status,"detail":str(exc)}
         finally:
             if driver:
                 driver.attempted = False
         status = {"skip":"skipped"}.get(outcome["status"],outcome["status"])
         detail = outcome["detail"]
+        if round_id and status == "success" and not (reserved and is_confirmed_delivery(outcome)):
+            status = "unknown"
+            detail += "。缺少可归属的送达确认，待核对。"
         fields = {k:v for k,v in outcome.items() if k not in {"status","detail","evidence"}}
         if code:
             fields["outcome_code"] = code
         if reserved:
             record = ledger.finalize_attempt(op,status,detail=detail,evidence=outcome.get("evidence"),**fields)
         elif code not in PLATFORM_STOPS:
-            record = ledger.record(session,job,status,"APPROVE",reason,detail,outcome.get("evidence"),operation_id=op,**fields)
+            record = ledger.record(session,job,status,"APPROVE",reason,detail,outcome.get("evidence"),
+                                   operation_id=op,round_id=round_id,**fields)
         else:
             record = None
         if record:
@@ -174,10 +201,20 @@ def run_batch(args, root):
             cli.write_json(root / "batch_delivery_stop.json",{"code":stop,"detail":detail,"at":cli.now().isoformat()})
             result.update(ok=False,error={"code":stop,"message":detail})
             break
-        if code and code!="stale_job":
+        if code and code not in IDENTITY_ERRORS:
             result.update(ok=False,error={"code":code,"message":detail})
             break
     result["cumulative_success"] = ledger.cumulative_success()
+    if round_id:
+        confirmed = ledger.confirmed_round_success(round_id)
+        pending = ledger.pending_round_contacts(round_id)
+        result.update(round_id=round_id, round_target=state["round_target"], round_confirmed=confirmed,
+                      round_remaining=max(0, state["round_target"] - confirmed), round_pending=pending)
+        if confirmed >= state["round_target"]:
+            result["stop"] = "target_reached"
+        elif confirmed + len(pending) >= state["round_target"]:
+            result.update(stop="awaiting_round_receipts", needs_user=True,
+                          instructions="请本人核对待确认岗位后，用 reconcile 登记逐条结果。")
     result["delivered_total"] = (len({r["jobId"] for r in progress.get("delivered",[])}) if custom
                                  else result["cumulative_success"])
     return result

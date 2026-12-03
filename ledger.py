@@ -113,6 +113,32 @@ def _counts(rows):
     return numbers
 
 
+def is_confirmed_delivery(row):
+    """Accept a post-contact site acknowledgement or the user's explicit receipt review."""
+    if row.get("status") != "success" or row.get("legacy_source"):
+        return False
+    receipt = row.get("receipt")
+    if isinstance(receipt, dict):
+        if receipt.get("manual") is True:
+            return bool(str(row.get("detail") or "").strip())
+        kind = receipt.get("evidence_kind")
+    else:
+        # Standalone batch receipts store the driver's kind at the top level.
+        kind = row.get("evidence_kind")
+    return kind in ("delivery_notice", "contact_transition")
+
+
+def _confirmed_round_count(successes, round_id):
+    earlier_contacts, confirmed = set(), set()
+    for row in successes:
+        job_id = row["jobId"]
+        if row.get("round_id") != round_id:
+            earlier_contacts.add(job_id)
+        elif job_id not in earlier_contacts and is_confirmed_delivery(row):
+            confirmed.add(job_id)
+    return len(confirmed)
+
+
 class Ledger:
     def __init__(self, data_dir, readonly=False):
         self.directory = Path(data_dir)
@@ -378,7 +404,7 @@ class Ledger:
                 raise ValueError("该操作没有可结算的待核对投递意图")
             if row["status"] != "unknown":
                 raise ValueError("该操作的投递意图状态异常")
-            immutable = {"jobId", "session_id", "operation_id", "date", "attempted_at", "timestamp",
+            immutable = {"jobId", "session_id", "round_id", "operation_id", "date", "attempted_at", "timestamp",
                          "pending_receipt", "receipt_settled", "intent", "manual_review", "status"}
             if immutable.intersection(extra):
                 raise ValueError("回执不能覆盖意图标识或时间")
@@ -426,6 +452,38 @@ class Ledger:
         rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE outcome='success'")
         return rows[0][0] if rows else 0
 
+    def confirmed_round_success(self, round_id):
+        if not round_id:
+            return 0
+        saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
+        return _confirmed_round_count((json.loads(row[0]) for row in saved), round_id)
+
+    def pending_round_contacts(self, round_id):
+        """Keep one slot per contacted job until its uncertain receipt has been resolved."""
+        if not round_id:
+            return []
+        pending = {}
+        for raw, review in self._read("""
+            SELECT attempt.payload, review.payload FROM records AS attempt
+            LEFT JOIN records AS review ON review.operation_id=attempt.operation_id || '/review'
+                AND review.job_id=attempt.job_id AND review.session_id=attempt.session_id
+            WHERE attempt.outcome='unknown' ORDER BY attempt.rowid
+        """):
+            row = json.loads(raw)
+            if row.get("round_id") != round_id or row.get("legacy_source"):
+                continue
+            if review and _review_target(json.loads(review)) == (row["operation_id"], row["jobId"], row["session_id"]):
+                continue
+            pending.setdefault(row["jobId"], {"jobId": row["jobId"], "operation_id": row["operation_id"]})
+        # An anomalous second pending event for a job already confirmed in this
+        # round must not consume a second place. It remains in unresolved_attempts.
+        for job_id in list(pending):
+            saved = self._read("SELECT payload FROM records WHERE job_id=? AND outcome='success'", (job_id,))
+            successes = (json.loads(raw) for (raw,) in saved)
+            if any(r.get("round_id") == round_id and is_confirmed_delivery(r) for r in successes):
+                pending.pop(job_id)
+        return list(pending.values())
+
     def today_success(self):
         if self.readonly:
             return self.stats(include_audit=False)["today"]["success"]
@@ -433,7 +491,7 @@ class Ledger:
         rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE day=? AND outcome='success'", (day,))
         return rows[0][0] if rows else 0
 
-    def stats(self, session_id="", *, include_audit=None, surface_patch=True):
+    def stats(self, session_id="", *, include_audit=None, surface_patch=True, round_id=None):
         now = local_now()
         day = now.date().isoformat()
         history, legacy_session = self._snapshot()
@@ -511,6 +569,8 @@ class Ledger:
             "latest_session_records": selected[-5:],
             "conflicts": conflicts,
         }
+        if round_id:
+            result["round_confirmed"] = _confirmed_round_count((r for r in history if r["status"] == "success"), round_id)
         if include_audit is None:
             include_audit = self.readonly
         if include_audit:
@@ -523,11 +583,20 @@ class Ledger:
 
     def write_unified(self, session_id="", *, stream=True):
         self._require_writer()
-        result = self.stats(session_id, include_audit=True)
+        state = Checkpoint(self.directory).state
+        round_id = state.get("round_id")
+        result = self.stats(session_id, include_audit=True, round_id=round_id)
+        if round_id and state.get("round_target"):
+            result["round_progress"] = dict(round_id=round_id, target=state["round_target"],
+                                            confirmed=result["round_confirmed"],
+                                            remaining=max(0, state["round_target"] - result["round_confirmed"]),
+                                            pending=self.pending_round_contacts(round_id))
         write_json(self.directory / "delivery_unified.json", result)
         if not stream:
             return result
         stream = {"producer": "boss-submit", "generated_at": result["generated_at"]}
+        if "round_progress" in result:
+            stream["round_progress"] = result["round_progress"]
         for bucket, code in (("delivered", "success"), ("failed", "fail"), ("skipped", "skipped"),
                              ("rejected", "rejected"), ("unknown", "unknown")):
             entries = []
