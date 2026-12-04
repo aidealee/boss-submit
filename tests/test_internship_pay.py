@@ -40,6 +40,33 @@ class InternshipScreening(unittest.TestCase):
     def test_unmarked_daily_card_waits_for_jd(self):
         self.assertEqual("REVIEW", job_filter.rule_screen(CARD, self.profile)["verdict"])
 
+    def test_first_jd_line_can_name_the_internship(self):
+        for heading in ("ML / Model Evaluation 实习生", "模型评估实习生", "职位名称：数据产品实习岗"):
+            body = "\n  " + heading + "\r\n" + DUTIES
+            job = dict(CARD, jd_text=body)
+            with self.subTest(heading=heading):
+                self.assertEqual("PASS", job_filter.rule_screen(job, self.profile)["verdict"])
+                self.assertEqual("", decision_override(job, self.profile, body, {"decision": "APPROVE"}))
+
+    def test_heading_requires_a_role_and_only_the_first_nonempty_line_is_eligible(self):
+        for body in ("曾任模型实习生\n" + DUTIES, "负责带教模型实习生\n" + DUTIES,
+                     "本次不考虑模型实习生\n" + DUTIES,
+                     "2020/07-2021/03 ML Research 实习生\n" + DUTIES,
+                     "应聘者须有 ML Research 实习生经历\n" + DUTIES,
+                     "要求：有模型实习经历\n" + DUTIES, "日薪 260 元\n" + DUTIES,
+                     "过去的项目成员\nML / Model Evaluation 实习生\n" + DUTIES):
+            with self.subTest(body=body):
+                self.assertEqual("非月薪", job_filter.rule_screen(dict(CARD, jd_text=body), self.profile)["rule"])
+
+    def test_part_time_declaration_overrides_an_internship_heading(self):
+        for body in ("ML / Model Evaluation 实习生\n岗位性质：兼职。", "模型兼职实习生\n" + DUTIES,
+                     "模型实习生（兼职）\n" + BENEFIT, "模型研究实习生\n本岗位兼职，按天结算。",
+                     "ML Research 实习生\n兼职岗。按天结算。"):
+            job = dict(CARD, jd_text=body)
+            with self.subTest(body=body):
+                self.assertEqual("REJECT", job_filter.rule_screen(job, self.profile)["verdict"])
+                self.assertIn("兼职", decision_override(job, self.profile, body, {"decision": "APPROVE"}))
+
     def test_positive_evidence_from_title_or_role_description(self):
         for title, body in ((CARD["title"], DUTIES + BENEFIT + "表现优秀者可转全职。"),
                             (CARD["title"], "岗位性质：实习。" + DUTIES),
@@ -188,6 +215,7 @@ class InternshipWorkflow(unittest.TestCase):
 
     def test_batch_final_gate_uses_verified_jd_and_keeps_ambiguous_jobs_blocked(self):
         for label, body, allowed in (("intern", DUTIES + BENEFIT, True),
+                                     ("intern-heading", "ML / Model Evaluation 实习生\n" + DUTIES, True),
                                      ("unspecified", DUTIES + "日薪按出勤天数计算。", False),
                                      ("part-time", "岗位性质：兼职。" + BENEFIT, False)):
             with self.subTest(case=label):

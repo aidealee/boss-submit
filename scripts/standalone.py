@@ -110,11 +110,14 @@ def check_stop(root, *, acknowledge=False):
         marker.unlink()
 
 
-def page(args, root, *, repair=False):
+def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expected_user=None, require_source=False):
     """Honor the live serial tab binding; standalone tools can also borrow an explicit list."""
     data = Checkpoint(root).state
     p = profile(args, root)
     held = check_stop(root)
+    saved_user = data.get("account_name")
+    if expected_user and saved_user and expected_user != saved_user:
+        raise BrowserError("account_mismatch", "审批账号与该数据目录记录的账号不一致")
     active = data.get("phase") not in (None,"finished","idle","done") and data.get("tab_id")
     same_profile = args.profile_binding["profile_hash"] == data.get("profile_hash")
     if active and same_profile and data.get("browser_kind") == "chrome":
@@ -123,6 +126,13 @@ def page(args, root, *, repair=False):
         flow = Workflow(root,args)
         flow.profile = p
         driver = flow.browser()
+        if expected_user:
+            driver.expected_user = expected_user
+        if source_url or source_tab_id is not None:
+            bound_url = driver._page_key(source_url)
+            if (not bound_url or bound_url != driver.expected_url or
+                    (source_tab_id is not None and (type(source_tab_id) is not int or source_tab_id != driver.tab_id))):
+                raise BrowserError("wrong_landing", "审批来源与活动串行断点绑定的标签或列表不一致")
         try:
             current = driver.resume()
         except BrowserError as exc:
@@ -140,13 +150,16 @@ def page(args, root, *, repair=False):
             flow.save()
     else:
         driver = Browser(session="boss-submit-tools", daemon_url=args.daemon_url)
-        driver.expected_user = data.get("account_name") or ""
-        try:
-            current = driver.attach_current()
-        except BrowserError as exc:
-            if not repair or exc.code != "stale_page":
-                raise
-            current = driver.open(p)
+        driver.expected_user = saved_user or expected_user or ""
+        if require_source or source_url or source_tab_id is not None:
+            current = driver.attach_source(source_url, source_tab_id)
+        else:
+            try:
+                current = driver.attach_current()
+            except BrowserError as exc:
+                if not repair or exc.code != "stale_page":
+                    raise
+                current = driver.open(p)
     verify_list_profile(driver, current, p)
     clear_location_stop(root, held)
     return driver, current

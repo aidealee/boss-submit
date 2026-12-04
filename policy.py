@@ -251,8 +251,9 @@ _ROLE_FIELD = (r"(?:(?:岗位|职位|工作|用工|雇佣)(?:性质|类型|形�
 _ROLE_START = r"(?:^|[\n。；;，,！？!?【〔（(])\s*(?:[-•·*]|\d{1,2}[、.])?\s*"
 _INTERN = r"(?:(?:暑期|寒假|暑假|日常|全职|全日制|带薪|长期|短期|在校生)\s*)*实习"
 _PART_TIME_ROLE = re.compile(
-    _ROLE_FIELD + r"(?:远程|线下|线上)?\s*兼职|"
-    + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招)\s*(?:远程)?兼职|兼职(?:岗位|职位)(?:\s|[，。:；]|$))")
+    _ROLE_FIELD + r"(?:远程|线下|线上|纯)?\s*兼职|"
+    + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招)\s*(?:远程)?兼职|"
+    r"(?:兼职(?:岗位|职位|岗)|(?:本|该|此)(?:岗位|职位|岗)\s*兼职)(?=[\s,，。:;；]|$))")
 _REGULAR_ROLE = re.compile(
     r"(?:非|不是|不属于)实习(?:岗|职|生|$)|(?:不招(?:收|聘)?|不接受)实习生|"
     + _ROLE_FIELD + r"(?:非实习|正式(?:员工|岗)|全职(?!\s*实习))")
@@ -269,14 +270,28 @@ _INTERN_ROLE = re.compile(
     + _ROLE_START + r"实习(?:时长|期(?:限)?)\s*[:为]?\s*(?:至少|不少于|不低于)?\s*[\d一二三四五六半]+\s*个?月|"
     + _ROLE_START + r"(?:要求|需要|需)?每周实习\s*(?:至少|不少于)?\s*[1-7一二三四五六七]\s*天(?=[\s。，,；;]|$)")
 
+# A JD can start with its own position title followed by a separate duties section.
+# Match the entire first line: a qualification or a listed duty is not a title.
+_INTERN_HEADING = re.compile(
+    r"(?:(?:岗位名称|职位名称|招聘岗位|招聘职位)\s*:\s*)?[\w ./+#&·-]{0,72}?实习(?:生|岗位|职位|岗)(?:\s*\(兼职\))?")
+_NON_ROLE_HEADING = re.compile(
+    r"(?:19|20)\d{2}(?:[./年-]\d{1,2}月?)?\s*(?:[-~]|至|到)\s*(?:(?:19|20)\d{2}|今|现在|present)|"
+    r"曾|过往|过去|以往|以前|之前|原任|前任|前一|上[一个段份]|担任|历任|履历|经验|经历|做过|当过|有过|"
+    r"要求|优先|负责|带教|指导|辅导|带领|协助|对接|培养|培训|管理过|^管理实习生|面试|监督|辅佐|"
+    r"不(?:招|收|接|考|要|需|是|属于)|非实习|其他岗位|其它岗位|例如|比如|日薪|时薪|月薪|元/|"
+    r"\b(?:former|previous(?:ly)?|prior|past|experience|worked|was|were|as|manage[ds]?|mentor(?:ing|ed)?)\b", re.I)
+
 
 def _employment_type(title, body):
     """Use the position's own title and JD. Pay frequency and experience requirements are not role declarations."""
-    if "兼职" in title or _PART_TIME_ROLE.search(body):
+    lines = body.lstrip().splitlines()
+    heading = lines[0].strip() if lines else ""
+    internship_heading = _INTERN_HEADING.fullmatch(heading) and not _NON_ROLE_HEADING.search(heading)
+    if "兼职" in title or _PART_TIME_ROLE.search(body) or (internship_heading and "兼职" in heading):
         return "part_time"
     if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(body):
         return "regular"
-    if "实习" in title or _INTERN_ROLE.search(body):
+    if "实习" in title or _INTERN_ROLE.search(body) or internship_heading:
         return "internship"
     return "unknown"
 
@@ -477,7 +492,7 @@ def decision_prompt(profile):
         "方向：根据 domain_description、role_summary、experience、prefer/avoid、core_prefer、generic_prefer、black_title/industry 和 direction_priority 查验业务实质。无领域描述时依据偏好和搜索词。仅有泛词不足以证明匹配。业务、策划、运营、内容、流程提效可与画像对照；排除研发时，纯研发、算法、前后端、测试和运维须拒绝。",
         "画像排除猎头时，拒绝代招和外包。画像排除大厂时，已上市或人数达 2000 的企业拒绝。保险禁令检查岗位标题、公司与行业标签，命中以下行业词则拒绝：" + "、".join(r["insurance"]) + "。福利中的五险与保险业务须区分。",
         "画像排除匿名代招时，核实以某、知名等模糊称呼替代真实名称的雇主。标题或正文出现以下合作招募词时拒绝：" + "、".join(r["cooperation"]) + "。公司/标题额外排除词一并核查，理由写明命中项。",
-        "标题或本岗位完整 JD 明示实习性质（如实习岗位、实习补贴及金额）时，日薪实习按画像偏好审核。单有日薪、要求过往实习经验或负责带教实习生均不足以认定实习。标题或正文明确用工性质为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
+        "标题或本岗位完整 JD 明示实习性质（如 JD 首行的实习岗位名、正文的实习补贴及金额）时，日薪实习按画像偏好审核。单有日薪、要求过往实习经验或负责带教实习生均不足以认定实习。标题或正文明确用工性质为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
         "本轮生效的条件需要原文证据，去空白规范化后的最短长度 " + json.dumps(
             {k:v for k,v in mins.items() if k != "location" or city}, ensure_ascii=False
         ) + "。引用整段中连续的一句或片段。生效条件缺证据时填 UNKNOWN、evidence 为空，reason 写清缺项。拒绝也要引用判负项。",

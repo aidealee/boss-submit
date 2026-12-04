@@ -11,8 +11,21 @@ def read(args, root):
         return {"ok":True,"source":"local","plan_version":plan["plan_version"],"runtime":plan["runtime"]}
     if not args.jobId:
         raise ValueError("请输入当前列表的岗位 ID")
-    driver, _ = cli.page(args, root)
-    card = driver.align_card({"jobId":args.jobId}, allow_rebind=False)
+    job = {"jobId": args.jobId}
+    if getattr(args, "cards_file", None):
+        rows = cli.read_json(args.cards_file)
+        if not isinstance(rows, list):
+            raise ValueError("--cards-file 应为导出的岗位卡片数组")
+        matches = [r for r in rows if isinstance(r, dict) and r.get("jobId") == args.jobId]
+        if not matches:
+            raise ValueError("卡片文件中没有指定的岗位 ID")
+        job = matches[0]
+        if (not job.get("source_url") or
+                any(r.get("source_url") != job["source_url"] or r.get("source_tab_id") != job.get("source_tab_id")
+                    for r in matches)):
+            raise ValueError("无法从卡片文件确认该岗位的唯一来源列表")
+    driver, _ = cli.page(args, root, source_url=job.get("source_url"), source_tab_id=job.get("source_tab_id"))
+    card = driver.align_card(job, allow_rebind=False)
     result = {"ok":True,"job_id":card["jobId"],"detail":"JD 读取成功","risk_control":False,"jd":driver.read(card)}
     result["profile_binding"] = args.profile_binding
     if args.output:
@@ -23,6 +36,7 @@ def read(args, root):
 if __name__ == "__main__":
     p = cli.parser(__doc__)
     p.add_argument("jobId", nargs="?")
+    p.add_argument("--cards-file", type=cli.Path, help="从已导出的卡片按岗位 ID 绑定原列表并读取")
     p.add_argument("--output", type=cli.Path)
     p.add_argument("--plan-status", action="store_true")
     p.set_defaults(save_errors=True)

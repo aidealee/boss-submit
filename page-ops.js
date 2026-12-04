@@ -3,6 +3,7 @@
   "use strict";
   const s = plan.selectors, w = plan.words;
   const plain = x => String(x ?? "").trim();
+  const displayNameKey = x => plain(x).replace(/\s+/gu, " ").replace(/(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])/gu, "");
   const compact = x => plain(x).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
   const text = el => plain(el?.innerText);
   const all = (selector, scope = document) => Array.from(scope.querySelectorAll(selector));
@@ -150,7 +151,8 @@
   const jobId = String(job.jobId);
   const sameId = cards.filter(row => row.info.jobId === jobId);
   if (!sameId.length) return failure("stale_job", "原岗位 ID 已离开当前列表");
-  if (sameId.some(row => row.info.title !== job.title || (job.company && row.info.company !== job.company))) {
+  if (sameId.some(row => displayNameKey(row.info.title) !== displayNameKey(job.title) ||
+      (job.company && displayNameKey(row.info.company) !== displayNameKey(job.company)))) {
     return failure("job_identity_unverified", "当前卡片的岗位 ID 与标题、公司未能同时核实");
   }
   const target = sameId.find(row => row.info.page_order === job.page_order) || sameId[0];

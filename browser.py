@@ -42,6 +42,13 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def display_name_key(value):
+    """Ignore layout spacing around Han characters, retaining boundaries between Latin words."""
+    if not isinstance(value, str):
+        return value
+    return re.sub(r"(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])", "", " ".join(value.split()))
+
+
 def search_url(plan, profile, keyword):
     """Build an explicitly scoped keyword search; an unrestricted run sends no city parameter."""
     code = search_city_code(profile)
@@ -493,6 +500,32 @@ class Browser:
         self.borrowed_tab = tid
         return self.resume()
 
+    def attach_source(self, source_url, source_tab_id=None):
+        """Bind the recorded BOSS list without navigating or using foreground focus as evidence."""
+        expected = self._page_key(source_url)
+        if (source_url is not None and not expected) or (source_tab_id is not None and
+                (not expected or type(source_tab_id) is not int or source_tab_id <= 0)):
+            raise BrowserError("wrong_landing", "审批中的来源不是有效的 BOSS 列表地址或标签编号")
+        tabs = self._navigation_tabs(all_boss=True)
+        if source_tab_id is not None:
+            tabs = [tab for tab in tabs if tab.get("tabId") == source_tab_id]
+            self._check_challenge_urls(tabs)
+        matches = [tab for tab in tabs if self._page_key(tab.get("url")) and
+                   (not expected or self._page_key(tab["url"]) == expected)]
+        if len(matches) != 1:
+            if not expected:
+                raise BrowserError("wrong_landing", "审批缺少来源地址，无法确认唯一的 BOSS 职位列表；请重新读取该岗位")
+            detail = "有多个相同来源的列表，需在原标签重新读取并审批" if matches else "审批的原列表已关闭或筛选条件已改变"
+            raise BrowserError("wrong_landing", detail)
+        tid = matches[0]["tabId"]
+        expected = self._page_key(matches[0]["url"])
+        selected = self._command("attach_tab", {"tabId": tid})
+        if selected.get("tabId") != tid or self._page_key(selected.get("url")) != expected:
+            raise BrowserError("wrong_landing", "绑定时原列表或标签编号发生变化")
+        self.tab_id = self.borrowed_tab = tid
+        self.expected_url = expected
+        return self.resume()
+
     def diagnostics(self, *, screenshot=None, snapshot=False):
         self._owned_tab()
         selected = self._command("attach_tab", {"tabId":self.tab_id})
@@ -585,21 +618,24 @@ class Browser:
         return all(sorted(params.get(key, [])) == sorted(values)
                    for key, values in required.items() if key not in ignored)
 
-    def _navigation_tabs(self):
-        """Observe foreground BOSS verification/login before any list navigation."""
-        tabs = self._command("list_browser_tabs").get("tabs", [])
-        boss = [tab for tab in tabs if (urlsplit(tab.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
-        active = [tab for tab in boss if tab.get("active")]
-        if not active and len(boss) == 1 and boss[0].get("active") is None:
-            active = boss
-        for tab in active:
+    def _check_challenge_urls(self, tabs):
+        for tab in tabs:
             parts = urlsplit(tab.get("url") or "")
             path = parts.path.lower()
             if any(p in path for p in self.plan["urls"]["verification_paths"]):
                 raise BrowserError("risk_control", "当前 BOSS 页面要求平台验证，请先人工处理")
             if parts.hostname in ("login.zhipin.com", "passport.zhipin.com") or any(p in path for p in self.plan["urls"]["login_paths"]):
                 raise BrowserError("auth_fail", "当前 BOSS 页面需要登录，请先人工处理")
-        return active or boss
+
+    def _navigation_tabs(self, *, all_boss=False):
+        """Observe foreground BOSS verification/login before selecting a working list."""
+        tabs = self._command("list_browser_tabs").get("tabs", [])
+        boss = [tab for tab in tabs if (urlsplit(tab.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+        active = [tab for tab in boss if tab.get("active")]
+        if not active and len(boss) == 1 and boss[0].get("active") is None:
+            active = boss
+        self._check_challenge_urls(active)
+        return boss if all_boss else (active or boss)
 
     def _attach_recommendation(self, tabs):
         candidates = [tab for tab in tabs if self._is_recommendation(tab.get("url"))]
@@ -623,7 +659,7 @@ class Browser:
 
     def surface(self):
         self.list_page()
-        return self._op("cards")["jobs"]
+        return [dict(card, source_tab_id=self.tab_id) for card in self._op("cards")["jobs"]]
 
     def list_page(self):
         return self._verified_page(require_cards=True,allow_empty=True)
@@ -633,15 +669,15 @@ class Browser:
         rows = self.surface()
         same_id = [row for row in rows if job.get("jobId") and str(row["jobId"]) == str(job["jobId"])]
         if not same_id:
-            if job.get("title") and any(row["title"] == job["title"] for row in rows):
+            if job.get("title") and any(display_name_key(row["title"]) == display_name_key(job["title"]) for row in rows):
                 raise BrowserError("job_identity_unverified","原岗位 ID 已离开列表，当前同名卡片不能替代原岗位")
             raise BrowserError("stale_job","原岗位 ID 已离开当前列表")
-        if len({(row.get("title"), row.get("company")) for row in same_id}) > 1:
+        if len({(display_name_key(row.get("title")), display_name_key(row.get("company"))) for row in same_id}) > 1:
             raise BrowserError("job_identity_unverified","同一岗位 ID 在当前列表对应多条相互冲突的卡片")
         match = next((r for r in same_id if r["page_order"]==job.get("page_order")),same_id[0])
         if job.get("source_url") and self._page_key(job["source_url"]) != match.get("source_url"):
             raise BrowserError("wrong_landing","当前岗位卡的来源与登记的职位页不一致")
-        if any(job.get(k) and job[k]!=match.get(k) for k in ("title","company")):
+        if any(job.get(k) and display_name_key(job[k]) != display_name_key(match.get(k)) for k in ("title", "company")):
             raise BrowserError("job_identity_unverified","该 ID 的职位或公司与登记的卡片不一致")
         return {**job, **match, "page_index":match["page_order"]+1}
 
@@ -714,7 +750,8 @@ class Browser:
         state.update(total_scrolls=total,stable=stable,sample_count=last_sample,exhausted=bool(reason or state.get("exhausted")),
                      exhaust_reason=reason or state.get("exhaust_reason",""),remaining=obs.get("remaining"),
                      used=obs.get("used"))
-        return {"jobs":rows,"new_jobs":new_jobs,"state":state}
+        return {"jobs":[dict(row, source_tab_id=self.tab_id) for row in rows],
+                "new_jobs":[dict(row, source_tab_id=self.tab_id) for row in new_jobs], "state":state}
 
     def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
@@ -740,11 +777,11 @@ class Browser:
         if expansion.get("identity_unverified"):
             raise BrowserError("job_identity_unverified","展开详情前已不能核实原岗位")
         if detail.get("has_more") and not expansion.get("expanded"):
-            return self._wait_detail(arg, expanded=True)
-        if expansion.get("expanded"):
+            detail = self._wait_detail(arg, expanded=True)
+        elif expansion.get("expanded"):
             time.sleep(self.timing["panel_poll_seconds"])
             detail = self._wait_detail(dict(job,before=before), expanded=True)
-        return detail
+        return dict(detail, source_tab_id=self.tab_id)
 
     def read_sample(self, profile, keyword=None):
         """Verify one visible card through the normal JD reader in an isolated session."""

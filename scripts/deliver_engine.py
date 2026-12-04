@@ -6,6 +6,7 @@ if __package__:
 else:
     import standalone as cli
 
+from browser import display_name_key
 from ledger import is_confirmed_delivery, terminal_failure
 from policy import approval_reject_reason
 from storage import check_stop_requested
@@ -14,6 +15,19 @@ from storage import check_stop_requested
 BUCKETS = {"success":"delivered","unknown":"unknown","failed":"failed","skipped":"skipped","rejected":"rejected"}
 PLATFORM_STOPS = {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch","city_mismatch"}
 IDENTITY_ERRORS = {"job_identity_unverified", "stale_job"}
+
+
+def approved_detail_matches(prior, current):
+    for field in ("jobId", "account_name", "source_url", "source_tab_id", "jd_text", "company", "job_title"):
+        expected = prior.get(field)
+        if not expected:
+            continue
+        actual = current.get(field)
+        if field in ("job_title", "company"):
+            expected, actual = display_name_key(expected), display_name_key(actual)
+        if expected != actual:
+            return False
+    return True
 
 
 def approved(path):
@@ -117,6 +131,8 @@ def run_batch(args, root):
             cli.write_json(path,progress)
 
     driver = None
+    bound_source = None
+    batch_account = None
     runtime_path = root / "batch_delivery_runtime.json"
     runtime = cli.read_json(runtime_path,{})
     unknown_streak = 0 if args.ack_risk else int(runtime.get("unknown_streak",0))
@@ -152,15 +168,31 @@ def run_batch(args, root):
             store(intent)
 
         try:
-            if driver is None:
-                driver, _ = cli.page(args,root)
+            prior = approval.get("jd")
+            evidence = prior if isinstance(prior, dict) else {}
+            source_url = evidence.get("source_url") or job.get("source_url")
+            source_tab_id = evidence.get("source_tab_id", approval.get("source_tab_id"))
+            if source_tab_id is not None and (type(source_tab_id) is not int or source_tab_id <= 0):
+                raise cli.BrowserError("wrong_landing", "审批来源标签编号无效")
+            if (approval.get("source_tab_id") is not None and source_tab_id != approval["source_tab_id"]):
+                raise cli.BrowserError("wrong_landing", "审批卡片与已读 JD 记录了不同的来源标签")
+            account = evidence.get("account_name")
+            if batch_account and account and account != batch_account:
+                raise cli.BrowserError("account_mismatch", "审批账号与本次批投账号不一致")
+            source = (source_url, source_tab_id)
+            if driver is None or source != bound_source:
+                driver, page = cli.page(args, root, source_url=source_url, source_tab_id=source_tab_id,
+                                        expected_user=batch_account or account, require_source=True)
+                batch_account = page.get("user") or batch_account or account
+                bound_source = source
                 driver.wait_for_confirmation = bool(round_id)
+            if (job.get("source_url") and evidence.get("source_url") and job["source_url"] != source_url
+                    and driver._page_key(job["source_url"]) != driver._page_key(source_url)):
+                raise cli.BrowserError("wrong_landing", "审批卡片的来源与原列表不一致")
             job = driver.align_card(job,allow_rebind=False)
             jd = driver.read(job)
             # A supplied prior JD must still describe the same employer, account and role.
-            prior = approval.get("jd")
-            if isinstance(prior,dict) and any(prior.get(k) and prior[k]!=jd.get(k)
-                                              for k in ("jobId","account_name","source_url","jd_text","company","job_title")):
+            if isinstance(prior, dict) and not approved_detail_matches(prior, jd):
                 raise cli.BrowserError("stale_job","审批文件中的原岗位详情与现场不一致，请重新审核")
             blocked = approval_reject_reason(job, profile, jd, approval)
             outcome = ({"status":"skip","detail":blocked} if blocked else driver.deliver(job,jd,before_contact=reserve))

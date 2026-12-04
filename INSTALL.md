@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.4.1。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.4.2。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -69,6 +69,7 @@ py -3 .\scripts\serial_loop.py --step doctor
 | --- | --- |
 | 按当前列表中的岗位 ID 读取详情并保存 | `py -3 scripts/jd_reader.py JOB_ID --output jd.json` |
 | 从推荐页按指定批大小加载至穷尽，在完成每批后保存进度 | `py -3 scripts/recommend_loader.py --batch-size 50`，加 `--reset` 从头采集 |
+| 按导出卡片的来源列表读取岗位详情 | `py -3 scripts/jd_reader.py JOB_ID --cards-file cards.json --output jd.json` |
 | 导出当前列表卡片及薪资摘要 | `py -3 scripts/surface_cache.py --output cards.json` |
 | 在本地初筛一个岗位或岗位数组 | `py -3 scripts/job_filter.py --input cards.json --profile user_profile.json --json` |
 | 限定串行队列的长度 | `py -3 scripts/serial_loop.py --step build-queue --index 10` |
@@ -78,7 +79,7 @@ py -3 .\scripts\serial_loop.py --step doctor
 | 诊断规则、环境与当前职位页 | `py -3 scripts/selfcheck.py`；`py -3 scripts/env_check.py --snapshot page.json --screenshot page.png` |
 | 发送已审批的岗位批次，限制本次处理数并保存进度 | `py -3 scripts/deliver_engine.py approved.json --max 3 --progress batch.json` |
 
-最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。预审批文件的岗位须能在已绑定的实际列表上重新定位，进度按岗位和发送操作去重。
+最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。审批时保留读岗返回的完整 `jd`，其中的 `source_url` 和 `source_tab_id` 用于重新绑定当时的列表。同一批的岗位可以来自不同列表。旧审批仅记录地址时，Chrome 中须有唯一匹配的来源页；连地址也没有时，仅能使用已绑定的串行断点或唯一打开的 BOSS 职位列表。若原标签已关闭、改了筛选条件，或有多个可能的来源，请重新读取并审批。岗位确实已离开绑定列表时仍跳过，已沟通的岗位继续参与去重。
 
 ## 在 Dot 中连接 Chrome
 
@@ -123,7 +124,7 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
-薪资筛选取月薪区间的上限。日薪卡片未说明用工性质时，技能读取正文，发送前复核同一岗位的 JD。正文明确写有本岗位的实习性质或实习补贴及金额时，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。明确兼职或读完仍无法确认性质的岗位沿用非月薪排除及兼职审核规则。
+薪资筛选取月薪区间的上限。日薪卡片未说明用工性质时，技能读取正文，发送前复核同一岗位的 JD。JD 首行是独立的实习岗位名，或正文明确写有本岗位的实习性质或实习补贴及金额时，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。明确兼职或读完仍无法确认性质的岗位沿用非月薪排除及兼职审核规则。
 
 常规累计模式中，平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 
