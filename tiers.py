@@ -3,27 +3,92 @@ from copy import deepcopy
 
 from browser import BrowserError, display_name_key
 from ledger import is_confirmed_delivery
+from round_plan import ordered_names
 
 
-def new(tier_order, keywords):
-    def labels(items, name):
-        if not isinstance(items, list) or any(not isinstance(x, str) or not x.strip() for x in items):
-            raise ValueError(f"{name} 须为非空文字组成的数组。")
-        items = [x.strip() for x in items]
-        if len(set(items)) != len(items):
-            raise ValueError(f"{name} 含重复项。")
-        return items
-
-    order = labels(tier_order, "tiers")
+def new(tier_order, keywords, *, adaptive=False, include_recommendation=True):
+    order = ordered_names(tier_order, "tiers")
     if not order:
         raise ValueError("本轮必须给出有序的档位。")
-    searches = labels(keywords, "keywords")
-    return {"tiers": order, "keywords": searches, "finished_pages": [], "candidates": {},
-            "unread": {}, "conflicts": {}, "current_tier": None, "blockers": []}
+    plan = {"tiers": order, "keywords": ordered_names(keywords, "keywords"), "finished_pages": [],
+            "candidates": {}, "unread": {}, "conflicts": {}, "current_tier": None, "blockers": [],
+            "include_recommendation": include_recommendation}
+    if adaptive:
+        plan.update(source_strategy="adaptive", discovery_sealed=False)
+    return plan
 
 
 def enabled(state):
     return isinstance(state.get("cross_page"), dict)
+
+
+def adaptive(state):
+    # Checkpoints created before adaptive scheduling retain their fixed plan.
+    return enabled(state) and state["cross_page"].get("source_strategy") == "adaptive"
+
+
+def _sources(plan):
+    return [*plan["keywords"], ""] if plan.get("include_recommendation", True) else list(plan["keywords"])
+
+
+def _opened_sources(state):
+    plan = state["cross_page"]
+    opened = set(plan["finished_pages"]) | set(plan.get("parked_sources", {}))
+    opened.update(source.get("keyword") or "" for source in state.get("source_tabs", {}).values())
+    page = state.get("page") or {}
+    if page.get("page_type") == "search":
+        opened.add(page.get("current_keyword"))
+    if state.get("pending_page"):
+        opened.add(state["pending_page"].get("keyword") or "")
+    return opened
+
+
+def pending_keywords(state):
+    opened = _opened_sources(state)
+    return [kw for kw in state["cross_page"]["keywords"] if kw not in opened]
+
+
+def next_source(state, *, exclude=None):
+    """Return a keyword, an empty string for recommendations, or None if exhausted."""
+    plan = state["cross_page"]
+    finished = set(plan["finished_pages"])
+    finished.add(exclude)
+    sources = _sources(plan)
+    if adaptive(state):
+        opened = _opened_sources(state)
+        # Search unexplored terms first, then revisit unfinished search
+        # sources. Recommendations supplement the keyword queue.
+        sources.sort(key=lambda kw: (not kw, kw in opened))
+    else:
+        sources.sort(key=bool)
+    return next((source for source in sources if source not in finished), None)
+
+
+def set_pending_keywords(state, ordered):
+    """Atomically replace only the unopened keyword suffix during discovery."""
+    plan = state.get("cross_page") or {}
+    if (not adaptive(state) or plan.get("discovery_sealed") or plan.get("retry") or state.get("inflight")
+            or state.get("pending_page") or state.get("phase") not in {
+                "opening", "confirm", "batch", "build", "queue", "judgment", "decide", "tier_next_page", "tier_discovery"}):
+        raise ValueError("当前阶段无法调整待搜索关键词，请先完成页面核验或恢复原断点。")
+    new_keywords = ordered_names(ordered, "待搜索关键词")
+    opened = _opened_sources(state)
+    if any(keyword in opened for keyword in new_keywords):
+        raise ValueError("新队列只填写尚未打开的关键词；已打开、挂起和已查完的来源将保留。")
+    plan["keywords"] = [kw for kw in plan["keywords"] if kw in opened] + new_keywords
+    if state["phase"] in {"tier_next_page", "tier_discovery"}:
+        state["phase"] = "tier_discovery" if next_source(state) is None else "tier_next_page"
+
+
+def seal_discovery(flow):
+    state = flow.s
+    plan = state.get("cross_page") or {}
+    if (not adaptive(state) or plan.get("discovery_sealed") or state.get("phase") != "tier_discovery"
+            or not plan["finished_pages"] or set(plan["finished_pages"]) != set(_sources(plan))
+            or plan.get("parked_sources") or state.get("pending_page") or state.get("inflight")):
+        raise ValueError("完成本轮实际来源、核实各页结束并处理挂起来源后，才可结束搜索并统一排序。")
+    plan["discovery_sealed"] = True
+    advance(flow)
 
 
 def next_keyword(state):
@@ -128,8 +193,11 @@ def end_window(flow):
     flow.end_page()
     if keyword not in plan["finished_pages"]:
         plan["finished_pages"].append(keyword)
-    if next_keyword(state) is not None:
+    if next_source(state) is not None:
         state["phase"] = "tier_next_page"
+        return
+    if adaptive(state) and not plan["discovery_sealed"]:
+        state["phase"] = "tier_discovery"
         return
     advance(flow)
 
@@ -148,7 +216,8 @@ def advance(flow):
         state.update(phase="tier_done", jd_batch_stage="done", next_index=0)
         plan["blockers"] = []
         return
-    if set(plan["finished_pages"]) != {"", *plan["keywords"]}:
+    if (set(plan["finished_pages"]) != set(_sources(plan)) or plan.get("parked_sources")
+            or (adaptive(state) and not plan["discovery_sealed"])):
         return
     unknown = [{"kind": "review", "jobId": item.get("jobId"), "reason": item["reason"]}
                for item in state.get("jd_reviews", {}).values()
@@ -264,11 +333,45 @@ def reconcile(flow):
     return {"status": args.outcome, "next": flow.next_step(), "report": flow.report(), **flow.target_progress()}
 
 
+def _source_results(state):
+    """Attribute each current JD verdict and tier match to its verified review source once."""
+    plan = state["cross_page"]
+    opened = _opened_sources(state)
+    by_url = {source["url"]: source.get("keyword") or "" for source in state.get("source_tabs", {}).values()}
+    rows = {kw: {"keyword": kw, "reviewed": 0, "incomplete": 0, "tier_matches": dict.fromkeys(plan["tiers"], 0)}
+            for kw in _sources(plan) if kw in opened}
+    for key, review in state.get("jd_reviews", {}).items():
+        candidate = plan["candidates"].get(key) or {}
+        origin = review.get("review_source") or plan["unread"].get(key) or candidate
+        keyword = origin.get("keyword") if origin else by_url.get(review.get("source_url"))
+        if keyword not in rows:
+            continue
+        row = rows[keyword]
+        if review["status"] == "incomplete" or key in plan["conflicts"]:
+            row["incomplete"] += 1
+        else:
+            row["reviewed"] += 1
+            if candidate:
+                row["tier_matches"][candidate["tier"]] += 1
+    return list(rows.values())
+
+
 def summary(state):
     plan = state["cross_page"]
     results = []
     for tier in plan["tiers"]:
         group = [c for c in plan["candidates"].values() if c["tier"] == tier]
         results.append({"tier": tier, "eligible": len(group), "confirmed": sum(c["status"] == "confirmed" for c in group)})
-    return {"tiers": results, "current_tier": plan["current_tier"], "finished_pages": plan["finished_pages"],
-            "planned_keywords": plan["keywords"], "blockers": plan["blockers"]}
+    info = {"tiers": results, "current_tier": plan["current_tier"], "finished_pages": plan["finished_pages"],
+            "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
+            "source_strategy": plan.get("source_strategy", "fixed"),
+            "include_recommendation": plan.get("include_recommendation", True)}
+    if adaptive(state):
+        exclude = None
+        if (state.get("target_page") and state.get("phase") in {"confirm", "batch", "build", "queue", "judgment", "decide"}
+                and not plan["discovery_sealed"]):
+            exclude = state["page"]["current_keyword"]
+        info.update(discovery_sealed=plan["discovery_sealed"], pending_keywords=pending_keywords(state),
+                    next_source=next_source(state, exclude=exclude), parked_sources=list(plan.get("parked_sources", {})),
+                    source_results=_source_results(state))
+    return info

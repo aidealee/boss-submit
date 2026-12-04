@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.6.1。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.7.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -45,11 +45,11 @@ py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
 
 要作为长期偏好，在画像设置 `"screening_mode": "full_jd_first"`。旧画像默认 `card_first`，也可在新一轮用 `init --screening-mode card_first` 选择卡片初筛。继续已启动的任务用 `resume`。
 
-推荐页和关键词搜索页都逐条核查本批已加载的不同岗位。卡片用于定位。WorkBuddy 读完完整正文后，以主要职责原文核对方向，按已有薪资等条件和投递优先级写下判定。身份无法核实或 JD 未读全的条目在本机单列「未完成核查」并记录原因。整批核查完成后按批准项的 `priority` 从小到大投递，同级保持核查顺序。发送前再次核对岗位、账号及去重台账。此模式使用串行入口完成核查和发送，独立批投脚本会提示回到串行流程。
+推荐页和关键词搜索页都逐条核查本批已加载的不同岗位。卡片用于定位。WorkBuddy 读完完整正文后，以主要职责原文核对方向，按已有薪资等条件和投递优先级写下判定。身份无法核实或 JD 未读全的条目在本机单列「未完成核查」并记录原因。普通完整 JD 模式在整批核查完成后按批准项的 `priority` 从小到大投递，同级保持核查顺序。跨页分档模式在所有来源核查完毕并结束探索后统一排序。发送前再次核对岗位、账号及去重台账。此模式使用串行入口完成核查和发送，独立批投脚本会提示回到串行流程。
 
 ## 本轮页面筛选和跨页分档
 
-把推荐页和搜索页各自需要的筛选写在本轮提示词中。启用跨页分档时，同时给出搜索词、各档的判断依据、执行顺序和本轮新增确认送达目标。WorkBuddy 或 Dot 根据这次要求生成本地 JSON。下例的尖括号内容是待替换的占位符。
+把推荐页和搜索页各自需要的筛选写在本轮提示词中。启用跨页分档时，给出各档的判断依据、顺序和本轮新增确认送达目标。WorkBuddy 或 Dot 使用你指定的词，也可以根据最高档的职责要求自行拟定起始词，再生成本地 JSON。下例的尖括号内容是待替换的占位符。
 
 ```json
 {
@@ -59,14 +59,28 @@ py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
   },
   "cross_page_priority": {
     "tiers": ["<先处理的档名>", "<随后处理的档名>"],
-    "keywords": ["<本轮搜索词>"]
+    "keywords": ["<最高档的起始搜索词>"],
+    "include_recommendation": true
   }
 }
 ```
 
 - 仅需页面筛选时，提供 `page_filters`，用 `init --round-plan 文件`。可只指定一种页面；同一页面有多项要求时逐项列出。进入推荐页、切换搜索词或恢复时，技能核对标签、账号、搜索词和实际选中状态，再绑定最终网址。若筛选控件关联的查询参数需要显式声明，给该条件加 `query_key`，内容为界面实际使用的单一参数名。关键词、城市和跟踪参数由原有页面校验处理。
-- 跨页执行时，使用 `init --round-plan 文件 --additional N`，将 N 换成本轮目标。此模式自动逐岗核查完整 JD。`keywords` 按顺序列出本轮全部搜索词；只查推荐页时显式写空数组。`tiers` 按先后列出档名。执行 agent 从完整 JD 按提示词给每个批准项写 `tier` 和档内 `priority`。技能按岗位 ID 跨页去重，核查全部声明页面后，再按照档位和档内顺序联系。
+- 跨页执行用 `init --round-plan 文件 --additional N`，将 N 换成本轮新增确认送达目标。`tiers` 按先后列出档名，`keywords` 按预期匹配度列出起始词。新计划默认使用 `"source_strategy": "adaptive"`。有起始词时从首词搜索页开始，首个来源通过页面筛选校验后执行 `confirm`。推荐页默认作为补充，`include_recommendation: false` 表示只查搜索页。要沿用先推荐、后按固定词表搜索的流程，可在 `cross_page_priority` 设置 `"source_strategy": "fixed"`。固定模式沿用原有的页面顺序和投递时机。升级前的断点按原有流程恢复。
 - 本轮确认送达数达到 N 时结束。当前档有合格岗位尚未确认送达、核查受阻或页面范围未能核实穷尽时，查看 `status` 的原因并按 `next` 处理。续跑使用同一数据目录的 `resume`。筛选和档位计划随本轮断点保存。
+
+### 依据搜索结果调整下一页
+
+执行 AI 逐岗读完 JD，按实际主要职责和本轮提示词判断档位、档内顺序及哪些相关词值得再搜。查看 `status` 的 `cross_page_priority.pending_keywords`，把仍要打开的词按新顺序写入本地 UTF-8 JSON 数组，例如 `["<下一搜索词>", "<保留的待搜词>"]`。随后从技能目录执行下面两步。
+
+```powershell
+py -3 scripts/serial_loop.py --step set-keywords --keywords-file .\待搜词.json
+py -3 scripts/serial_loop.py --step evolve
+```
+
+`set-keywords` 整体替换尚未打开的词表。原来未打开的词若仍需搜索，应一起列出。只想保留已经打开的来源时，将数组设为 `[]`。已打开的来源、岗位 ID 和 JD 判定会保留。`evolve` 在安全切换点打开下一来源。当前页有待判断的岗位时先完成该条及所在核查窗口，稍后从原标签和绑定网址继续处理该页。每次打开或恢复来源都复核账号、标签、关键词和本轮指定的筛选。
+
+单个搜索词查完后可继续扩词，推荐页查完后也可追加搜索。待所有计划来源都具有实际结束依据，执行 AI 确认本轮没有值得追加的词时，运行 `py -3 scripts/serial_loop.py --step seal-discovery`。封口后词表固定。此前跨来源收集的不同岗位进入统一排序，档位最高且档内顺序最靠前的候选先处理。身份不清、JD 不完整或回执待核实的情况仍按原分档规则暂停。
 
 ## 查看进度、续跑与汇报
 

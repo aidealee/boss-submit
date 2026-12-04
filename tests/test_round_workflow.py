@@ -28,6 +28,7 @@ class OfflinePages:
         self.errors = {}
         self.weak_receipts = set()
         self.manual_filter = set()
+        self.more_pages = set()
         self.verified_end = True
 
     def driver(self, **args):
@@ -87,7 +88,7 @@ class OfflineDriver:
         self.expected_url = final_url
         return dict(page)
 
-    def return_to_source(self, profile, keyword, source_url, tab_id, *, page_filters):
+    def return_to_source(self, profile, keyword, source_url, tab_id, *, page_filters, known_url=None):
         self.tab_id = tab_id
         page = self.restore_filters(profile, keyword, page_filters, source_url=source_url)
         if page["target_url"] != source_url:
@@ -109,7 +110,8 @@ class OfflineDriver:
                 for key in self.site.pages[page["keyword"]] if key not in seen]
         result = dict(batch)
         if not loaded_only:
-            result.update(exhausted=True, exhaust_verified=self.site.verified_end,
+            exhausted = page["keyword"] not in self.site.more_pages
+            result.update(exhausted=exhausted, exhaust_verified=exhausted and self.site.verified_end,
                           exhaust_reason="Synthetic list end" if self.site.verified_end else "Synthetic scroll budget")
         return {"jobs": rows, "new_jobs": rows, "unidentified": [], "state": result}
 
@@ -144,7 +146,8 @@ class RoundWorkflow(unittest.TestCase):
         self.site = OfflinePages()
         self.filters = {key: [{"group": "Fixture group", "value": key + "-option", "query_key": "fixtureOption"}]
                         for key in ("recommend", "search")}
-        self.plan = {"page_filters": self.filters, "cross_page_priority": {"tiers": [FIRST, LATER], "keywords": [QUERY]}}
+        self.plan = {"page_filters": self.filters, "cross_page_priority": {
+            "tiers": [FIRST, LATER], "keywords": [QUERY], "source_strategy": "fixed"}}
         self.criteria = self.root / "criteria.json"
         write_json(self.criteria, self.plan)
         write_json(self.root / "user_profile.json", {"location_mode": "any"})
@@ -155,7 +158,10 @@ class RoundWorkflow(unittest.TestCase):
 
     def step(self, name, *args):
         parsed = parser().parse_args(["--step", name, "--work-dir", str(self.root), *args])
-        return Workflow(self.root, parsed).run()
+        flow = Workflow(self.root, parsed)
+        if hasattr(self, "batch_size"):
+            flow.plan["timing"]["batch_size"] = self.batch_size
+        return flow.run()
 
     @property
     def state(self):
@@ -167,24 +173,32 @@ class RoundWorkflow(unittest.TestCase):
         self.criteria.unlink()  # Later CLI invocations must use the stored round snapshot.
         self.assertEqual(self.site.url(None, self.filters["recommend"]), self.state["target_page"]["url"])
 
+    def review_card(self, key):
+        result = self.step("read")
+        if key in self.site.errors:
+            self.assertEqual("incomplete", result["status"])
+            return
+        self.assertEqual(key, result["job"]["jobId"])
+        self.assertEqual(result["job"]["source_url"], self.state["target_page"]["url"])
+        self.assertIn(DUTIES, result["job"]["jd_text"])
+        self.assertIn(PAY, result["job"]["jd_text"])
+        write_json(self.root / "proposal.json", self.approval(key))
+        self.step("write-decision", "--decision-file", str(self.root / "proposal.json"))
+        self.step("decide")
+
+    @staticmethod
+    def approval(key):
+        classification = FIRST if key == "late-card" else LATER
+        return {"decision": "APPROVE", "jobId": key, "reason": DUTIES, "tier": classification,
+                "priority": 1, "sub": {"function": {"verdict": "PASS", "evidence": DUTIES},
+                                       "direction": {"verdict": "PASS", "evidence": DUTIES},
+                                       "salary": {"verdict": "PASS", "evidence": PAY}}}
+
     def review(self, expected):
         self.step("next-batch")
         self.step("build-queue")
         for key in expected:
-            result = self.step("read")
-            if key in self.site.errors:
-                self.assertEqual("incomplete", result["status"])
-                continue
-            self.assertEqual(key, result["job"]["jobId"])
-            self.assertEqual(result["job"]["source_url"], self.state["target_page"]["url"])
-            classification = FIRST if key == "late-card" else LATER
-            decision = {"decision": "APPROVE", "jobId": key, "reason": DUTIES, "tier": classification,
-                        "priority": 1, "sub": {"function": {"verdict": "PASS", "evidence": DUTIES},
-                                                "direction": {"verdict": "PASS", "evidence": DUTIES},
-                                                "salary": {"verdict": "PASS", "evidence": PAY}}}
-            write_json(self.root / "proposal.json", decision)
-            self.step("write-decision", "--decision-file", str(self.root / "proposal.json"))
-            self.step("decide")
+            self.review_card(key)
         if self.state.get("jd_batch_stage") == "verify_window":
             self.step("next-batch")
 
@@ -209,6 +223,175 @@ class RoundWorkflow(unittest.TestCase):
         current = self.step("read")
         self.assertEqual(expected, current["job"]["jobId"])
         self.step("decide")
+
+    def start_discovery(self, keywords, *, recommend=True):
+        spec = self.plan["cross_page_priority"]
+        del spec["source_strategy"]  # Exercise the default for new rounds.
+        spec["keywords"] = keywords
+        if not recommend:
+            spec["include_recommendation"] = False
+        write_json(self.criteria, self.plan)
+        self.step("init", "--additional", "2", "--round-plan", str(self.criteria))
+        self.criteria.unlink()
+
+    def set_keywords(self, keywords):
+        path = self.root / "pending-keywords.json"
+        write_json(path, keywords)
+        return self.step("set-keywords", "--keywords-file", str(path))
+
+    def opened(self):
+        return [keyword for event, keyword, _ in self.site.events if event == "open"]
+
+    def test_search_first_revises_pending_terms_and_waits_for_global_review(self):
+        self.site.pages[QUERY] = ["early-card", "pending-card"]
+        revised = "refined-fixture"
+        deferred = "later-fixture"
+        self.site.pages[revised] = ["early-card", "late-card"]
+        self.site.pages[deferred] = ["late-card"]
+        self.start_discovery([QUERY, deferred, "unused-fixture"])
+        self.assertEqual([QUERY], self.opened())
+        self.assertEqual(self.site.url(QUERY, self.filters["search"]), self.state["target_page"]["url"])
+        self.step("next-batch")
+        self.step("build-queue")
+        self.review_card("early-card")
+        judgment = self.step("read")
+        self.assertEqual("pending-card", judgment["job"]["jobId"])
+        draft, jd = Path(judgment["decision_file"]), Path(judgment["jd_file"])
+        write_json(draft, self.approval("pending-card"))
+        before_edit = (draft.read_bytes(), jd.read_bytes())
+        with self.assertRaises(ValueError):
+            self.set_keywords([QUERY])
+        self.set_keywords([revised, deferred])
+        self.assertEqual(before_edit, (draft.read_bytes(), jd.read_bytes()))
+        self.step("decide")  # Consume the preserved decision directly.
+        self.step("resume")
+        self.assertEqual([QUERY], self.opened())
+        self.step("next-batch")
+        self.step("evolve")
+        self.assertEqual([QUERY, revised], self.opened())
+        self.review(["late-card"])
+        # Even a reviewed higher-tier match cannot be released yet.
+        with self.assertRaises(ValueError):
+            self.step("seal-discovery")
+        self.step("evolve")
+        self.review([])
+        self.step("evolve")
+        self.assertEqual([QUERY, revised, deferred, ""], self.opened())
+        self.assertEqual(self.site.url(None, self.filters["recommend"]), self.state["target_page"]["url"])
+        self.review(["spare-card"])
+        self.assertEqual(["early-card", "pending-card", "late-card", "spare-card"],
+                         [key for action, key, _ in self.site.events if action == "read"])
+        self.assertEqual("tier_discovery", self.state["phase"])
+        results = self.step("status")["cross_page_priority"]["source_results"]
+        self.assertEqual({QUERY: 2, revised: 1, deferred: 0, "": 1},
+                         {row["keyword"]: row["reviewed"] for row in results})
+        self.assertEqual({revised: 1}, {row["keyword"]: row["tier_matches"][FIRST] for row in results
+                                         if row["tier_matches"].get(FIRST)})
+        self.assertEqual([], self.contacts())
+        self.step("seal-discovery")
+        self.site.weak_receipts.add("late-card")
+        self.send("late-card")
+        self.assertEqual("tier_hold", self.state["phase"])
+        self.step("resume")
+        self.assertEqual([("late-card", 2)], self.contacts())
+        self.step("reconcile", "--job-id", "late-card", "--outcome", "success", "--reason", "Synthetic receipt verified")
+        self.step("resume")
+        self.send("early-card")
+        self.assertEqual([("late-card", 2), ("early-card", 1)], self.contacts())
+        self.assertEqual(0, self.step("status")["remaining"])
+
+    def test_yields_unfinished_recommendation_and_restores_original_filtered_tab(self):
+        self.batch_size = 1
+        self.site.pages[""] = ["spare-card"]
+        self.site.more_pages.add("")
+        self.start_discovery([])
+        rec = self.state["target_page"]
+        self.step("next-batch")
+        self.step("build-queue")
+        with self.assertRaises(ValueError):
+            self.step("evolve")
+        self.review_card("spare-card")
+        self.step("next-batch")  # Verify the loaded window, which is not the end of the page.
+        self.set_keywords([QUERY])
+        self.site.manual_filter.add(QUERY)
+        self.assertEqual("page_filter_unverified", self.step("evolve")["code"])
+        pending_tab = self.state["pending_page"]["filter_page"]["tabId"]
+        self.assertEqual([""], list(self.state["cross_page"]["parked_sources"]))
+        self.site.manual_filter.clear()
+        self.step("resume")
+        self.assertEqual(pending_tab, self.state["target_page"]["tab_id"])
+        self.assertEqual(["", QUERY], self.opened())
+        self.assertNotIn("", self.state["cross_page"]["finished_pages"])
+        self.assertEqual([], self.contacts())
+        self.review(["early-card", "late-card"])
+        with self.assertRaises(ValueError):
+            self.step("seal-discovery")
+        self.site.more_pages.remove("")
+        self.site.pages[""].append("remaining-card")
+        self.step("evolve")
+        self.assertEqual((rec["tab_id"], rec["url"]),
+                         (self.state["target_page"]["tab_id"], self.state["target_page"]["url"]))
+        self.assertEqual(["", QUERY], self.opened())
+        self.review(["remaining-card"])
+        self.assertEqual(1, sum(action == "read" and key == "spare-card" for action, key, _ in self.site.events))
+        self.assertEqual("tier_discovery", self.state["phase"])
+        self.assertEqual([], self.contacts())
+
+    def test_search_only_can_extend_discovery_and_cannot_seal_a_blocked_filter(self):
+        self.site.manual_filter.add(QUERY)
+        self.start_discovery([QUERY], recommend=False)
+        self.assertEqual("page_filter_unverified", self.state["stop_reason"])
+        held_tab = self.state["pending_page"]["filter_page"]["tabId"]
+        with self.assertRaises(ValueError):
+            self.step("seal-discovery")
+        self.assertEqual([], self.contacts())
+        self.site.manual_filter.clear()
+        self.step("resume")
+        self.assertEqual(held_tab, self.state["target_page"]["tab_id"])
+        self.review(["early-card", "late-card"])
+        self.assertEqual("tier_discovery", self.state["phase"])
+        supplemental = "follow-up-fixture"
+        self.site.pages[supplemental] = ["blocked-card"]
+        self.site.errors["blocked-card"] = "job_identity_unverified"
+        self.set_keywords([supplemental])
+        self.step("evolve")
+        self.review(["blocked-card"])
+        results = self.step("status")["cross_page_priority"]["source_results"]
+        self.assertEqual({QUERY: 0, supplemental: 1}, {row["keyword"]: row["incomplete"] for row in results})
+        self.step("seal-discovery")
+        self.send("late-card")
+        self.assertEqual("tier_hold", self.state["phase"])
+        self.assertIn("blocked-card", str(self.state["cross_page"]["blockers"]))
+        self.assertEqual([QUERY, supplemental], self.opened())
+        self.assertEqual([("late-card", held_tab)], self.contacts())
+
+    def test_old_recommendation_checkpoint_resumes_with_its_original_source_order(self):
+        self.start()
+        cp = Checkpoint(self.root)
+        del cp.state["round_plan"]["cross_page_priority"]["source_strategy"]
+        # These are the exact cross-page fields persisted before adaptive discovery.
+        keys = ("tiers", "keywords", "finished_pages", "candidates", "unread", "conflicts", "current_tier", "blockers")
+        cp.state["cross_page"] = {key: cp.state["cross_page"][key] for key in keys}
+        cp.save()
+        self.step("resume")
+        self.review(["early-card", "spare-card"])
+        self.step("evolve")
+        self.review(["late-card"])
+        self.assertEqual(["", QUERY], self.opened())
+        self.assertEqual("delivery", self.state["jd_batch_stage"])
+        self.assertEqual("late-card", self.state["queue"][0]["jobId"])
+
+    def test_search_only_round_waits_for_a_seed_instead_of_sealing_an_empty_scope(self):
+        self.start_discovery([], recommend=False)
+        self.assertEqual([], self.opened())
+        self.assertEqual("tier_discovery", self.state["phase"])
+        with self.assertRaises(ValueError):
+            self.step("seal-discovery")
+        self.step("resume")
+        self.set_keywords([QUERY])
+        self.step("evolve")
+        self.assertEqual([QUERY], self.opened())
+        self.assertEqual(self.site.url(QUERY, self.filters["search"]), self.state["target_page"]["url"])
 
     def test_final_filtered_lists_are_bound_before_reading_and_high_tier_is_delivered_first(self):
         self.inspect_pages()

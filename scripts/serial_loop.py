@@ -20,7 +20,7 @@ from workflow import Workflow
 STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
          "init", "confirm", "resume", "next-batch", "build-queue", "read", "write-decision",
          "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
-         "import-history", "finish", "status")
+         "set-keywords", "seal-discovery", "import-history", "finish", "status")
 
 
 def parser():
@@ -32,6 +32,7 @@ def parser():
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
     p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
+    p.add_argument("--keywords-file", type=Path, help="set-keywords 的有序 JSON 字符串数组，替换本轮尚未打开的搜索词。")
     p.add_argument("--screening-mode", choices=("card_first", "full_jd_first"), help="init 时指定本轮先筛卡片或整批先核查完整 JD。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
@@ -69,6 +70,8 @@ def main():
         directory = work_dir(args.work_dir)
         if args.round_plan is not None and args.step != "init":
             raise ValueError("--round-plan 仅用于 init；后续步骤沿用本轮计划。")
+        if (args.step == "set-keywords") != (args.keywords_file is not None):
+            raise ValueError("set-keywords 需要 --keywords-file，其他步骤不能使用该参数。")
         if args.screening_mode is not None and args.step != "init":
             raise ValueError("--screening-mode 用于 init；后续步骤沿用本轮的筛选模式。")
         if args.priority is not None and (args.step != "write-decision" or args.priority < 1):
@@ -91,7 +94,7 @@ def main():
                 pass  # Readers can still inspect the committed snapshot during an active step.
         operational = {"init", "confirm", "resume", "next-batch", "build-queue", "read", "decide",
                        "write-decision", "evolve", "add-keyword", "navigate-search", "reconcile",
-                       "reset-failed", "import-history", "finish"}
+                       "set-keywords", "seal-discovery", "reset-failed", "import-history", "finish"}
         if args.step in operational:
             check = startup_selfcheck()
             if check["critical"]:

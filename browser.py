@@ -826,6 +826,9 @@ class Browser:
             previous = self.tab_id
             self._attach_recommendation(tabs)
             if self.tab_id != previous:
+                # The outgoing search tab was verified above. This recommendation
+                # tab must establish its own filters before it becomes a source.
+                self.page_filters = []
                 page = self._verified_page(require_cards=True, allow_empty=True)
                 self.check_profile(page, profile)
             if page and self._is_recommendation(page["url"]):

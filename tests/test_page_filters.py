@@ -224,6 +224,24 @@ class FilteredPages(unittest.TestCase):
         self.assertEqual(("row", browser.expected_url), (detail["jobId"], detail["source_url"]))
         self.assertLess(browser.trace.index("filter_choose"), browser.trace.index("detail"))
 
+    def test_search_then_external_recommendation_binds_the_recommendation_controls(self):
+        browser = FilterTabs()
+        browser.retain_source_tabs = True
+        search = browser.open(PROFILE, "keywordA", page_filters=[CHOICE])
+        recommendation = {"group": "Group B", "value": "Option B", "query_key": "recOption"}
+        browser.option_key = "recOption"
+        browser.delta = {"recOption": "b"}
+        browser.trace.clear()
+        page = browser.open(PROFILE, page_filters=[recommendation])
+        self.assertEqual((10, True, RECOMMEND + "?recOption=b"), (page["tabId"], page["borrowed"], page["target_url"]))
+        self.assertIn("filter_choose", browser.trace)
+        self.assertEqual([recommendation], page["applied_filters"])
+        self.assertTrue(browser.tabs[search["tabId"]]["selected"])
+        browser.tabs[10]["selected"] = False
+        with self.assertRaises(BrowserError) as err:
+            browser.surface()
+        self.assertEqual("page_filter_unverified", err.exception.code)
+
     def test_restore_missing_selection_and_accept_preselected_registered_change(self):
         browser = FilterTabs()
         spec = [dict(CHOICE, query_key="option")]

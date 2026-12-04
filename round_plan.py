@@ -18,7 +18,7 @@ def _text(value, name):
     return value.strip()
 
 
-def _ordered_names(value, name):
+def ordered_names(value, name):
     if not isinstance(value, list):
         raise ValueError(f"{name} 须为明确列出的有序数组。")
     result = [_text(item, name) for item in value]
@@ -60,11 +60,25 @@ def validate_round_plan(value):
         result["page_filters"] = {page: _filter_list(items, reserved) for page, items in by_page.items()}
     if "cross_page_priority" in value:
         spec = value["cross_page_priority"]
-        _fields(spec, ("tiers", "keywords"), "cross_page_priority")
-        tiers = _ordered_names(spec.get("tiers"), "tiers")
+        _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation"), "cross_page_priority")
+        tiers = ordered_names(spec.get("tiers"), "tiers")
         if not tiers:
             raise ValueError("请提供本轮投递档位，按优先顺序排列。")
-        result["cross_page_priority"] = {"tiers": tiers, "keywords": _ordered_names(spec.get("keywords"), "keywords")}
+        priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords"), "keywords")}
+        # Leave omitted fields absent so reloading an existing round file can
+        # still match its pre-upgrade checkpoint exactly.
+        if "source_strategy" in spec:
+            if spec["source_strategy"] not in ("adaptive", "fixed"):
+                raise ValueError("source_strategy 须为 adaptive 或 fixed。")
+            priority["source_strategy"] = spec["source_strategy"]
+        if "include_recommendation" in spec:
+            if type(spec["include_recommendation"]) is not bool:
+                raise ValueError("include_recommendation 须为布尔值。")
+            priority["include_recommendation"] = spec["include_recommendation"]
+        if (priority.get("source_strategy") == "fixed" and priority.get("include_recommendation") is False
+                and not priority["keywords"]):
+            raise ValueError("固定清单至少需要一个关键词或推荐页。")
+        result["cross_page_priority"] = priority
     return result
 
 

@@ -63,6 +63,12 @@ class RoundPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "重复字段"):
             load_round_plan(self.path)
 
+    def test_invalid_source_strategy_or_non_boolean_supplement_cannot_change_coverage(self):
+        for fields in ({"source_strategy": "typo"}, {"include_recommendation": "false"},
+                       {"include_recommendation": 1}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                validate_round_plan({"cross_page_priority": {**self.priority, **fields}})
+
     def test_omitted_plan_uses_normal_mode_and_resume_never_reloads_input(self):
         args = parser().parse_args(["--step", "init"])
         self.assertEqual({}, configure_round(args))

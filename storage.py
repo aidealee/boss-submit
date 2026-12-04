@@ -529,10 +529,12 @@ class Checkpoint:
         alternate = self.root / ("boss_submit_" + filename)
         return original if fallback and not alternate.exists() else alternate
 
-    def save(self):
+    def save(self, *, refresh_views=True):
         s = self.state
         s["updated_at"] = now().isoformat()
         write_json(self.path, s)
+        if not refresh_views:
+            return
         views = {
             "page_state.json": s["page"],
             "batch_state.json": s["batch"],

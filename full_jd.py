@@ -10,6 +10,11 @@ def enabled(state):
     return state.get("screening_mode") == "full_jd_first"
 
 
+def page_number(state):
+    page = state["page"]
+    return page.get("source_number", page["pages_processed"])
+
+
 def reviewing(state):
     return (enabled(state) and state.get("phase") in {"batch", "build", "queue", "judgment", "decide"}
             and state.get("jd_batch_stage") in {"collect_more", "verify_window", "review"})
@@ -27,7 +32,7 @@ def record(flow, key, job, status, reason, *, code="", priority=None, duties=Non
     state = flow.s
     row = {name: job.get(name) for name in ("jobId", "title", "company", "source_url")}
     row.update(status=status, reason=reason, code=code, priority=priority,
-               page=state["page"]["pages_processed"], batch=state["batch"]["batch_num"])
+               page=page_number(state), batch=state["batch"]["batch_num"])
     if duties:
         row["duties_evidence"] = duties
         if tiers.enabled(state):
@@ -49,7 +54,7 @@ def build_queue(flow):
             continue
         seen.add(key)
         prior = reviews.get(key)
-        if prior and (prior["status"] != "incomplete" or prior["page"] == state["page"]["pages_processed"]):
+        if prior and (prior["status"] != "incomplete" or prior["page"] == page_number(state)):
             continue
         queue.append(dict(card, page_index=len(queue) + 1))
     state["jd_batch_stage"] = "review"

@@ -18,6 +18,11 @@ from storage import (Checkpoint, StopRequested, append_log, check_stop_requested
                      is_location_stop, load_run_profile, lock_info, now, profile_source, read_json, write_json)
 
 SKILL = Path(__file__).resolve().parent
+# A source can be paused only between reviewed windows. Keep its collection
+# cursor and batch together while the round-wide reviews and candidates stay live.
+SOURCE_PROGRESS = ("batch", "seen_ids", "page_done_ids", "queue", "window", "processed",
+                   "next_index", "current_index", "jd_batch_stage", "jd_batch_loaded",
+                   "jd_batch_reviews", "jd_delivery_order")
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
@@ -206,9 +211,21 @@ class Workflow:
                 result["handoff_note"] = str(exc)
         return result
 
+    def can_pause_source(self):
+        s = self.s
+        return (tiers.adaptive(s) and s.get("phase") == "batch" and not s["batch"]["exhausted"]
+                and s.get("jd_batch_stage") in {None, "done", "collect_more"})
+
     def next_step(self):
         phase = self.s.get("phase")
+        if self.s.get("pending_page") and phase != "halted":
+            return "resume"
         if phase == "tier_next_page":
+            return "evolve"
+        if phase == "tier_discovery":
+            return "set-keywords / seal-discovery"
+        if (self.can_pause_source() and self.s["page"]["page_type"] == "recommend"
+                and tiers.pending_keywords(self.s)):
             return "evolve"
         if phase == "tier_hold":
             if any(row.get("kind") == "unconfirmed" for row in self.s["cross_page"]["blockers"]):
@@ -216,8 +233,6 @@ class Workflow:
             return "resume"
         if phase == "tier_done":
             return "finish"
-        if self.s.get("pending_page") and phase != "halted":
-            return "resume"
         if phase == "halted" and (is_location_stop(self.s.get("stop_reason"), self.s.get("stop_detail")) or
                                   self.s.get("stop_reason") in {"profile_changed", "day_changed", "page_filter_unverified"}):
             return "reconcile" if self.s.get("inflight") else "resume"
@@ -283,23 +298,27 @@ class Workflow:
         target.update(keyword=keyword, applied_filters=info.get("applied_filters") or self.page_filters(keyword))
         self.s.setdefault("source_tabs", {})[str(info["tabId"])] = dict(target)
 
-    def restore_candidate_source(self, candidate):
+    def _return_to_binding(self, tab_id, url, session, account, keyword):
         driver = self.browser()
-        keyword = candidate.get("keyword") or None
-        tab_id = candidate["source_tab_id"]
         source = self.s.get("source_tabs", {}).get(str(tab_id))
         if (not source or source["session"] != self.s["bridge_session"] or
-                candidate.get("bridge_session") != source["session"] or
-                source["url"] != candidate["source_url"] or source.get("keyword") != keyword):
-            raise BrowserError("wrong_landing", "候选岗位缺少与原标签、关键词和最终筛选地址一致的绑定。")
-        if not candidate.get("account_name") or candidate["account_name"] != self.s.get("account_name"):
-            raise BrowserError("account_mismatch", "候选岗位登记的账号与本轮账号不符。")
+                session != source["session"] or source.get("tab_id") != tab_id or
+                source["url"] != url or source.get("keyword") != keyword):
+            raise BrowserError("wrong_landing", "来源缺少与原标签、关键词和最终筛选地址一致的绑定。")
+        if not account or account != self.s.get("account_name"):
+            raise BrowserError("account_mismatch", "原来源登记的账号与本轮账号不符。")
         info = driver.return_to_source(self.profile, keyword, source["url"], tab_id,
                                        page_filters=source.get("applied_filters"))
         if info.get("tabId") != tab_id or driver._page_key(info.get("target_url")) != source["url"]:
             raise BrowserError("wrong_landing", "回访未能确认原岗位的标签和最终列表。")
-        if info.get("user") != candidate["account_name"]:
-            raise BrowserError("account_mismatch", "回访的来源账号与原审批不符。")
+        if info.get("user") != account:
+            raise BrowserError("account_mismatch", "回访的来源账号与原登记不符。")
+        return info
+
+    def restore_candidate_source(self, candidate):
+        keyword = candidate.get("keyword") or None
+        info = self._return_to_binding(candidate["source_tab_id"], candidate["source_url"],
+                                       candidate["bridge_session"], candidate.get("account_name"), keyword)
         self.bind_planned_page(info, keyword)
         self.save()
 
@@ -310,6 +329,21 @@ class Workflow:
             if keyword != pending["keyword"]:
                 raise ValueError("请先恢复本轮正在核验的目标页面。")
             self.save()
+        parked = self.s.get("cross_page", {}).get("parked_sources", {})
+        if (keyword or "") in parked:
+            snapshot = parked[keyword or ""]
+            target = snapshot["target"]
+            info = self._return_to_binding(target["tab_id"], target["url"], target["session"],
+                                           snapshot["account_name"], keyword)
+            self.bind_planned_page(info, keyword)
+            self.s.update(snapshot["progress"], phase="batch", current_jd=None, decision=None)
+            self.s["page"].update(snapshot["page"])
+            del parked[keyword or ""]
+            del self.s["pending_page"]
+            self.location_rechecked()
+            self.save()
+            self.log("resume_source", keyword=keyword, tab_id=info["tabId"])
+            return {"page": info, "next": self.next_step(), **self.target_progress()}
         driver = self.browser()
         filters = self.page_filters(keyword)
         if planned and filters:
@@ -342,10 +376,14 @@ class Workflow:
             self.set_tab(info)
         self.s["account_name"] = info.get("user") or self.s.get("account_name", "")
         p = self.s["page"]
+        first_source = p["pages_processed"] == 0
         p.update(page_type="search" if keyword else "recommend", current_keyword=keyword or "",
                  pages_processed=p["pages_processed"] + 1,
                  page_start_delivered=self.ledger.stats(self.s["session_id"])["cumulative"]["success"])
-        self.s.update(phase="batch" if keyword else "confirm", batch=blank_batch(), window=[], queue=[],
+        confirm_scope = first_source if tiers.adaptive(self.s) else keyword is None
+        if tiers.adaptive(self.s):
+            p["source_number"] = p["pages_processed"]
+        self.s.update(phase="confirm" if confirm_scope else "batch", batch=blank_batch(), window=[], queue=[],
                       seen_ids=[], page_done_ids=[], processed=[], current_jd=None, decision=None,
                       current_index=0, next_index=1)
         if full_jd.enabled(self.s):
@@ -365,6 +403,16 @@ class Workflow:
         return (full_jd.enabled(s) and phase in {"batch", "build", "queue", "judgment", "decide"}
                 and s.get("jd_batch_stage") in {"collect_more", "verify_window", "review", "delivery"}
                 and s.get("profile_hash") == digest(self.profile) and s["date"] == now().date().isoformat())
+
+    def open_first_source(self):
+        if not tiers.enabled(self.s):
+            return self.open_page()
+        source = tiers.next_source(self.s)
+        if source is not None:
+            return self.open_page(source or None)
+        self.s["phase"] = "tier_discovery"
+        self.save()
+        return {"phase": "tier_discovery", "cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
 
     def init(self, *, fresh_page=False):
         s = self.s
@@ -433,7 +481,9 @@ class Workflow:
             state["round_plan"] = self.requested_plan
             scope = self.requested_plan.get("cross_page_priority")
             if scope:
-                state["cross_page"] = tiers.new(scope["tiers"], scope["keywords"])
+                state["cross_page"] = tiers.new(scope["tiers"], scope["keywords"],
+                                                adaptive=scope.get("source_strategy", "adaptive") == "adaptive",
+                                                include_recommendation=scope.get("include_recommendation", True))
         if keep_round and not self.requested_plan:
             state.update(round_id=s["round_id"], round_target=s["round_target"])
         elif additional is not None:
@@ -459,13 +509,13 @@ class Workflow:
             driver = self.browser()
             driver.check()
             try:
-                return self.open_page()
+                return self.open_first_source()
             except BrowserError as exc:
                 if not (restoring and self.args.ack_risk and exc.code == "stale_page"):
                     raise
                 self.driver = None
                 self.s.update(tab_id=None, work_id=None, target_page=None, bridge_session="boss-submit-" + uuid4().hex[:18])
-                return self.open_page()
+                return self.open_first_source()
         except BrowserError as exc:
             if not s or state.get("round_plan"):
                 raise
@@ -556,7 +606,7 @@ class Workflow:
             s["jd_batch_stage"] = "review"
             s["jd_batch_loaded"] += len(new_ids)
             for item in result.get("unidentified", []):
-                key = "unidentified:" + str(s["page"]["pages_processed"]) + ":" + item["observation_key"]
+                key = "unidentified:" + str(full_jd.page_number(s)) + ":" + item["observation_key"]
                 if key not in s.get("jd_reviews", {}):
                     full_jd.record(self, key, dict(item, source_url=source_url), "incomplete", item["reason"],
                                    code="job_identity_unverified")
@@ -603,8 +653,11 @@ class Workflow:
 
     def end_page(self):
         p = self.s["page"]
-        if p["page_type"] == "search" and p["keyword_runs"]:
-            p["keyword_runs"][-1]["exhausted"] = True
+        if p["page_type"] == "search":
+            for run in reversed(p["keyword_runs"]):
+                if run["keyword"] == p["current_keyword"]:
+                    run["exhausted"] = True
+                    break
 
     def advance(self):
         s = self.s
@@ -628,7 +681,7 @@ class Workflow:
             return tiers.operation_id(s, self.job()["jobId"])
         if tiers.enabled(s) and s["cross_page"].get("retry"):
             return f'{s["session_id"]}/cross-page-review/{self.job()["jobId"]}'
-        return f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/{s["next_index"]}'
+        return f'{s["session_id"]}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/{s["next_index"]}'
 
     def skip_unverified(self, job, code, detail):
         if full_jd.enabled(self.s):
@@ -978,7 +1031,7 @@ class Workflow:
                 s["results"] = [r for r in s["results"] if r.get("operation_id") not in removed]
                 eligible = {jid for jid in removed_jobs if not self.ledger.seen(jid)}
                 s["page_done_ids"] = [jid for jid in s["page_done_ids"] if jid not in eligible]
-                prefix = f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/'
+                prefix = f'{s["session_id"]}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/'
                 released = {i for i, job in enumerate(s["queue"], 1)
                             if job["jobId"] in eligible and prefix + str(i) in removed}
                 s["processed"] = [i for i in s["processed"] if i not in released]
@@ -1044,11 +1097,29 @@ class Workflow:
 
     def evolve(self):
         if tiers.enabled(self.s):
-            self.require("tier_next_page")
-            keyword = tiers.next_keyword(self.s)
-            if keyword is None:
-                raise ValueError("本轮没有待核查的计划搜索页。")
-            return self.open_page(keyword)
+            s = self.s
+            if tiers.adaptive(s) and s["phase"] == "batch":
+                # Leave an attached list only once its observed jobs have been
+                # reviewed. No coverage or completion is inferred from a switch.
+                if not self.can_pause_source():
+                    raise ValueError("请先核查完当前窗口，再切换来源。")
+                page = s["page"]
+                current = page["current_keyword"]
+                source = tiers.next_source(s, exclude=current)
+                if source is None:
+                    raise ValueError("没有其他待核查来源。可更新未开关键词或继续当前页。")
+                self.check_current_page()
+                s["cross_page"].setdefault("parked_sources", {})[current] = {
+                    "target": dict(s["target_page"]), "account_name": s["account_name"],
+                    "progress": {key: s[key] for key in SOURCE_PROGRESS},
+                    "page": {key: page[key] for key in ("page_type", "current_keyword", "source_number", "page_start_delivered")},
+                }
+            else:
+                self.require("tier_next_page")
+                source = tiers.next_source(s)
+                if source is None:
+                    raise ValueError("本轮没有待核查的计划来源。")
+            return self.open_page(source or None)
         self.require("evolve","keyword")
         p = self.s["page"]
         groups = self.read_groups()
@@ -1062,6 +1133,23 @@ class Workflow:
             advice["remaining_today"] = max(0, self.s["daily_target"] - stats["today"]["success"])
         return dict(advice, next="navigate-search / add-keyword / finish",
                     **self.target_progress(cumulative=stats["cumulative"]["success"]))
+
+    def set_keywords(self):
+        if self.args.keywords_file is None:
+            raise ValueError("请用 --keywords-file 指定尚未打开的有序关键词 JSON 数组。")
+        terms = read_json(self.args.keywords_file)
+        tiers.set_pending_keywords(self.s, terms)
+        # An agent can edit the remaining search plan while drafting the
+        # current job's decision in decision.json. Only the plan changed.
+        self.cp.save(refresh_views=False)
+        self.log("set_keywords", pending=tiers.pending_keywords(self.s))
+        return {"cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
+
+    def seal_discovery(self):
+        tiers.seal_discovery(self)
+        self.save()
+        self.log("seal_discovery")
+        return {"cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
 
     def add_keyword(self):
         self.require("keyword")
@@ -1109,8 +1197,13 @@ class Workflow:
             return self.halt("wrong_landing", "本轮计划绑定的 Chrome 标签页无法核实。")
         if self.args.ack_risk:
             self.browser().check()
-        if s.get("pending_page") or phase == "opening":
-            result = self.open_page((s.get("pending_page") or {}).get("keyword"))
+        if s.get("pending_page"):
+            result = self.open_page(s["pending_page"]["keyword"])
+        elif phase == "opening":
+            result = self.open_first_source()
+        elif phase in {"tier_discovery", "tier_next_page"} and not s.get("tab_id"):
+            s["phase"] = phase
+            result = {}
         else:
             info = self.check_current_page()
             s["phase"] = phase
