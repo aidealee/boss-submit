@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose a city, target roles, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each successful contact records its basis, including a site acknowledgement or a completed click on the send button.
+**boss-submit 1.4.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 
@@ -25,11 +25,14 @@ In Dot, run `python3 scripts/serial_loop.py --step doctor` from the skill direct
 
 > Use boss-submit to set up my job search profile.
 
-Enter your target city, the nine-digit city code from the URL when you select that city on BOSS Zhipin, search terms, minimum monthly salary (in thousands of yuan) and cumulative target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Ask WorkBuddy to run `doctor` to check the Chrome connection and profile. The [profile template](user_profile.example.json) lists the fields and defaults.
+Enter your search terms, minimum monthly salary (in thousands of yuan) and cumulative target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Set `location_mode` to `any` to consider jobs in all locations. To screen by a specific work city, use `target_city` for the mode and fill in the city name. To restrict keyword searches to that city, supply its nine-digit code from the BOSS URL. The skill checks work locations against the listing and full job description. A recommendation preference such as “Product Manager (Guangzhou)” can stay selected for a nationwide search. [Profile template](user_profile.example.json)
+
+If a run has its own profile, give WorkBuddy the file path and keep the data directory that holds your contact history. The top-level `profile_binding` in the `doctor` output identifies the profile it loaded, its SHA-256 and the effective location mode. To recover from an earlier city mismatch, resume with the current profile and let the skill check the page again. [Configuration and data (Chinese)](INSTALL.md#配置与数据)
 
 | Goal | Ask WorkBuddy |
 | --- | --- |
 | Check that Chrome can read a vacancy | Use boss-submit to read one job card and its full description without contacting the employer. |
+| Consider any location for this run | Use boss-submit to read one vacancy in any location this time. Keep the existing contact history. |
 | Start contacting employers | Use boss-submit to start today’s applications using my profile. |
 | Check progress | Show today’s boss-submit progress. |
 | Request three more confirmed contacts | Use boss-submit to contact three more employers. The round starts at zero and keeps the existing profile and contact history. |
@@ -39,7 +42,7 @@ Enter your target city, the nine-digit city code from the URL when you select th
 ## How it selects and tracks jobs
 
 - **Find vacancies.** The skill starts with recommendations and processes listings in batches, in page order. After exhausting a page, WorkBuddy uses the titles and duties of jobs where a greeting was delivered, together with your profile, to choose the next search term. For equally important career directions, it tracks keyword coverage and applications separately.
-- **Read each vacancy.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for location, primary duties, pay and career direction, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
+- **Read each vacancy.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for duties, pay and career direction, checks the vacancy’s work address when you specify a city, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
 - **Distinguish internships from part-time jobs.** Internships, including those quoting daily pay, follow the usual profile and job-description checks. A title or description that explicitly identifies the employment type as part-time triggers the part-time criteria. You can exclude internship roles in your profile.
 - **Confirm delivery.** The skill checks the job ID before contact and looks for a receipt on the page afterward. It remembers previous contacts across runs. An uncertain outcome stays pending until you check the original conversation. Login challenges, CAPTCHAs, platform restrictions and contact limits pause the run and preserve the checkpoint.
 - **Review results.** The local HTML report shows results for today (Beijing time), the current session and the full history. The `daily_target` setting uses distinct successful jobs across the data directory. The platform’s daily contact cap is checked separately. It lists delivered greetings, failures, skips, exclusions and pending outcomes with their recorded reasons and receipts.

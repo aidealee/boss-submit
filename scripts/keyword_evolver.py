@@ -12,8 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from browser import Browser, BrowserError
 from ledger import Ledger
-from policy import clean_keyword, keyword_evaluation, load_profile
-from storage import Checkpoint, exclusive, now, read_json, work_dir, write_json
+from policy import clean_keyword, keyword_evaluation, search_city_code, work_city
+from storage import (Checkpoint, clear_location_stop, exclusive, is_location_stop, load_run_profile, now,
+                     profile_source, read_json, work_dir, write_json)
+from scripts.standalone import check_stop, record_browser_stop, remember_profile
 
 
 def blank_page():
@@ -55,17 +57,17 @@ def run(args, directory):
         save()
         return page
 
-    profile_path = args.profile or directory / "user_profile.json"
-    if not profile_path.is_file():
-        if args.profile or args.action == "navigate":
-            raise ValueError("找不到画像，请先通过 setup 配置浏览器城市与求职偏好。")
-        profile_path = ROOT / "user_profile.example.json"
-    profile = load_profile(profile_path, require_browser=args.action == "navigate")
+    binding = profile_source(directory, args.profile, state=cp.state, independent=True,
+                             location_mode=getattr(args, "location_mode", None))
+    args.profile_binding = binding
+    profile = load_run_profile(binding, require_browser=args.action == "navigate")
+    if args.action in ("add-keyword", "navigate"):
+        remember_profile(directory, "keyword-" + args.action, binding)
     if args.action in ("evaluate", "next-keyword"):
         stats = Ledger(directory, readonly=True).stats(cp.state.get("session_id", ""))
         result = keyword_evaluation(profile, page, stats["delivered"], stats["cumulative"]["success"])
         return result if args.action == "evaluate" else {"next_keyword": result["next_keyword"]}
-    keyword = clean_keyword(args.keyword or "", profile["target_city"])
+    keyword = clean_keyword(args.keyword or "", work_city(profile))
     if not keyword:
         raise ValueError("须提供非空岗位关键词 --keyword。")
     if args.action == "add-keyword":
@@ -74,33 +76,40 @@ def run(args, directory):
             save()
         return {"keyword": keyword, "evolved_keywords": page["evolved_keywords"]}
 
-    if args.city and args.city != profile["city_code"]:
+    code = search_city_code(profile)
+    if args.city and code and args.city != code:
         raise ValueError("--city 与当前画像城市编码不匹配。")
+    held = check_stop(directory)
     if active:
-        if cp.state.get("phase") != "keyword" or cp.state.get("inflight"):
-            raise ValueError("串行任务保留了当前页面。请按 status.next 继续，待换词阶段再导航。")
         from scripts.serial_loop import parser
         from workflow import Workflow
-        call = parser().parse_args(["--step", "navigate-search", "--keyword", keyword])
-        call.profile, call.city, call.daemon_url = str(profile_path), args.city, args.daemon_url
-        result = Workflow(directory, call).run()
+        def serial(step):
+            call = parser().parse_args(["--step", step, "--keyword", keyword])
+            call.profile, call.city, call.daemon_url = binding["profile_path"], args.city, args.daemon_url
+            call.location_mode = binding.get("location_mode_override")
+            return Workflow(directory, call).run()
+
+        if cp.state.get("phase") == "halted" and is_location_stop(cp.state.get("stop_reason"), cp.state.get("stop_detail")):
+            resumed = serial("resume")
+            if resumed.get("code") or Checkpoint(directory).state.get("phase") != "keyword":
+                return resumed
+        elif cp.state.get("phase") != "keyword":
+            raise ValueError("串行任务保留了当前页面。请按 status.next 继续，待换词阶段再导航。")
+        result = serial("navigate-search")
         if result.get("code"):
             raise ValueError(result.get("detail") or result["code"])
         return {"keyword": keyword, "next": result.get("next")}
-    from scripts.standalone import check_stop
-    check_stop(directory)
-    if cp.state.get("stop_manual") or (cp.state.get("stop_reason") == "daily_limit" and
-                                      cp.state.get("date") == now().date().isoformat()):
-        raise ValueError("原任务记录了需要处理的平台限制，请在主流程中处理后再导航。")
-    binding = page.get("keyword_tab") or {}
+    tab = page.get("keyword_tab") or {}
     session = "boss-submit-keyword-" + hashlib.sha256(str(directory).encode()).hexdigest()[:12]
-    browser = Browser(session=session, daemon_url=args.daemon_url, tab_id=binding.get("tab_id"),
-                      expected_url=binding.get("url"))
+    browser = Browser(session=session, daemon_url=args.daemon_url, tab_id=tab.get("tab_id"),
+                      expected_url=tab.get("url"))
+    browser.expected_user = cp.state.get("account_name") or tab.get("account_name") or ""
     info = browser.open(profile, keyword)
+    clear_location_stop(directory, held)
     if keyword not in page["tried_keywords"]:
         page["tried_keywords"].append(keyword)
     page.update(current_keyword=keyword, page_type="search",
-                keyword_tab={"tab_id": info["tabId"], "url": info["target_url"]})
+                keyword_tab={"tab_id": info["tabId"], "url": info["target_url"], "account_name": info["user"]})
     save()
     return {"keyword": keyword, "page_type": "search"}
 
@@ -113,12 +122,22 @@ def main():
     parser.add_argument("--city")
     parser.add_argument("--work-dir")
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--location-mode", choices=("any", "target_city"))
     parser.add_argument("--daemon-url")
     args = parser.parse_args()
     directory = work_dir(args.work_dir)
     read_only = args.action in ("evaluate", "next-keyword", "status")
     with nullcontext() if read_only else exclusive(directory, step="keyword-" + args.action):
-        result = run(args, directory)
+        try:
+            result = run(args, directory)
+        except (BrowserError, ValueError, OSError) as error:
+            if isinstance(error, BrowserError):
+                record_browser_stop(directory, error, getattr(args, "profile_binding", None))
+            if hasattr(args, "profile_binding"):
+                print(json.dumps({"profile_binding": args.profile_binding}, ensure_ascii=False), file=sys.stderr)
+            raise
+    if hasattr(args, "profile_binding"):
+        result["profile_binding"] = args.profile_binding
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

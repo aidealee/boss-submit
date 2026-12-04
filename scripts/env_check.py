@@ -6,16 +6,17 @@ else:
 
 
 def check(args, root):
-    from policy import startup_selfcheck
-    cli.check_stop(root)
+    from policy import location_mode, startup_selfcheck, work_city
     p = cli.profile(args,root)
     driver, _ = cli.page(args,root,repair=args.repair)
-    page = driver.check_profile(driver.list_page(),p)
+    page = cli.verify_list_profile(driver, driver.list_page(), p)
     info = driver.check()
     result = {"ok":True,"browser":"Chrome","bridge":info,"plan_version":driver.plan["plan_version"],
               "rules":startup_selfcheck(),"signed_in":bool(page["user"]),
               "account_match":"matched" if p.get("user_name") else "unconfigured",
-              "city_match":"matched" if page["city_verified"] or page["city_code"]==str(p["city_code"]) else "unknown",
+              "location_mode":location_mode(p), "work_city":work_city(p),
+              "city_match":"unrestricted" if not work_city(p) else
+                           ("matched" if page.get("city_verified") else "unknown"),
               "cards":page["rows"],"empty":page["empty"],"source_url":page["target_url"]}
     if args.screenshot or args.snapshot:
         screenshot = args.screenshot.expanduser().resolve() if args.screenshot else None

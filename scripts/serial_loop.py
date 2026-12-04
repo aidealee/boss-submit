@@ -30,7 +30,8 @@ def parser():
     p.add_argument("--additional", type=int, metavar="N",
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
-    p.add_argument("--profile", help="指定个人画像 JSON。")
+    p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
+    p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
     p.add_argument("--daemon-url", help="已连接 Chrome 的 Kimi 本地桥接地址。")
     p.add_argument("--index", type=int, help="read/decide 的岗位序号；build-queue 时取前 N 个，0 表示全部。")
@@ -60,8 +61,9 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser().parse_args()
-    directory = work_dir(args.work_dir)
+    flow = None
     try:
+        directory = work_dir(args.work_dir)
         if args.additional is not None and (args.step != "init" or args.additional <= 0):
             raise ValueError("--additional 只用于 init，需要一个正整数。")
         if args.ack_risk and args.step != "init":
@@ -90,7 +92,8 @@ def main():
             atexit.register(refresh_report_on_exit, directory)
         guard = nullcontext() if args.step in {"status", "probe-read"} else exclusive(directory, step=args.step)
         with guard:
-            result = Workflow(directory, args).run()
+            flow = Workflow(directory, args)
+            result = flow.run()
         code = result.get("code")
         blocked = code and code != "target_reached"
         payload = {"ok":not bool(blocked), "data":result}
@@ -100,6 +103,8 @@ def main():
     except (OSError, ValueError, BrowserError, RuntimeError) as exc:
         payload = {"ok":False, "error":{"code":getattr(exc,"code","step_error"), "message":str(exc)}}
         exit_code = 2
+    if flow is not None:
+        payload["profile_binding"] = flow.binding
     print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
     return exit_code
 

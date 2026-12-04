@@ -1,5 +1,6 @@
 """Durable checkpoint, agent-facing JSON views and a process-wide workspace lock."""
 import errno
+import hashlib
 import json
 import os
 import tempfile
@@ -24,13 +25,138 @@ def work_dir(data_dir=None):
         return Path(value).expanduser().resolve()
     from legacy_history import legacy_serial, legacy_stream
     cwd = Path.cwd()
-    for name, matches in (
-        ("serial_progress.json", legacy_serial), ("stream_progress.json", legacy_stream),
-        ("user_profile.json", lambda p: isinstance(p, dict) and bool(p.get("target_city") or p.get("city_code")) and "search_keywords" in p),
-    ):
-        if matches(read_json(cwd / name, {})):
-            return cwd
-    return Path.home() / ".boss-submit"
+    default = Path.home() / ".boss-submit"
+    for candidate in (cwd, *cwd.parents):
+        if candidate == default:
+            return default
+        db = candidate / "job_records.sqlite3"
+        if db.is_file():
+            with db.open("rb") as stream:
+                if stream.read(16) == b"SQLite format 3\0":
+                    return candidate
+        for name in ("serial_progress.json", "boss_submit_serial_progress.json"):
+            state = read_json(candidate / name, {})
+            if legacy_serial(state) or (isinstance(state, dict) and state.get("phase") and state.get("session_id")):
+                return candidate
+        if legacy_stream(read_json(candidate / "stream_progress.json", {})):
+            return candidate
+        if candidate == cwd and default not in cwd.parents:
+            profile = read_json(cwd / "user_profile.json", {})
+            if isinstance(profile, dict) and "search_keywords" in profile and any(
+                    k in profile for k in ("daily_target", "target_city", "city_code", "location_mode")):
+                return candidate
+        if candidate == Path.home():
+            break
+    return default
+
+
+def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True, location_mode=None, independent=False):
+    """Resolve the run profile independently of the directory holding the shared ledger."""
+    root = Path(directory).expanduser().resolve()
+    state = Checkpoint(root).state if state is None else state
+    serial = state.get("profile_binding") or {}
+    halted = state.get("stop_config") if state.get("phase") == "halted" else None
+    env_path = os.environ.get("BOSS_SUBMIT_PROFILE")
+    try:
+        standalone = read_json(root / "standalone_profile_binding.json", {})
+    except ValueError:
+        if explicit is None and not env_path:
+            raise
+        standalone = {}
+    sources = [s for s in (halted, serial, standalone) if isinstance(s, dict) and s.get("profile_loaded")
+               and s.get("profile_path")]
+    if state.get("phase") == "finished" or independent:
+        sources.sort(key=lambda s: s.get("loaded_at", ""), reverse=True)
+    bound = sources[0] if sources else {}
+    cursor = Path.cwd()
+    local = root / "profile.json"
+    while root in cursor.parents:
+        if (cursor / "profile.json").is_file():
+            local = cursor / "profile.json"
+            break
+        cursor = cursor.parent
+    run_directory = str(local.parent) if local.is_file() else None
+    new_batch = (run_directory and local.parent != root and run_directory != bound.get("run_directory")
+                 and str(local) != bound.get("profile_path"))
+    bound_origin = ("stop_config" if bound is halted else
+                    "checkpoint" if bound is serial else "standalone_binding")
+    if explicit is not None:
+        path, origin = Path(explicit), "--profile"
+    elif env_path:
+        path, origin = Path(env_path), "BOSS_SUBMIT_PROFILE"
+    elif new_batch:
+        path, origin = local, "run_directory"
+    elif use_checkpoint and bound and (independent or state.get("phase") not in (None, "finished")):
+        path, origin = Path(bound["profile_path"]), bound_origin
+    elif local.is_file():
+        path, origin = local, "run_directory"
+    elif bound and (use_checkpoint or state.get("phase") != "finished"):
+        path, origin = Path(bound["profile_path"]), bound_origin
+    else:
+        path, origin = root / "user_profile.json", "data_directory"
+    path = path.expanduser().resolve()
+    inherited = next((s for s in sources if Path(s["profile_path"]) == path), {})
+    fresh = (origin == "run_directory" and new_batch) or (
+        not use_checkpoint and origin in ("--profile", "BOSS_SUBMIT_PROFILE", "run_directory"))
+    override = location_mode
+    inherited_sha = None
+    if override is None and not fresh and inherited.get("location_mode_override") is not None:
+        override = inherited["location_mode_override"]
+        inherited_sha = inherited.get("profile_sha256")
+    return {"data_dir": str(root), "run_directory": run_directory, "profile_path": str(path), "profile_source": origin,
+            "location_mode_override": override, "override_profile_sha256": inherited_sha, "profile_loaded": False}
+
+
+def load_run_profile(source, *, require_browser=True):
+    """Fingerprint and normalize the same bytes. Missing round profiles are never substituted."""
+    from policy import location_mode, normalize_profile
+    path = Path(source["profile_path"])
+    source["profile_loaded"] = False
+    for key in ("profile_hash", "location_mode", "location_mode_source", "loaded_at", "profile_sha256"):
+        source.pop(key, None)
+    try:
+        content = path.read_bytes()
+        source["profile_sha256"] = hashlib.sha256(content).hexdigest()
+        original = json.loads(content.decode("utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取本轮画像 {path}（{source['profile_source']}）：{exc}") from exc
+    if source.get("override_profile_sha256") and source["override_profile_sha256"] != source["profile_sha256"]:
+        source.update(location_mode_override=None, override_profile_sha256=None)
+    if source.get("location_mode_override") is not None:
+        if not isinstance(original, dict):
+            raise ValueError(f"本轮画像 {path} 须为 JSON 对象。")
+        original = dict(original, location_mode=source["location_mode_override"])
+        mode_source = "bound_override" if source.get("override_profile_sha256") else "--location-mode"
+    else:
+        mode_source = "profile" if isinstance(original, dict) and "location_mode" in original else "target_city"
+    try:
+        profile = normalize_profile(original, require_browser=require_browser)
+    except ValueError as exc:
+        raise ValueError(f"本轮画像 {path}（{source['profile_source']}）无效：{exc}") from exc
+    canonical = json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    source.update(profile_loaded=True, loaded_at=now().isoformat(), location_mode=location_mode(profile),
+                  location_mode_source=mode_source,
+                  profile_hash=hashlib.sha256(canonical).hexdigest())
+    return profile
+
+
+def is_location_stop(code, detail=""):
+    if code == "city_mismatch":
+        return True
+    if code != "account_mismatch" or not isinstance(detail, str):
+        return False
+    if detail == "当前页面城市代码与用户画像不一致":
+        return True
+    prefix = "页面未显示画像的目标城市 "
+    return detail.startswith(prefix) and detail[len(prefix):].isalpha()
+
+
+def clear_location_stop(directory, observed):
+    """Called under the workspace lock after the current page passed profile verification."""
+    marker = Path(directory) / "batch_delivery_stop.json"
+    if (isinstance(observed, dict) and is_location_stop(observed.get("code"), observed.get("detail"))
+            and read_json(marker) == observed):
+        marker.unlink(missing_ok=True)
 
 
 def read_json(path, default=None):

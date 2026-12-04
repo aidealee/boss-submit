@@ -6,7 +6,6 @@ else:
 
 
 def collect(args, root):
-    cli.check_stop(root)
     driver, _ = cli.page(args,root)
     cards = cli.with_salary(driver.surface())
     if not cards:

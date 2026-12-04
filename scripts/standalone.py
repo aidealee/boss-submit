@@ -3,71 +3,110 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from browser import Browser, BrowserError, load_local_plan
 from ledger import Ledger
-from policy import load_profile, parse_salary_max_k
-from storage import Checkpoint, exclusive, now, read_json, work_dir, write_json
+from policy import parse_salary_max_k, search_city_code
+from storage import (Checkpoint, append_log, clear_location_stop, exclusive, is_location_stop,
+                     load_run_profile, now, profile_source, read_json, work_dir, write_json)
+
+
+class PriorStop(BrowserError):
+    """The current invocation observed an existing stop, not a new browser event."""
 
 
 def parser(description):
     p = argparse.ArgumentParser(description=description, allow_abbrev=False)
     p.add_argument("--work-dir", help="本地画像、台账和断点目录")
     p.add_argument("--profile", type=Path, help="个人画像 JSON")
+    p.add_argument("--location-mode", choices=("any", "target_city"), help="本次工作的岗位地点范围")
     p.add_argument("--daemon-url", help="Chrome Kimi WebBridge 的回环地址")
     return p
+
+
+def remember_profile(root, action, binding):
+    write_json(root / "standalone_profile_binding.json", binding)
+    append_log(root / "run.jsonl", {"event": "profile_loaded", "entry": action, "profile_binding": binding})
+
+
+def record_browser_stop(root, exc, binding):
+    if isinstance(exc, PriorStop) or exc.code not in {
+        "daily_limit","comm_limit","risk_control","auth_fail","account_mismatch","city_mismatch"
+    }:
+        return
+    marker = root / "batch_delivery_stop.json"
+    held = read_json(marker, {})
+    if not held or is_location_stop(held.get("code"), held.get("detail")):
+        write_json(marker, {"code":exc.code, "detail":str(exc), "at":now().isoformat(), "profile_binding":binding})
 
 
 def run(p, action, entry):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = p.parse_args()
+    args.entry = action
     args.step = "status"  # inspect a serial checkpoint without initializing a second writer
     root = work_dir(args.work_dir)
     try:
         with exclusive(root, step=action):
             try:
+                if not getattr(args, "plan_status", False):
+                    try:
+                        profile(args, root)
+                    except (ValueError, OSError):
+                        if hasattr(args, "profile_binding"):
+                            append_log(root / "run.jsonl", {"event":"profile_load_failed", "entry":action,
+                                                            "profile_binding":args.profile_binding})
+                        raise
+                    remember_profile(root, action, args.profile_binding)
                 result = entry(args,root)
             except BrowserError as exc:
-                if exc.code in {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch"}:
-                    marker = root / "batch_delivery_stop.json"
-                    checkpoint = Checkpoint(root).state
-                    if not marker.exists() and checkpoint.get("stop_reason")!=exc.code:
-                        write_json(marker,{"code":exc.code,"detail":str(exc),"at":now().isoformat()})
+                record_browser_stop(root, exc, getattr(args, "profile_binding", None))
                 raise
     except (ValueError, OSError, RuntimeError) as exc:
         code = getattr(exc,"code","step_error")
         result = {"ok":False,"error":{"code":code,"message":str(exc)}}
         if getattr(args,"save_errors",False) and args.output:
             result.update(job_id=args.jobId,jd={},detail=str(exc),risk_control=(code=="risk_control"))
-            write_json(args.output, result)
+    if hasattr(args, "profile_binding"):
+        result["profile_binding"] = args.profile_binding
+    if not result.get("ok", True) and getattr(args, "save_errors", False) and args.output:
+        write_json(args.output, result)
     print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
     return 0 if result.get("ok",True) else (3 if result.get("error",{}).get("code")=="risk_control" else 2)
 
 
 def profile(args, root):
-    return load_profile(args.profile or root / "user_profile.json")
+    if not hasattr(args, "effective_profile"):
+        args.profile_binding = profile_source(root, args.profile, independent=True,
+                                              use_checkpoint=getattr(args,"entry","") != "env-check",
+                                              location_mode=getattr(args, "location_mode", None))
+        args.effective_profile = load_run_profile(args.profile_binding)
+    return args.effective_profile
 
 
 def check_stop(root, *, acknowledge=False):
     state = Checkpoint(root).state
     if state.get("inflight"):
-        raise BrowserError("interrupted_delivery","串行任务有待核对的沟通，请先执行 reconcile")
+        raise PriorStop("interrupted_delivery","串行任务有待核对的沟通，请先执行 reconcile")
     stopped = str(state.get("stop_at") or state.get("date") or "")[:10]
     if state.get("stop_reason")=="daily_limit" and stopped==now().date().isoformat():
-        raise BrowserError("daily_limit","串行运行已记录今天达到平台沟通上限")
-    if state.get("stop_manual"):
-        raise BrowserError(state.get("stop_reason") or "manual_stop","请先在串行任务中处理人工暂停，并使用 init --ack-risk 恢复")
+        raise PriorStop("daily_limit","串行运行已记录今天达到平台沟通上限")
+    if state.get("stop_manual") and not is_location_stop(state.get("stop_reason"), state.get("stop_detail")):
+        raise PriorStop(state.get("stop_reason") or "manual_stop","请先在串行任务中处理人工暂停，并使用 init --ack-risk 恢复")
     marker = root / "batch_delivery_stop.json"
     held = read_json(marker)
     if held:
         code = held.get("code") or "manual_stop"
+        if is_location_stop(code, held.get("detail")):
+            return held
         hard_today = code=="daily_limit" and str(held.get("at",""))[:10] == now().date().isoformat()
         if hard_today or not acknowledge:
-            raise BrowserError(code,held.get("detail") or "请人工处理已登记的平台提示")
+            raise PriorStop(code,held.get("detail") or "请人工处理已登记的平台提示")
         marker.unlink()
 
 
@@ -75,11 +114,14 @@ def page(args, root, *, repair=False):
     """Honor the live serial tab binding; standalone tools can also borrow an explicit list."""
     data = Checkpoint(root).state
     p = profile(args, root)
+    held = check_stop(root)
     active = data.get("phase") not in (None,"finished","idle","done") and data.get("tab_id")
-    if active and data.get("browser_kind") == "chrome":
+    same_profile = args.profile_binding["profile_hash"] == data.get("profile_hash")
+    if active and same_profile and data.get("browser_kind") == "chrome":
         # Reuse the serial driver's legacy URL derivation and session checks.
         from workflow import Workflow
         flow = Workflow(root,args)
+        flow.profile = p
         driver = flow.browser()
         try:
             current = driver.resume()
@@ -98,14 +140,21 @@ def page(args, root, *, repair=False):
             flow.save()
     else:
         driver = Browser(session="boss-submit-tools", daemon_url=args.daemon_url)
+        driver.expected_user = data.get("account_name") or ""
         try:
             current = driver.attach_current()
         except BrowserError as exc:
             if not repair or exc.code != "stale_page":
                 raise
             current = driver.open(p)
-    driver.check_profile(current,p)
+    verify_list_profile(driver, current, p)
+    clear_location_stop(root, held)
     return driver, current
+
+
+def verify_list_profile(driver, page, profile):
+    query = parse_qs(urlsplit(page.get("url") or page.get("target_url") or "").query)
+    return driver.check_profile(page, profile, search=bool(query.get("query")))
 
 
 def with_salary(rows):

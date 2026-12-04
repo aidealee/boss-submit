@@ -8,16 +8,14 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from policy import (get_rule_stats, load_profile, parse_salary_max_k, parse_salary_min_k,
+from policy import (get_rule_stats, parse_salary_max_k, parse_salary_min_k,
                     reset_rule_stats, rule_screen as screen)
-from storage import work_dir
+from storage import load_run_profile, profile_source, work_dir
 
 
 def rule_screen(job, profile=None):
     if profile is None:
-        profile_path = work_dir() / "user_profile.json"
-        profile = load_profile(profile_path if profile_path.is_file() else ROOT / "user_profile.example.json",
-                               require_browser=False)
+        profile = load_run_profile(profile_source(work_dir(), independent=True), require_browser=False)
     return screen(job, profile)
 
 
@@ -39,13 +37,14 @@ def main():
     source.add_argument("--input", type=Path, help="UTF-8 岗位 JSON 文件")
     parser.add_argument("--work-dir")
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--location-mode", choices=("any", "target_city"))
     parser.add_argument("--json", action="store_true", help="以结构化 JSON 数组返回")
     args = parser.parse_args()
-    profile_path = args.profile or work_dir(args.work_dir) / "user_profile.json"
-    if args.profile and not profile_path.is_file():
-        parser.error("找不到指定画像")
-    profile = load_profile(profile_path if profile_path.exists() else ROOT / "user_profile.example.json",
-                           require_browser=False)
+    binding = profile_source(work_dir(args.work_dir), args.profile, independent=True, location_mode=args.location_mode)
+    try:
+        profile = load_run_profile(binding, require_browser=False)
+    finally:
+        print(json.dumps({"profile_binding": binding}, ensure_ascii=False), file=sys.stderr)
     if args.input:
         payload = args.input.read_text(encoding="utf-8-sig")
     else:

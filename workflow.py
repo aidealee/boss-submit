@@ -2,24 +2,24 @@
 import hashlib
 import json
 from pathlib import Path
-from urllib.parse import quote
 from uuid import uuid4
 
-from browser import Browser, BrowserError
+from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
 from policy import (LABELS, card_reject_reason, clean_keyword, decision_metadata, decision_override, decision_prompt,
-                    keyword_evaluation, load_profile, parse_salary_max_k, rule_screen,
-                    startup_selfcheck, validate_decision)
+                    keyword_evaluation, parse_salary_max_k, rule_screen, search_city_code,
+                    startup_selfcheck, validate_decision, work_city)
 from reporting import write_report
-from storage import Checkpoint, StopRequested, append_log, check_stop_requested, lock_info, now, read_json, write_json
+from storage import (Checkpoint, StopRequested, append_log, check_stop_requested, clear_location_stop,
+                     is_location_stop, load_run_profile, lock_info, now, profile_source, read_json, write_json)
 
 SKILL = Path(__file__).resolve().parent
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
     "target_reached": "累计成功数已达到画像目标", "consecutive_unknown": "连续三次未确认投递结果",
-    "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号或城市不符",
+    "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号不符", "city_mismatch": "搜索城市与本轮配置不符",
     "bridge_error": "Chrome WebBridge 连接中断", "interrupted_delivery": "投递过程中断，结果待核对",
     "profile_changed": "本次确认的画像已变更", "day_changed": "运行已跨自然日",
     "stale_page": "专用标签页已关闭或页面发生变化",
@@ -61,13 +61,37 @@ class Workflow:
         self.cp = Checkpoint(directory)
         self.s = self.cp.state
         self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read"})
-        self.profile_path = Path(args.profile).expanduser().resolve() if args.profile else directory / "user_profile.json"
+        self.binding = profile_source(directory, args.profile, state=self.s, use_checkpoint=args.step not in {"init","setup"},
+                                      location_mode=getattr(args, "location_mode", None))
+        self.profile_path = Path(self.binding["profile_path"])
+        self.city_marker = None
         self.plan = read_json(SKILL / "plan.json")
         self.profile = None
         self.driver = None
 
     def log(self, event, **data):
         append_log(self.root / "run.jsonl", dict(event=event, session_id=self.s.get("session_id"), **data))
+
+    def load_config(self):
+        if self.profile is None:
+            try:
+                self.profile = load_run_profile(self.binding)
+            finally:
+                if self.args.step not in {"status", "probe-read"}:
+                    self.log("profile_load", step=self.args.step, config=dict(self.binding))
+        return self.profile
+
+    def location_rechecked(self):
+        if self.city_marker and self.args.step != "probe-read":
+            clear_location_stop(self.root, self.city_marker)
+            self.city_marker = None
+
+    def check_current_page(self):
+        driver = self.browser()
+        page = driver.resume()
+        driver.check_profile(page, self.profile, search=self.s.get("page", {}).get("page_type") == "search")
+        self.location_rechecked()
+        return page
 
     def expected_url(self):
         s = self.s
@@ -82,11 +106,11 @@ class Workflow:
         # saved workflow and its confirmed profile, never from the page being inspected.
         page = s.get("page", {})
         if page.get("page_type") == "search":
-            profile = self.profile or read_json(self.profile_path, {})
-            city, keyword = profile.get("city_code"), page.get("current_keyword")
-            if not city or not keyword or digest(load_profile(self.profile_path)) != s.get("profile_hash"):
-                raise BrowserError("wrong_landing", "旧搜索断点缺少可核对的画像、城市或关键词。")
-            return self.plan["urls"]["search"].format(keyword=quote(keyword, safe=""), city=quote(str(city), safe=""))
+            profile = self.load_config()
+            keyword = page.get("current_keyword")
+            if not keyword or digest(profile) != s.get("profile_hash"):
+                raise BrowserError("wrong_landing", "旧搜索断点缺少可核对的画像或关键词。")
+            return search_url(self.plan, profile, keyword)
         return self.plan["urls"]["recommend"]
 
     def browser(self):
@@ -100,6 +124,8 @@ class Workflow:
                 self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
+            if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
+                self.driver.borrowed_tab = self.driver.tab_id
         return self.driver
 
     def has_legacy_tab(self):
@@ -144,10 +170,11 @@ class Workflow:
             label = detail = f"本轮新增确认送达已达到 {s['round_target']} 个岗位。"
         s.update(phase="halted", stop_reason=code, stop_label=label,
                  stop_detail=str(detail), stop_at=now().isoformat(),
-                 stop_manual=code not in {"target_reached", "day_changed", "daily_limit"},
+                 stop_manual=code not in {"target_reached", "day_changed", "daily_limit", "city_mismatch", "profile_changed"},
+                 stop_config=dict(self.binding),
                  target_met=(code == "target_reached"))
         self.save()
-        self.log("stop", code=code, detail=str(detail))
+        self.log("stop", code=code, detail=str(detail), config=dict(self.binding))
         result = {"code": code, "detail": str(detail), "report": self.report(), "next": self.next_step(),
                   **self.target_progress()}
         if (handoff_driver or s.get("tab_id")) and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
@@ -160,6 +187,9 @@ class Workflow:
 
     def next_step(self):
         phase = self.s.get("phase")
+        if phase == "halted" and (is_location_stop(self.s.get("stop_reason"), self.s.get("stop_detail")) or
+                                  self.s.get("stop_reason") in {"profile_changed", "day_changed"}):
+            return "reconcile" if self.s.get("inflight") else "resume"
         if self.has_legacy_tab() and phase not in {"opening", "sending", "halted", "finished"} and not self.s.get("inflight"):
             return "resume"
         if phase in {"queue", "judgment", "decide"}:
@@ -185,6 +215,8 @@ class Workflow:
                        data_dir=str(self.root), plan_version=self.plan["plan_version"],
                        target_page=s.get("target_page"), lock=lock_info(self.root))
         summary["checkpoint"] = str(self.cp.path)
+        summary["session_config"] = s.get("profile_binding")
+        summary["stop_config"] = s.get("stop_config")
         summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
         summary.update({key: stats[key] for key in ("today", "session", "cumulative", "conflicts", "sources")})
         if not s.get("round_id"):
@@ -194,6 +226,8 @@ class Workflow:
 
     def set_tab(self, info):
         self.s["tab_id"] = info["tabId"]
+        self.s["borrowed_tab"] = info["tabId"] if (info.get("borrowed") or
+                    getattr(self.driver, "borrowed_tab", None) == info["tabId"]) else None
         self.s["work_id"] = info.get("workId") or self.s.get("work_id")
         if info.get("target_url"):
             self.s["target_page"] = {"url": info["target_url"], "session": self.s["bridge_session"],
@@ -201,6 +235,7 @@ class Workflow:
 
     def open_page(self, keyword=None):
         info = self.browser().open(self.profile, keyword)
+        self.location_rechecked()
         self.set_tab(info)
         self.s["account_name"] = info.get("user") or self.s.get("account_name", "")
         p = self.s["page"]
@@ -219,7 +254,7 @@ class Workflow:
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
         return {"page": info, "profile": self.profile, "next": self.next_step(), **self.target_progress()}
 
-    def init(self):
+    def init(self, *, fresh_page=False):
         s = self.s
         today = now().date().isoformat()
         additional = getattr(self.args, "additional", None)
@@ -234,28 +269,42 @@ class Workflow:
                     (code == "target_reached" and additional is None and
                      (s.get("round_id") or self.ledger.cumulative_success() >= self.profile["daily_target"]))):
                 return {"stop": code, "code": code, "next": "finish", "report": self.report(), **self.target_progress()}
-            if s["stop_manual"] and not self.args.ack_risk:
+            if (s["stop_manual"] and not self.args.ack_risk and code != "profile_changed"
+                    and not is_location_stop(code, s.get("stop_detail"))):
                 raise ValueError(f"需要人工处理 {code} 后再执行 init --ack-risk。")
             # A new verified page replaces a stale window. The ledger remains authoritative.
             self.log("acknowledge", code=code)
         if s and s["phase"] == "finished" and s["date"] == today and s.get("stop_reason") == "daily_limit":
             raise ValueError("平台的当日硬上限仍生效。")
-        if s and s["phase"] == "finished" and s.get("stop_manual") and not self.args.ack_risk:
+        if (s.get("phase") == "finished" and s.get("stop_manual") and not self.args.ack_risk and
+                s.get("stop_reason") != "profile_changed" and not is_location_stop(s.get("stop_reason"), s.get("stop_detail"))):
             raise ValueError(f"人工处理 {s['stop_reason']} 后用 init --ack-risk 恢复。")
         if (additional is not None and keep_round and s["phase"] not in {"opening", "halted"} and
                 s["date"] == today and s.get("profile_hash") == digest(self.profile)):
-            if self.target_state() == "target_reached":
-                return self.halt("target_reached", "")
+            limit = self.target_state()
+            if limit in {"target_reached", "daily_limit"}:
+                return self.halt(limit, "本轮目标或平台当日限额已达到。")
+            if self.city_marker:
+                self.check_current_page()
+            s["profile_binding"] = dict(self.binding)
+            self.save()
             return {"phase": s["phase"], "next": self.next_step(), **self.target_progress()}
-        restoring = bool(s.get("tab_id") and not self.has_legacy_tab() and s.get("phase") == "halted"
+        old_city_hold = is_location_stop(s.get("stop_reason"), s.get("stop_detail"))
+        same_profile = digest(self.profile) == s.get("profile_hash")
+        restoring = bool(not fresh_page and not old_city_hold and not self.city_marker and same_profile and
+                         s.get("tab_id") and not self.has_legacy_tab() and s.get("phase") == "halted"
                          and s.get("stop_reason") not in {"stale_page", "bridge_error", "wrong_landing"})
-        reusing = restoring or (s.get("phase") not in {"halted","finished"} and
-                                s.get("browser_kind") == "chrome" and digest(self.profile) == s.get("profile_hash"))
-        old_browser = {k: s.get(k) for k in ("tab_id", "work_id", "bridge_session")} if reusing else {}
+        reusing = restoring or (not fresh_page and not self.city_marker and
+                                s.get("phase") not in {"halted","finished"} and
+                                s.get("browser_kind") == "chrome" and same_profile)
+        if not reusing:
+            self.driver = None
+        old_browser = {k: s.get(k) for k in ("tab_id", "work_id", "bridge_session", "borrowed_tab")} if reusing else {}
         if reusing and s.get("tab_id"):
             old_browser["target_page"] = {"session": s["bridge_session"], "tab_id": s["tab_id"],
                                           "url": self.expected_url()}
         state = fresh_state(self.profile, digest(self.profile), self.profile.get("direction_groups") or {})
+        state["profile_binding"] = dict(self.binding)
         if keep_round:
             state.update(round_id=s["round_id"], round_target=s["round_target"])
         elif additional is not None:
@@ -266,7 +315,7 @@ class Workflow:
                 for field in ("tried_keywords", "evolved_keywords", "direction_groups"):
                     if isinstance(keywords.get(field), type(state["page"][field])):
                         state["page"][field] = keywords[field]
-        if (reusing or self.has_legacy_tab()) and digest(self.profile) == s.get("profile_hash"):
+        if s.get("account_name"):
             state["account_name"] = s.get("account_name", "")
         limit_hit = self.ledger.today_success() >= self.plan["limits"]["fatal"]
         target_hit = self.target_progress(state)["remaining"] == 0
@@ -512,7 +561,8 @@ class Workflow:
         data.update(decision=data["decision"].upper(), jobId=job["jobId"], reason=str(data.get("reason") or ""))
         data = decision_metadata(data)
         sub = data.get("sub") or {}
-        missing = [f"sub.{key}" for key in LABELS if not sub.get(key)] if isinstance(sub, dict) else ["sub"]
+        required = [key for key in LABELS if key != "location" or work_city(self.profile)]
+        missing = [f"sub.{key}" for key in required if not sub.get(key)] if isinstance(sub, dict) else ["sub"]
         if not data.get("evidence"):
             missing.append("evidence")
         self.s.update(decision=data, phase="decide")
@@ -615,7 +665,7 @@ class Workflow:
         if decision.get("jobId") != job["jobId"] or s["current_jd"].get("jobId") != job["jobId"]:
             raise ValueError("决策与当前岗位不匹配。")
         jd = s["current_jd"]
-        gate = validate_decision(decision, jd.get("jd_text", ""))
+        gate = validate_decision(decision, jd.get("jd_text", ""), profile=self.profile, job=jd)
         self.audit(decision, gate)
         if decision["decision"] == "APPROVE":
             reason = ""
@@ -784,7 +834,7 @@ class Workflow:
     def add_keyword(self):
         self.require("keyword")
         p = self.s["page"]
-        kw = clean_keyword(self.args.keyword, self.profile["target_city"])
+        kw = clean_keyword(self.args.keyword, work_city(self.profile))
         if not kw or kw in p["tried_keywords"]:
             raise ValueError("需要尚未试过的有效职位关键词。")
         if kw not in p["evolved_keywords"]:
@@ -798,21 +848,32 @@ class Workflow:
 
     def navigate_search(self):
         self.require("keyword")
-        kw = clean_keyword(self.args.keyword, self.profile["target_city"])
+        kw = clean_keyword(self.args.keyword, work_city(self.profile))
         if not kw or kw in self.s["page"]["tried_keywords"]:
             raise ValueError("关键词为空或已搜索。")
         return self.open_page(kw)
 
     def resume(self):
-        if not self.s:
-            return {"next":"init"}
-        if self.s.get("inflight"):
+        s = self.s
+        if not s:
+            return self.init() if self.city_marker else {"next":"init"}
+        if s.get("inflight"):
             return self.reconcile()
-        if self.s["phase"] in {"finished","halted"}:
-            return {"phase":self.s["phase"], "code":self.s.get("stop_reason"), "next":self.next_step(),
+        city_hold = is_location_stop(s.get("stop_reason"), s.get("stop_detail"))
+        restartable = city_hold or s.get("stop_reason") in {"profile_changed", "day_changed"}
+        if s["phase"] in {"finished", "halted"} and not restartable:
+            return {"phase":s["phase"], "code":s.get("stop_reason"), "next":self.next_step(),
                     **self.target_progress()}
-        if self.s["phase"] == "opening":
+        # Rebuild and confirm the queue when the effective criteria have changed.
+        # Resume a matching city-stopped queue only after checking the actual page.
+        if (s["phase"] == "opening" or s["date"] != now().date().isoformat() or
+                s.get("profile_hash") != digest(self.profile) or
+                (restartable and (not city_hold or s.get("halted_from") not in
+                 {"confirm", "batch", "build", "queue", "judgment", "decide", "evolve", "keyword"} or not s.get("tab_id")))):
             return self.init()
+        limit = self.target_state()
+        if limit in {"target_reached", "daily_limit"}:
+            return self.halt(limit, "本轮目标或平台当日限额已达到。")
         if self.has_legacy_tab():
             expected = self.expected_url()
             driver = self.browser()
@@ -823,8 +884,19 @@ class Workflow:
                 raise BrowserError("wrong_landing", "Chrome 职位入口、城市或搜索条件与原断点不符。")
             self.s.update(browser_kind="chrome", bridge_session=driver.session, work_id=None)
         else:
-            info = self.browser().resume()
+            try:
+                info = self.check_current_page()
+            except BrowserError as exc:
+                if (city_hold or self.city_marker) and exc.code in {"wrong_landing", "stale_page"}:
+                    # A newly selected list may have different filters. Its cards require a fresh queue.
+                    return self.init(fresh_page=True)
+                raise
+        self.location_rechecked()
         self.set_tab(info)
+        if city_hold:
+            s.update(phase=s["halted_from"], stop_reason="", stop_label="", stop_detail="",
+                     stop_at="", stop_manual=False, stop_config=None, halted_from="")
+        s["profile_binding"] = dict(self.binding)
         self.save()
         return {"page": info, "next": self.next_step(), **self.target_progress()}
 
@@ -852,12 +924,16 @@ class Workflow:
         check_stop_requested()
         a, s = self.args, self.s
         batch_stop_path = self.root / "batch_delivery_stop.json"
-        if a.step in {"init", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}:
+        browser_steps = {"init", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}
+        if a.step in browser_steps and not (s.get("inflight") and a.step == "resume"):
+            self.load_config()
             batch_stop = read_json(batch_stop_path)
             if batch_stop:
                 code = batch_stop["code"]
                 same_day = str(batch_stop.get("at", ""))[:10] == now().date().isoformat()
-                if (a.step == "init" and a.ack_risk and not (code == "daily_limit" and same_day)):
+                if is_location_stop(code, batch_stop.get("detail")):
+                    self.city_marker = batch_stop
+                elif (a.step == "init" and a.ack_risk and not (code == "daily_limit" and same_day)):
                     batch_stop_path.unlink()
                 else:
                     return {"code": code, "detail": batch_stop.get("detail", "独立批次已暂停，请先查看原页。"),
@@ -867,14 +943,13 @@ class Workflow:
                 raise ValueError("请用 --source-dir 指定旧台账目录。")
             return self.ledger.import_history(Path(a.source_dir).expanduser().resolve())
         if a.step == "probe-read":
-            if s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"} and s.get("phase") == "halted":
+            if (s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}
+                    and s.get("phase") in {"finished", "halted"}
+                    and not is_location_stop(s.get("stop_reason"), s.get("stop_detail"))):
                 raise ValueError("原任务保留了登录验证或平台限制，请先按原停机原因处理。")
-            if not self.profile_path.is_file():
-                raise ValueError("请先用 setup 配置本地画像，再进行只读岗位核验。")
-            profile = load_profile(self.profile_path)
             probe = Browser(session="boss-submit-read-check", daemon_url=a.daemon_url)
-            probe.expected_user = profile.get("user_name") or s.get("account_name", "")
-            return probe.read_sample(profile, keyword=a.keyword or None)
+            probe.expected_user = s.get("account_name") or ""
+            return probe.read_sample(self.profile, keyword=a.keyword or None)
         if a.step == "setup":
             if not self.profile_path.exists():
                 template = read_json(SKILL / "user_profile.example.json")
@@ -886,24 +961,23 @@ class Workflow:
         if a.step == "doctor":
             import sys
             from policy import rules
-            result = {"python": sys.version.split()[0], "selfcheck": startup_selfcheck(), "bridge": self.browser().check(),
+            if self.profile_path.exists() or self.binding["profile_source"] != "data_directory":
+                self.load_config()
+            same_profile = self.profile is not None and digest(self.profile) == s.get("profile_hash")
+            driver = self.browser() if same_profile else Browser(session="boss-submit-doctor", daemon_url=a.daemon_url)
+            result = {"python": sys.version.split()[0], "selfcheck": startup_selfcheck(), "bridge": driver.check(),
                       "plan": self.plan["plan_version"], "rules_version": rules()["version"],
                       "data_dir": str(self.root), "profile_path": str(self.profile_path),
-                      "profile_exists": self.profile_path.exists(), "page_check": "首次 init 时核对账号和城市"}
-            if self.profile_path.exists():
-                try:
-                    load_profile(self.profile_path)
-                    result["profile_ready"] = True
-                except ValueError as exc:
-                    result.update(profile_ready=False, profile_note=str(exc))
+                      "profile_exists": self.profile_path.exists(), "page_check": "init 或 resume 时核对当前列表、账号与本轮地点设置"}
+            result["profile_ready"] = self.profile is not None
             if self.has_legacy_tab():
                 result["page_check"] = "旧断点属于原浏览器；恢复时在 Chrome 中重新核对页面、账号和岗位。"
-            elif s.get("tab_id") and s["phase"] not in {"halted","finished","opening","sending"}:
+            elif same_profile and s.get("tab_id") and s["phase"] not in {"halted","finished","opening","sending"}:
                 try:
-                    page = self.browser().resume()
+                    page = self.check_current_page()
                 except BrowserError as exc:
                     return self.halt(exc.code, str(exc))
-                if not page.get("user") or page["user"] != s.get("account_name"):
+                if not page.get("user") or (s.get("account_name") and page["user"] != s["account_name"]):
                     return self.halt("account_mismatch", "专用页登录身份与本次运行不一致。")
                 result["page_check"] = {k: page.get(k) for k in ("url","title","city","user","rows")}
             return result
@@ -917,7 +991,7 @@ class Workflow:
         if a.step == "cache":
             return self.ledger.surface_summary()
         if a.step == "rules":
-            self.profile = load_profile(self.profile_path)
+            self.load_config()
             return {"prompt":decision_prompt(self.profile), "profile":self.profile}
         if a.step == "finish":
             return self.finish()
@@ -933,14 +1007,13 @@ class Workflow:
             return self.reconcile()
         if a.step == "resume" and s.get("inflight"):
             return self.reconcile()
-        if a.step != "init" and s.get("phase") in {"halted", "finished"}:
-            if a.step == "resume":
-                return self.resume()
+        self.load_config()
+        if a.step not in {"init", "resume"} and s.get("phase") in {"halted", "finished"}:
             raise ValueError(f"任务已停止：{s.get('stop_reason') or s['phase']}。请查看 status。")
-        self.profile = load_profile(self.profile_path)
-        if a.city and str(self.profile["city_code"]) != a.city:
+        city_code = search_city_code(self.profile)
+        if a.city and city_code and city_code != a.city:
             raise ValueError("--city 与当前画像城市编码不一致，请先更新画像的 target_city 和 city_code。")
-        if a.step != "init":
+        if a.step not in {"init", "resume"}:
             if not s:
                 raise ValueError("请先执行 init。")
             if s["date"] != now().date().isoformat():
@@ -954,6 +1027,8 @@ class Workflow:
                 return self.halt(limit, "累计去重成功数达到画像目标，或当日沟通已达硬顶。")
         action = getattr(self, a.step.replace("-","_"))
         try:
+            if self.city_marker and a.step in {"read", "decide", "confirm", "next-batch"}:
+                self.check_current_page()
             return action()
         except BrowserError as exc:
             if self.driver and self.driver.tab_id is not None:

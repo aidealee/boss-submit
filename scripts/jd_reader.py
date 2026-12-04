@@ -11,10 +11,10 @@ def read(args, root):
         return {"ok":True,"source":"local","plan_version":plan["plan_version"],"runtime":plan["runtime"]}
     if not args.jobId:
         raise ValueError("请输入当前列表的岗位 ID")
-    cli.check_stop(root)
     driver, _ = cli.page(args, root)
     card = driver.align_card({"jobId":args.jobId}, allow_rebind=False)
     result = {"ok":True,"job_id":card["jobId"],"detail":"JD 读取成功","risk_control":False,"jd":driver.read(card)}
+    result["profile_binding"] = args.profile_binding
     if args.output:
         cli.write_json(args.output,result)
     return result

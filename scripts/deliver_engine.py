@@ -12,7 +12,7 @@ from storage import check_stop_requested
 
 
 BUCKETS = {"success":"delivered","unknown":"unknown","failed":"failed","skipped":"skipped","rejected":"rejected"}
-PLATFORM_STOPS = {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch"}
+PLATFORM_STOPS = {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch","city_mismatch"}
 IDENTITY_ERRORS = {"job_identity_unverified", "stale_job"}
 
 
@@ -57,6 +57,7 @@ def save_item(progress, row):
 
 
 def run_batch(args, root):
+    profile = cli.profile(args,root)
     rows = approved(args.jobs_file)
     if args.max < 0:
         raise ValueError("--max 必须为非负数")
@@ -64,10 +65,10 @@ def run_batch(args, root):
     path = (args.progress or default).expanduser().resolve()
     if path == args.jobs_file.resolve():
         raise ValueError("进度文件不能与审批文件相同")
-    if path == (args.profile or root / "user_profile.json").expanduser().resolve():
+    if path == cli.Path(args.profile_binding["profile_path"]):
         raise ValueError("进度文件不能覆盖当前个人画像")
     if path.parent == root and path.name in {"serial_progress.json","surface_cache.json","user_profile.json",
-            "batch_delivery_stop.json","batch_delivery_runtime.json","delivery_unified.json","decision.json",
+            "batch_delivery_stop.json","batch_delivery_runtime.json","standalone_profile_binding.json","delivery_unified.json","decision.json",
             "page_state.json","current_jd.json","page_window.json","jd_to_read.json","batch_state.json","recommend_progress.json"}:
         raise ValueError("指定的进度文件已由其他岗位数据占用")
     # A foreign legacy stream remains the import source. The native side-by-side
@@ -78,7 +79,6 @@ def run_batch(args, root):
     if progress and path != default and not any(key in progress for key in BUCKETS.values()):
         raise ValueError("指定文件已有内容，不能将其他数据当作批投进度覆盖")
     cli.check_stop(root,acknowledge=args.ack_risk)
-    profile = cli.profile(args,root)
     ledger = cli.Ledger(root)
     state = cli.Checkpoint(root).state
     round_id = state.get("round_id") if state.get("phase") != "finished" else None
@@ -125,7 +125,8 @@ def run_batch(args, root):
         check_stop_requested()
         if ledger.today_success() >= fatal:
             detail = f"今日成功数已达本地指令包登记的沟通硬顶 {fatal}"
-            cli.write_json(root / "batch_delivery_stop.json",{"code":"daily_limit","detail":detail,"at":cli.now().isoformat()})
+            cli.write_json(root / "batch_delivery_stop.json",{"code":"daily_limit","detail":detail,"at":cli.now().isoformat(),
+                                                             "profile_binding":args.profile_binding})
             result.update(ok=False,error={"code":"daily_limit","message":detail})
             break
         if round_id:
@@ -198,7 +199,8 @@ def run_batch(args, root):
         cli.write_json(runtime_path,{"unknown_streak":unknown_streak,"last_operation":op})
         if code in PLATFORM_STOPS or unknown_streak>=3:
             stop = code or "unknown_streak"
-            cli.write_json(root / "batch_delivery_stop.json",{"code":stop,"detail":detail,"at":cli.now().isoformat()})
+            cli.write_json(root / "batch_delivery_stop.json",{"code":stop,"detail":detail,"at":cli.now().isoformat(),
+                                                             "profile_binding":args.profile_binding})
             result.update(ok=False,error={"code":stop,"message":detail})
             break
         if code and code not in IDENTITY_ERRORS:

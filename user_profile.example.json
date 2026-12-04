@@ -1,9 +1,10 @@
 {
-  "_说明": "北京运营岗为公开配置示例。首次使用请替换为自己的城市、岗位方向、排除项、薪资和目标。没有搜索词时，可从推荐页开始。direction_groups 可选，用于多方向的覆盖统计。",
+  "_说明": "北京运营岗为公开配置示例。location_mode 填 any 表示本轮工作地点不限，填 target_city 时按岗位实际工作地筛选。city_code 仅用于指定城市的关键词搜索。请替换岗位方向、排除项、薪资和目标；无搜索词可从推荐页开始。direction_groups 可选。",
   "user_name": "",
   "role_summary": "",
   "experience": "",
   "domain_description": "",
+  "location_mode": "target_city",
   "target_city": "北京",
   "city_code": "101010100",
   "min_salary_k": 0,

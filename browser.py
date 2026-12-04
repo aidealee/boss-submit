@@ -7,9 +7,10 @@ import subprocess
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from policy import search_city_code
 from storage import check_stop_requested
 
 
@@ -39,6 +40,17 @@ class BrowserError(RuntimeError):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def search_url(plan, profile, keyword):
+    """Build an explicitly scoped keyword search; an unrestricted run sends no city parameter."""
+    code = search_city_code(profile)
+    url = plan["urls"]["search"].format(keyword=quote(str(keyword), safe=""), city=quote(code, safe=""))
+    if code:
+        return url
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "city"]
+    return parts._replace(query=urlencode(query)).geturl()
 
 
 def load_local_plan():
@@ -501,32 +513,47 @@ class Browser:
         if (self.expected_user and user != self.expected_user) or (expected and expected not in user and user not in expected):
             raise BrowserError("account_mismatch","Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
         self.expected_user = user
-        target = str(profile.get("target_city") or "").strip()
-        code = str(profile.get("city_code") or "")
-        if code and page["city_code"] and code != page["city_code"]:
-            raise BrowserError("account_mismatch","当前页面城市代码与用户画像不一致")
-        text_match = bool(target and target in (page["title"]+" "+page["city"]))
-        page["city_verified"] = bool(text_match or code and code==page["city_code"])
-        if target and ((page["city"] and target not in page["city"]) or (search and not page["city_verified"])):
-            raise BrowserError("account_mismatch","页面未显示画像的目标城市 "+target)
+        # A recommendation label describes the user's current BOSS intent. Only a
+        # requested search filter can be compared to the list URL. Work locations
+        # are evaluated separately for each card and JD.
+        code = search_city_code(profile) if search else ""
+        current = str(page.get("city_code") or "")
+        if code and code != current:
+            raise BrowserError("city_mismatch","当前搜索页的城市编码与本轮指定的搜索城市不一致")
+        page["city_verified"] = bool(code and current == code)
         return page
 
-    def open(self, profile, keyword=None):
+    def open(self, profile, keyword=None, *, prefer_current=True):
         urls = self.plan["urls"]
-        if keyword is None:
-            url = urls["recommend"]
-        else:
-            url = urls["search"].format(keyword=quote(str(keyword),safe=""), city=quote(str(profile["city_code"]),safe=""))
+        url = urls["recommend"] if keyword is None else search_url(self.plan, profile, keyword)
+        prefer_recommendation = keyword is None and prefer_current
         if self.tab_id is None:
             self._restore_owned_tab(url)
+        page = None
         if self.tab_id is not None:
             # Never navigate away from a challenge as a means of resuming.
-            self._verified_page()
+            page = self._verified_page()
+            if prefer_recommendation and self._is_recommendation(page["url"]) and not (page["rows"] or page["empty"]):
+                page = self._verified_page(require_cards=True, allow_empty=True)
+            self.check_profile(page, profile)
+        tabs = self._navigation_tabs()
+        if prefer_recommendation:
+            previous = self.tab_id
+            self._attach_recommendation(tabs)
+            if self.tab_id != previous:
+                page = self._verified_page(require_cards=True, allow_empty=True)
+                self.check_profile(page, profile)
+            if page and self._is_recommendation(page["url"]):
+                self.expected_url = page["target_url"]
+                return {**page, "borrowed": self.borrowed_tab == self.tab_id}
+        if self.tab_id is not None and self.borrowed_tab != self.tab_id:
             args = {"tabId":self.tab_id,"url":url}
         else:
             args = {"url":url,"newTab":True,"group_title":"boss-submit 求职"}
         info = self._command("navigate", args)
         self.tab_id = info["tabId"]
+        if args.get("newTab"):
+            self.borrowed_tab = None
         # Use the previous binding up to navigation, and the requested new one
         # thereafter. Never silently adopt an unexpected landing after redirect.
         self.expected_url = self._page_key(url)
@@ -544,6 +571,55 @@ class Browser:
         self.check_profile(page, profile, search=keyword is not None)
         self._owned_tab(tidy=True)
         return {**info, **page, "workId":self.work_id}
+
+    def _is_recommendation(self, url):
+        parts = urlsplit(url or "")
+        configured = urlsplit(self.plan["urls"]["recommend"])
+        if not self._page_key(url) or parts.path.rstrip("/") != configured.path.rstrip("/"):
+            return False
+        params = parse_qs(parts.query, keep_blank_values=True)
+        required = parse_qs(configured.query, keep_blank_values=True)
+        if any(params.get("query", [])) and "query" not in required:
+            return False
+        ignored = self.plan["urls"]["tracking_query_keys"]
+        return all(sorted(params.get(key, [])) == sorted(values)
+                   for key, values in required.items() if key not in ignored)
+
+    def _navigation_tabs(self):
+        """Observe foreground BOSS verification/login before any list navigation."""
+        tabs = self._command("list_browser_tabs").get("tabs", [])
+        boss = [tab for tab in tabs if (urlsplit(tab.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+        active = [tab for tab in boss if tab.get("active")]
+        if not active and len(boss) == 1 and boss[0].get("active") is None:
+            active = boss
+        for tab in active:
+            parts = urlsplit(tab.get("url") or "")
+            path = parts.path.lower()
+            if any(p in path for p in self.plan["urls"]["verification_paths"]):
+                raise BrowserError("risk_control", "当前 BOSS 页面要求平台验证，请先人工处理")
+            if parts.hostname in ("login.zhipin.com", "passport.zhipin.com") or any(p in path for p in self.plan["urls"]["login_paths"]):
+                raise BrowserError("auth_fail", "当前 BOSS 页面需要登录，请先人工处理")
+        return active or boss
+
+    def _attach_recommendation(self, tabs):
+        candidates = [tab for tab in tabs if self._is_recommendation(tab.get("url"))]
+        if len(candidates) > 1:
+            if not any(tab.get("active") for tab in candidates) and any(tab["tabId"] == self.tab_id for tab in candidates):
+                return
+            raise BrowserError("stale_page", "有多个 BOSS 推荐页，请选中本轮已设置求职意向及筛选条件的列表")
+        if candidates:
+            tid = candidates[0]["tabId"]
+            original = self._page_key(candidates[0]["url"])
+            if tid == self.tab_id:
+                if self.expected_url and self.expected_url != original:
+                    raise BrowserError("wrong_landing", "已绑定的职位列表在读取期间更改了筛选条件")
+                return
+            selected = self._command("attach_tab", {"tabId": tid})
+            if selected.get("tabId") != tid or self._page_key(selected.get("url")) != original:
+                raise BrowserError("stale_page", "所选推荐页在绑定时已变化，请重新核对")
+            self.tab_id = tid
+            self.borrowed_tab = None if selected.get("borrowed") is False else tid
+            self.expected_url = original
 
     def surface(self):
         self.list_page()
@@ -673,7 +749,7 @@ class Browser:
     def read_sample(self, profile, keyword=None):
         """Verify one visible card through the normal JD reader in an isolated session."""
         try:
-            page = self.open(profile, keyword)
+            page = self.open(profile, keyword, prefer_current=False)
             self.expected_user = page["user"]
             cards = self._op("cards")["jobs"]
             if not cards:

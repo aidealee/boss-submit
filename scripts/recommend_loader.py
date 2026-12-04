@@ -8,26 +8,32 @@ else:
 
 
 def collect(args, root):
-    cli.check_stop(root)
+    p = cli.profile(args,root)
+    held = cli.check_stop(root)
     if args.batch_size is not None and args.batch_size < 1:
         raise ValueError("--batch-size 须为正整数")
-    p = cli.profile(args,root)
-    if args.city and str(args.city) != str(p["city_code"]):
+    code = cli.search_city_code(p)
+    if args.city and code and str(args.city) != code:
         raise ValueError("--city 与当前画像的城市编码不一致")
     path = root / "recommend_progress.json"
-    state = {} if args.reset else cli.read_json(path,{})
+    state = cli.read_json(path,{})
     if not isinstance(state,dict):
         raise ValueError("推荐页采集断点格式无效")
-    if state and state["city_code"] != str(p["city_code"]):
-        raise ValueError("推荐页断点属于其他城市；请使用 --reset 新建采集轮次")
+    expected_user = state.get("account_name") or cli.Checkpoint(root).state.get("account_name") or ""
+    saved = state.get("profile_binding") or {}
+    if args.reset or (state and (state.get("city_code") != code or
+                                 (saved and saved.get("profile_hash") != args.profile_binding["profile_hash"]))):
+        state = {}
     driver = cli.Browser(tab_id=state.get("tab_id"),session=state.get("session") or "boss-submit-recommend",
                          expected_url=state.get("target_url"),daemon_url=args.daemon_url)
     if args.batch_size:
         driver.timing["batch_size"] = args.batch_size
-    if state.get("batch",{}).get("exhausted"):
+    driver.expected_user = expected_user
+    if state.get("borrowed"):
+        driver.borrowed_tab = driver.tab_id
+    if state.get("batch",{}).get("exhausted") and not held and saved:
         return summary(state, path)
     if state:
-        driver.expected_user = state.get("account_name","")
         try:
             page = driver.resume()
         except cli.BrowserError as exc:
@@ -38,9 +44,11 @@ def collect(args, root):
         driver.check_profile(page,p)
     else:
         page = driver.open(p)
-        state = {"run_id":uuid4().hex,"session":driver.session,"city_code":str(p["city_code"]),
+        state = {"run_id":uuid4().hex,"session":driver.session,"city_code":code,
                  "seen_ids":[],"batch":{"batch_num":0},"account_name":page["user"]}
-    state.update(tab_id=driver.tab_id,target_url=driver.expected_url)
+    cli.clear_location_stop(root, held)
+    state.update(tab_id=driver.tab_id,target_url=driver.expected_url,
+                 borrowed=driver.borrowed_tab is not None, profile_binding=args.profile_binding)
     cli.write_json(path,state)
     ledger = cli.Ledger(root)
     seen = set(state["seen_ids"])

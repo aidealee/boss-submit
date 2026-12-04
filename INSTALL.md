@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.4.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -27,11 +27,11 @@ py -3 .\scripts\serial_loop.py --step setup
 py -3 .\scripts\serial_loop.py --step doctor
 ```
 
-`setup` 在数据目录创建 `user_profile.json`。请填写目标城市 `target_city`、城市选择器对应的九位 `city_code`、搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和累计成功目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界；`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
+`setup` 可从模板建立个人画像，默认文件是数据目录内的 `user_profile.json`。填写搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和累计成功目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界，`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
 
-要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，或追加 `--keyword "搜索词"`，在画像指定的城市查找。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
+要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，需要关键词搜索时追加 `--keyword "搜索词"`。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
 
-不带搜索词时，核验从 Chrome 当前的推荐页开始。若推荐页显示的城市与画像不同，可先在 BOSS 直聘切换到目标城市再开始推荐页任务；只需核验岗位读取时，可以用画像中的搜索词在目标城市核验。
+不带搜索词时从推荐页开始，可以保留「产品经理（广州）」等求职意向和「实习」等页面筛选。按岗位实际工作城市筛选时，填 `"location_mode": "target_city"` 和 `target_city`；关键词搜索也需限定城市时，填城市选择器对应的九位 `city_code`。工作地点不限时填 `"location_mode": "any"`，保留旧城市名或编码也可以。此模式下关键词搜索不附加城市参数，岗位地址缺失、异地或驻场本身均不会淘汰岗位。旧画像未填 `location_mode` 时，依据 `target_city` 判断；空值、「不限」和「全国」均表示地点不限。
 
 画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。程序按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
 
@@ -50,6 +50,8 @@ py -3 .\scripts\serial_loop.py --step doctor
 上表的步骤参数均接在 `py -3 .\scripts\serial_loop.py` 后。每条命令只负责一个步骤，完整执行由 WorkBuddy 根据返回的 `next` 调度。登录验证、验证码、平台安全限制和明确的沟通限额会暂停流程并保留状态。请在原 Chrome 标签处理，看过停机原因后再让 WorkBuddy 继续。若投递过程中断，应核对原页面或沟通记录，由 `reconcile` 处理已登记的操作；待确认岗位会阻止重复联系。
 
 从旧浏览器切换时，在 Chrome 登录原来的 BOSS 直聘账号，沿用原数据目录。先用 `status` 查看断点，再用 `resume` 继续。浏览器标签编号只对原浏览器有效，恢复任务时需要重新定位 Chrome 中的目标列表和岗位。若上次已有沟通待核对，先查看该账号的沟通记录，再用 `reconcile` 登记结果。
+
+旧版本可能把「页面未显示画像的目标城市」记作 `account_mismatch`。继续任务时用 `resume --profile 本轮画像路径`，开始新任务时用 `init --profile 本轮画像路径`；独立采集工具可带同一画像重新运行。程序读取本轮规则后，在已核验的账号和页面上重新检查，城市条件通过即可解除原城市停机。真正的账号不符、登录验证和平台限制仍需本人处理，待确认的送达仍先核对。保留停机文件和台账供程序恢复。
 
 ### 归档失败记录与查看占用
 
@@ -82,7 +84,7 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 使用 Dot 已连通的 Kimi WebBridge 回环端点。在技能目录运行 `python3 scripts/serial_loop.py --step doctor`。如端口不同，将 `KIMI_WEBBRIDGE_URL` 设置为 Dot 内可达的 `http://127.0.0.1:端口`。在 Dot 与 WorkBuddy 中继续同一任务时，应指向同一份可访问的数据目录及画像。
 
-诊断结果 `bridge.chrome_identity` 为 `webbridge_page` 时，程序已通过扩展读取实际浏览器的 Google Chrome 品牌。它优先借用已开的 BOSS 职位页，只读取浏览器标记。如当前没有可核实的页面，可在连接扩展的 Chrome 打开一个 HTTPS 职位页后重试。`windows_peer` 表示使用了本机 Windows 的 Chrome 连接证据。登录账号、城市、岗位 ID 和详情继续在实际职位页内核对。
+诊断结果 `bridge.chrome_identity` 为 `webbridge_page` 时，程序已通过扩展读取实际浏览器的 Google Chrome 品牌。它优先借用已开的 BOSS 职位页，只读取浏览器标记。如当前没有可核实的页面，可在连接扩展的 Chrome 打开一个 HTTPS 职位页后重试。`windows_peer` 表示使用了本机 Windows 的 Chrome 连接证据。程序分别核对登录账号、目标页、搜索条件、岗位 ID 和详情，工作地条件按本轮画像执行。
 
 ## 配置与数据
 
@@ -92,10 +94,22 @@ py -3 .\scripts\serial_loop.py --step doctor
 $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 ```
 
+同一份历史台账可以配合不同轮次的画像。从首次诊断起，可用 `--profile` 指定本轮画像，也可设置 `BOSS_SUBMIT_PROFILE`。`--profile` 优先于环境变量。若两者均未指定，从批次目录或它的子目录运行时，技能会在台账目录范围内寻找最近的 `profile.json`。进入另一个含画像的批次目录会选用新批次的文件。在同一批次继续时，技能可以沿用该轮已绑定的画像。以下例子假定本轮文件是 `round\profile.json`，两条命令均只核对环境和配置。
+
+```powershell
+$records = Join-Path $env:USERPROFILE '.boss-submit'
+$roundProfile = Join-Path $records 'round\profile.json'
+py -3 .\scripts\serial_loop.py --step doctor --work-dir $records --profile $roundProfile --location-mode any
+py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --location-mode any
+```
+
+`--location-mode any` 只覆盖本轮生效的工作地条件。用 `--work-dir` 继续指定既有台账目录，`--profile` 单独选择画像。活动断点可以恢复其绑定的画像，显式指定的文件读不到时命令返回错误。串行和浏览器命令在顶层 `profile_binding` 中给出 `data_dir`、所选文件 `profile_path` 和选择依据 `profile_source`。独立初筛脚本将此信息写入标准错误，标准输出仍可用作岗位数组。成功读取时 `profile_loaded` 为真，`profile_sha256` 标识文件原文，`profile_hash` 标识实际使用的规范化配置，`location_mode` 和 `location_mode_source` 给出生效的工作地范围及其来源。遇到启动或恢复问题时，请对照此次返回值和 `run.jsonl` 中的配置读取记录。早期版本的停机时间和报错文字无法证明当时读过哪份文件。
+
 | 文件 | 内容 |
 | --- | --- |
-| `user_profile.json` | 当前投递使用的画像。随包的 `user_profile.example.json` 是初始模板。 |
-| `serial_progress.json` | 运行断点、会话、待核对操作与停止原因。 |
+| `user_profile.json` | 默认画像。每轮可通过 `--profile` 指向其他文件；随包的 `user_profile.example.json` 是初始模板。 |
+| `serial_progress.json` | 运行断点、会话、画像绑定、待核对操作与停止原因。 |
+| `standalone_profile_binding.json`、`batch_delivery_stop.json` | 独立工具的画像绑定和需要复核的停机记录。 |
 | `page_state.json`、`batch_state.json`、`page_window.json`、`jd_to_read.json` | 关键词、批次、卡片索引及本批队列。 |
 | `surface_cache.json`、`current_jd.json`、`decision.json` | 表层岗位缓存、当前详情与当前判定。 |
 | `job_records.sqlite3` | 岗位与操作编号索引、每次判定、证据和回执。跨会话查重以此为准。 |

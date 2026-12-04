@@ -1,6 +1,8 @@
 # Personal configuration and generated job records
 .boss-submit/
 user_profile.json
+standalone_profile_binding.json
+profile.json
 serial_progress.json
 stream_progress.json
 boss_submit_*.json
