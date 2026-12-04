@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.4.2** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
+**boss-submit 1.5.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 
@@ -33,6 +33,7 @@ If a run has its own profile, give WorkBuddy the file path and keep the data dir
 | --- | --- |
 | Check that Chrome can read a vacancy | Use boss-submit to read one job card and its full description without contacting the employer. |
 | Consider any location for this run | Use boss-submit to read one vacancy in any location this time. Keep the existing contact history. |
+| Review each full JD before screening | Use boss-submit to read every full job description in this batch before screening. |
 | Start contacting employers | Use boss-submit to start today’s applications using my profile. |
 | Check progress | Show today’s boss-submit progress. |
 | Request three more confirmed contacts | Use boss-submit to contact three more employers. The round starts at zero and keeps the existing profile and contact history. |
@@ -41,8 +42,10 @@ If a run has its own profile, give WorkBuddy the file path and keep the data dir
 
 ## How it selects and tracks jobs
 
+For this run, use `init --screening-mode full_jd_first` to review every distinct loaded vacancy on recommendation and search pages. To save this preference, set `"screening_mode": "full_jd_first"` in the profile. WorkBuddy compares the role’s main duties with your profile after reading the full description. Approved jobs are contacted in priority order once the batch review is complete. The report lists vacancies whose identity or full description could not be verified, with the reason for each. The default `card_first` mode keeps the existing card screening workflow.
+
 - **Find vacancies.** The skill starts with recommendations and processes listings in batches, in page order. After exhausting a page, WorkBuddy uses the titles and duties of jobs where a greeting was delivered, together with your profile, to choose the next search term. For equally important career directions, it tracks keyword coverage and applications separately.
-- **Read each vacancy.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for duties, pay and career direction, checks the vacancy’s work address when you specify a city, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
+- **Read vacancies in the default mode.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for duties, pay and career direction, checks the vacancy’s work address when you specify a city, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
 - **Distinguish internships from part-time jobs.** When a card quotes daily pay without identifying the employment type, the skill reads the full job description. A position heading on the first line of the description can identify an internship, as can a role declaration or an internship stipend. Daily pay alone or a request for previous internship experience leaves the usual restrictions in place. Explicitly part-time roles follow the part-time criteria.
 - **Confirm delivery.** The skill checks the job ID before contact and looks for a receipt on the page afterward. It remembers previous contacts across runs. An uncertain outcome stays pending until you check the original conversation. Login challenges, CAPTCHAs, platform restrictions and contact limits pause the run and preserve the checkpoint.
 - **Review results.** The local HTML report shows results for today (Beijing time), the current session and the full history. The `daily_target` setting uses distinct successful jobs across the data directory. The platform’s daily contact cap is checked separately. It lists delivered greetings, failures, skips, exclusions and pending outcomes with their recorded reasons and receipts.

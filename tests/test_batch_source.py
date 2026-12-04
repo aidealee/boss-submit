@@ -44,7 +44,9 @@ class TabFixture(Browser):
                                   source_url=url, page_order=i) for i, key in enumerate(self.cards[self.tab_id])]}
         if name == "detail":
             return dict(ready=True, jobId=job["jobId"], job_title=job["title"], company=job["company"],
-                        has_more=False, jd_text="Example role and duties.", account_name="fixture", source_url=url)
+                        has_more=False, jd_text="Example role and duties.", account_name="fixture", source_url=url,
+                        jd_section_found=True, jd_clipped=False, full_text="Full example role and duties.",
+                        identity_basis="panel_id")
         if name in {"locate", "select", "expand"}:
             return {}
         if name == "inspect_delivery":
@@ -96,6 +98,42 @@ class SourceTabTests(unittest.TestCase):
                 result = jd_reader.read(args, root)
         self.assertEqual([11], browser.bound)
         self.assertEqual((11, "one"), (result["jd"]["source_tab_id"], result["jd"]["jobId"]))
+
+    def test_full_jd_reader_preserves_exported_source_position_and_verifies_account(self):
+        browser = TabFixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "cards.json"
+            write_json(root / "user_profile.json", {"location_mode": "any", "screening_mode": "full_jd_first"})
+            job = {"jobId": "one", "source_url": FIRST, "source_tab_id": 11,
+                   "source_position": 784, "account_name": "fixture"}
+            write_json(path, [job])
+            args = SimpleNamespace(jobId="one", cards_file=path, profile=None, output=None,
+                                   plan_status=False, daemon_url=None)
+            with patch.object(jd_reader.cli, "Browser", return_value=browser), \
+                    patch.object(browser, "read_complete", wraps=browser.read_complete) as strict_read:
+                result = jd_reader.read(args, root)
+                strict_read.assert_called_once_with(job)
+                self.assertEqual(("one", 11, "fixture"),
+                                 tuple(result["jd"][field] for field in ("jobId", "source_tab_id", "account_name")))
+                self.assertEqual("fixture", browser.expected_user)
+                write_json(path, [dict(job, account_name="different-account")])
+                with self.assertRaises(BrowserError) as account:
+                    jd_reader.read(args, root)
+                self.assertEqual("account_mismatch", account.exception.code)
+                self.assertEqual(1, strict_read.call_count)
+
+    def test_full_jd_reader_binds_a_bare_id_to_the_verified_current_page(self):
+        browser = TabFixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_json(root / "user_profile.json", {"location_mode": "any", "screening_mode": "full_jd_first"})
+            args = SimpleNamespace(jobId="three", profile=None, output=None, plan_status=False, daemon_url=None)
+            with patch.object(jd_reader.cli, "Browser", return_value=browser), \
+                    patch.object(browser, "read_complete", wraps=browser.read_complete) as strict_read:
+                result = jd_reader.read(args, root)
+            strict_read.assert_called_once_with({"jobId": "three", "source_url": SECOND, "source_tab_id": 22})
+            self.assertEqual("three", result["jd"]["jobId"])
 
     def test_closed_or_repurposed_tab_is_never_replaced_by_another_list(self):
         for tabs in ([{"tabId":22,"url":FIRST,"active":True}],

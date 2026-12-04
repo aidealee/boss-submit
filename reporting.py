@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import tempfile
+from collections import Counter
 from html import escape
 from pathlib import Path
 
@@ -138,6 +139,36 @@ def _status(state, plan_version):
     return f"<section><h2>运行状态</h2><dl>{items}</dl></section>" if items else ""
 
 
+def _jd_review(state):
+    if state.get("screening_mode") != "full_jd_first":
+        return ""
+    reviews = list(state.get("jd_reviews", {}).values())
+    counts = Counter(item["status"] for item in reviews)
+    incomplete = [item for item in reviews if item["status"] == "incomplete"]
+    summary = _table(("核查通过", "核查排除", "去重", "未完成核查"),
+                     [[str(counts[key]) for key in ("approved", "rejected", "duplicate", "incomplete")]])
+    stage = state.get("jd_batch_stage")
+    batch_status = ""
+    if stage == "review":
+        total = len(state.get("queue", []))
+        reviewed = len(state.get("jd_batch_reviews", {}))
+        batch_status = f"<p>本批逐岗核查中，已归档 {reviewed} / {total} 条。</p>"
+    elif stage == "collect_more":
+        batch_status = "<p>本窗口的岗位已核查，继续采集同一批次的岗位。</p>"
+    elif stage == "verify_window":
+        batch_status = "<p>正在核对列表中是否有阅读期间新加载的岗位。</p>"
+    elif stage == "delivery":
+        batch_status = "<p>本批核查已结束，当前按批准项的优先级处理投递。</p>"
+    detail = ""
+    if incomplete:
+        detail = _table(("岗位", "公司", "岗位 ID", "原因", "错误代码", "来源列表"),
+                        ((_text(item.get("title") or "未取得标题"), _text(item.get("company")),
+                          _text(item.get("jobId") or "未核实"), _text(item.get("reason")),
+                          _text(item.get("code")), _text(item.get("source_url"))) for item in incomplete))
+    return (f"<section><h2>完整 JD 核查（当前会话）</h2>{batch_status}{summary}"
+            f"<h3>未完成核查（{len(incomplete)}）</h3>{detail}</section>")
+
+
 def _audit(audit):
     if audit.get("error"):
         return f'<section><h2>筛选依据</h2><p>读取审计记录失败。{_text(audit["error"])}</p></section>'
@@ -258,7 +289,8 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
         _metric(len(stats["industries"]), "已投递行业分组"), goal,
     ])
     split = stats["session_decisions"]
-    paragraph = (f'本次会话通过 {split["approved"]} 个岗位，规则排除 {split["rule_rejected"]} 个，'
+    decision_scope = "本次会话的投递台账已记录通过" if state.get("screening_mode") == "full_jd_first" else "本次会话通过"
+    paragraph = (f'{decision_scope} {split["approved"]} 个岗位，规则排除 {split["rule_rejected"]} 个，'
                  f'语义判定排除 {split["semantic_rejected"]} 个。')
     if stats["conflicts"]:
         paragraph += f' 有 {stats["conflicts"]} 次状态与同岗位既有记录不同，累计统计采用优先级最高的结果。'
@@ -286,7 +318,7 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
         _text(stats["generated_at"][:19].replace("T", " ")), '（北京时间）</p></header>',
         '<div class="metrics">', metrics, '</div><section><h2>投递统计</h2>', headline,
         '<p class="metadata">', paragraph, '</p>', industry_detail, '</section>',
-        _status(state, plan_version), _directions(state), _audit(stats["audit"]),
+        _status(state, plan_version), _jd_review(state), _directions(state), _audit(stats["audit"]),
         _jobs("成功投递明细", stats["delivered"], empty=True),
         _jobs("失败记录", stats["failed"]),
         _jobs("结果待确认的操作", outstanding),

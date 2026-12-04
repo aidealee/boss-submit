@@ -6,7 +6,7 @@ if __package__:
 else:
     import standalone as cli
 
-from browser import display_name_key
+from browser import approved_detail_matches
 from ledger import is_confirmed_delivery, terminal_failure
 from policy import approval_reject_reason
 from storage import check_stop_requested
@@ -15,19 +15,6 @@ from storage import check_stop_requested
 BUCKETS = {"success":"delivered","unknown":"unknown","failed":"failed","skipped":"skipped","rejected":"rejected"}
 PLATFORM_STOPS = {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch","city_mismatch"}
 IDENTITY_ERRORS = {"job_identity_unverified", "stale_job"}
-
-
-def approved_detail_matches(prior, current):
-    for field in ("jobId", "account_name", "source_url", "source_tab_id", "jd_text", "company", "job_title"):
-        expected = prior.get(field)
-        if not expected:
-            continue
-        actual = current.get(field)
-        if field in ("job_title", "company"):
-            expected, actual = display_name_key(expected), display_name_key(actual)
-        if expected != actual:
-            return False
-    return True
 
 
 def approved(path):
@@ -72,6 +59,12 @@ def save_item(progress, row):
 
 def run_batch(args, root):
     profile = cli.profile(args,root)
+    state = cli.Checkpoint(root).state
+    active_full_review = state.get("screening_mode") == "full_jd_first" and state.get("phase") != "finished"
+    if active_full_review or profile.get("screening_mode") == "full_jd_first":
+        return {"ok": False, "error": {"code": "full_jd_first_requires_serial",
+                "message": "完整 JD 模式由串行流程逐个核查本批岗位，并按确认的优先级投递。"},
+                "next": "status" if active_full_review else "init --screening-mode full_jd_first"}
     rows = approved(args.jobs_file)
     if args.max < 0:
         raise ValueError("--max 必须为非负数")
@@ -94,7 +87,6 @@ def run_batch(args, root):
         raise ValueError("指定文件已有内容，不能将其他数据当作批投进度覆盖")
     cli.check_stop(root,acknowledge=args.ack_risk)
     ledger = cli.Ledger(root)
-    state = cli.Checkpoint(root).state
     round_id = state.get("round_id") if state.get("phase") != "finished" else None
     if round_id:
         from workflow import digest

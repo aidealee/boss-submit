@@ -3,13 +3,14 @@ import hashlib
 import json
 from pathlib import Path
 from uuid import uuid4
+import full_jd
 
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
 from policy import (LABELS, approval_reject_reason, clean_keyword, decision_metadata, decision_prompt,
                     keyword_evaluation, parse_salary_max_k, rule_screen, search_city_code,
-                    startup_selfcheck, validate_decision, work_city)
+                    screening_mode, startup_selfcheck, validate_decision, validate_full_jd_decision, work_city)
 from reporting import write_report
 from storage import (Checkpoint, StopRequested, append_log, check_stop_requested, clear_location_stop,
                      is_location_stop, load_run_profile, lock_info, now, profile_source, read_json, write_json)
@@ -37,7 +38,7 @@ def fresh_state(profile, fingerprint, groups):
     session = str(profile.get("session_name") or "personal")
     suffix = hashlib.sha256(session.encode()).hexdigest()[:8]
     return dict(schema_version=1, session_id=run_id, browser_kind="chrome", bridge_session=f"boss-submit-{suffix}-{run_id[:10]}",
-                date=now().date().isoformat(), profile_hash=fingerprint,
+                date=now().date().isoformat(), profile_hash=fingerprint, screening_mode=screening_mode(profile),
                 daily_target=profile["daily_target"], direction_makeup=False, phase="opening", started_at=now().isoformat(),
                 tab_id=None, work_id=None, stop_reason="", stop_label="", stop_detail="",
                 stop_manual=False, stop_at="", halted_from="", target_met=False,
@@ -61,8 +62,12 @@ class Workflow:
         self.cp = Checkpoint(directory)
         self.s = self.cp.state
         self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read"})
+        additional = getattr(args, "additional", None)
+        new_round = args.step == "init" and (self.s.get("target_met") or
+                    (additional is not None and additional != self.s.get("round_target")))
         self.binding = profile_source(directory, args.profile, state=self.s, use_checkpoint=args.step not in {"init","setup"},
-                                      location_mode=getattr(args, "location_mode", None))
+                                      location_mode=getattr(args, "location_mode", None),
+                                      screening_mode=getattr(args, "screening_mode", None), new_screening_round=new_round)
         self.profile_path = Path(self.binding["profile_path"])
         self.city_marker = None
         self.plan = read_json(SKILL / "plan.json")
@@ -124,6 +129,7 @@ class Workflow:
                 self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
+            self.driver.include_unidentified = full_jd.enabled(self.s)
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
                 self.driver.borrowed_tab = self.driver.tab_id
         return self.driver
@@ -193,7 +199,8 @@ class Workflow:
         if self.has_legacy_tab() and phase not in {"opening", "sending", "halted", "finished"} and not self.s.get("inflight"):
             return "resume"
         if phase in {"queue", "judgment", "decide"}:
-            if phase == "decide" and (self.s.get("decision") or {}).get("decision") == "APPROVE" and self.round_wait():
+            if (phase == "decide" and not full_jd.reviewing(self.s)
+                    and (self.s.get("decision") or {}).get("decision") == "APPROVE" and self.round_wait()):
                 return "reconcile"
             step = {"queue": "read", "judgment": "write-decision", "decide": "decide"}[phase]
             return f"{step} --index {self.s['next_index']}"
@@ -215,6 +222,9 @@ class Workflow:
                        data_dir=str(self.root), plan_version=self.plan["plan_version"],
                        target_page=s.get("target_page"), lock=lock_info(self.root))
         summary["checkpoint"] = str(self.cp.path)
+        summary["screening_mode"] = s.get("screening_mode", "card_first")
+        if full_jd.enabled(s):
+            summary["jd_review"] = full_jd.summary(s)
         summary["session_config"] = s.get("profile_binding")
         summary["stop_config"] = s.get("stop_config")
         summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
@@ -245,6 +255,8 @@ class Workflow:
         self.s.update(phase="batch" if keyword else "confirm", batch=blank_batch(), window=[], queue=[],
                       seen_ids=[], page_done_ids=[], processed=[], current_jd=None, decision=None,
                       current_index=0, next_index=1)
+        if full_jd.enabled(self.s):
+            self.s.update(jd_batch_stage=None, jd_batch_loaded=0, jd_batch_reviews={}, jd_delivery_order=[])
         if keyword:
             p["tried_keywords"].append(keyword)
             groups = p.get("direction_groups") or {}
@@ -253,6 +265,13 @@ class Workflow:
         self.save()
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
         return {"page": info, "profile": self.profile, "next": self.next_step(), **self.target_progress()}
+
+    def _same_jd_batch(self):
+        s = self.s
+        phase = s.get("halted_from") if s.get("phase") == "halted" else s.get("phase")
+        return (full_jd.enabled(s) and phase in {"batch", "build", "queue", "judgment", "decide"}
+                and s.get("jd_batch_stage") in {"collect_more", "verify_window", "review", "delivery"}
+                and s.get("profile_hash") == digest(self.profile) and s["date"] == now().date().isoformat())
 
     def init(self, *, fresh_page=False):
         s = self.s
@@ -263,10 +282,15 @@ class Workflow:
         # An unfinished round spans new browser sessions after a pause or a date change.
         keep_round = bool(s.get("round_id") and s.get("phase") != "finished" and not s.get("target_met") and
                           (additional is None or additional == s["round_target"]))
+        # A paused full-JD batch may already contain approvals or a partially read window.
+        # Resume that exact batch only for the same criteria, day and requested round.
+        keep_jd_batch = (not fresh_page and self._same_jd_batch()
+                         and (additional is None or additional == s.get("round_target")))
         if s.get("phase") == "halted":
             code = s["stop_reason"]
             if ((code == "daily_limit" and s["date"] == today) or
                     (code == "target_reached" and additional is None and
+                     not (keep_jd_batch and s["jd_batch_stage"] in {"verify_window", "review"}) and
                      (s.get("round_id") or self.ledger.cumulative_success() >= self.profile["daily_target"]))):
                 return {"stop": code, "code": code, "next": "finish", "report": self.report(), **self.target_progress()}
             if (s["stop_manual"] and not self.args.ack_risk and code != "profile_changed"
@@ -274,6 +298,8 @@ class Workflow:
                 raise ValueError(f"需要人工处理 {code} 后再执行 init --ack-risk。")
             # A new verified page replaces a stale window. The ledger remains authoritative.
             self.log("acknowledge", code=code)
+        if keep_jd_batch:
+            return self.resume()
         if s and s["phase"] == "finished" and s["date"] == today and s.get("stop_reason") == "daily_limit":
             raise ValueError("平台的当日硬上限仍生效。")
         if (s.get("phase") == "finished" and s.get("stop_manual") and not self.args.ack_risk and
@@ -381,10 +407,17 @@ class Workflow:
         old = s["batch"]
         driver = self.browser()
         source_url = driver._page_key(self.expected_url())
+        check_window = full_jd.enabled(s) and s.get("jd_batch_stage") == "verify_window"
+        extending = check_window or (full_jd.enabled(s) and s.get("jd_batch_stage") == "collect_more")
         try:
-            result = driver.collect(seen, old.copy())
+            if check_window:
+                result = driver.collect(seen, old.copy(), full_jd_first=True, loaded_only=True)
+            elif full_jd.enabled(s):
+                result = driver.collect(seen, old.copy(), full_jd_first=True)
+            else:
+                result = driver.collect(seen, old.copy())
         except BrowserError as exc:
-            if exc.code != "empty_list" or not source_url:
+            if full_jd.enabled(s) or exc.code != "empty_list" or not source_url:
                 raise
             page = driver.resume()
             driver.check_profile(page, self.profile, search=s["page"]["page_type"] == "search")
@@ -396,7 +429,7 @@ class Workflow:
             size = old.get("total_cards") or len(cached)
             result = {"jobs": cached[-size:], "new_jobs": [], "state": dict(old, exhausted=True,
                       exhaust_reason="现场窗口暂不可读，已使用同一职位页的缓存尾部"), "cache_fallback": True}
-        jobs = result["jobs"]
+        jobs = result.get("new_jobs", result["jobs"]) if full_jd.enabled(s) else result["jobs"]
         new = result.get("new_jobs", jobs)
         for card in [*jobs, *new]:
             if not card.get("jobId"):
@@ -410,13 +443,28 @@ class Workflow:
         s["seen_ids"].extend(new_ids)
         batch = {**old, **result["state"]}
         extracted = len(s["seen_ids"]) if batch.get("virtualized") else old["total_extracted"] + len(new)
-        batch.update(total_cards=len(jobs), total_extracted=extracted, batch_num=old["batch_num"]+1)
+        batch.update(total_cards=len(jobs), total_extracted=extracted, batch_num=old["batch_num"] + int(not extending))
+        s["batch"] = batch
+        if not extending:
+            s.update(queue=[], processed=[])
+        if full_jd.enabled(s):
+            if not extending:
+                s.update(jd_batch_loaded=0, jd_batch_reviews={}, jd_delivery_order=[])
+            s["jd_batch_stage"] = "review"
+            s["jd_batch_loaded"] += len(new_ids)
+            for item in result.get("unidentified", []):
+                key = "unidentified:" + str(s["page"]["pages_processed"]) + ":" + item["observation_key"]
+                if key not in s.get("jd_reviews", {}):
+                    full_jd.record(self, key, dict(item, source_url=source_url), "incomplete", item["reason"],
+                                   code="job_identity_unverified")
         s["total_scrolls_all"] += max(0,batch["total_scrolls"] - old["total_scrolls"])
-        s["total_batches_all"] += 1
+        s["total_batches_all"] += int(not extending)
         s["total_new_all"] += len(new)
-        s.update(window=jobs, batch=batch, queue=[], processed=[], next_index=1, current_index=0,
+        s.update(window=jobs, next_index=1, current_index=0,
                  decision=None, current_jd=None, phase="build" if jobs else "evolve")
-        if not jobs:
+        if not jobs and full_jd.enabled(s):
+            full_jd.advance(self, observed_window=True)
+        elif not jobs:
             batch.update(exhausted=True, exhaust_reason=batch.get("exhaust_reason") or "当前页没有职位")
             self.end_page()
         self.save()
@@ -427,6 +475,8 @@ class Workflow:
     def build_queue(self):
         self.require("build")
         s = self.s
+        if full_jd.enabled(s):
+            return full_jd.build_queue(self)
         done = set(s["page_done_ids"])
         counts = dict.fromkeys(("PASS", "REVIEW", "REJECT"), 0)
         triggers = {}
@@ -455,6 +505,8 @@ class Workflow:
 
     def advance(self):
         s = self.s
+        if full_jd.enabled(s):
+            return full_jd.advance(self)
         done = set(s["processed"])
         i = next((n for n in range(1,len(s["queue"])+1) if n not in done), 0)
         s.update(next_index=i, phase="queue" if i else ("evolve" if s["batch"]["exhausted"] else "batch"))
@@ -472,6 +524,8 @@ class Workflow:
         return f'{s["session_id"]}/{s["page"]["pages_processed"]}/{s["batch"]["batch_num"]}/{s["next_index"]}'
 
     def skip_unverified(self, job, code, detail):
+        if full_jd.enabled(self.s):
+            return full_jd.incomplete(self, job, code, detail)
         # No verified JD or contact occurred. Keep this card's own identity in the ledger.
         self.s.update(current_jd=None, current_index=self.s["next_index"])
         decision = {"decision": "SKIP", "reason": str(detail), "automatic": True}
@@ -489,6 +543,8 @@ class Workflow:
 
     def read(self):
         self.require("queue", "judgment", "decide")
+        if full_jd.enabled(self.s):
+            return full_jd.read(self)
         s = self.s
         job = self.job()
         if s["phase"] != "queue" and not self.args.reread:
@@ -533,12 +589,16 @@ class Workflow:
         result = {"next": self.next_step(), "decision": s["decision"], "job": s["current_jd"],
                   "jd_file": str(self.cp.view_path("current_jd.json")),
                   "decision_file": str(self.cp.view_path("decision.json"))}
+        if full_jd.enabled(s):
+            result["stage"] = s["jd_batch_stage"]
         if s["phase"] == "judgment":
             result["instructions"] = decision_prompt(self.profile)
         return result
 
     def write_decision(self):
         self.require("judgment", "decide")
+        if full_jd.enabled(self.s) and self.s["jd_batch_stage"] != "review":
+            raise ValueError("本批已完成核查，发送阶段须沿用已排序的审批。")
         job = self.job()
         if self.s.get("decision") and self.s["decision"].get("automatic"):
             raise ValueError("该条已由规则或去重自动排除。")
@@ -546,6 +606,8 @@ class Workflow:
         data = read_json(Path(a.decision_file)) if a.decision_file else {"decision":a.decision, "reason":a.reason}
         if not isinstance(data,dict) or str(data.get("decision","")).upper() not in {"APPROVE","REJECT"}:
             raise ValueError("最终决策须为 APPROVE 或 REJECT。需要补读 JD 时执行 read --reread。")
+        if getattr(a, "priority", None) is not None:
+            data["priority"] = a.priority
         warnings = []
         for key in ("sub","evidence"):
             path, raw = getattr(a, key+"_file"), getattr(a, key+"_json")
@@ -569,6 +631,8 @@ class Workflow:
             raise ValueError("REJECT 须说明排除理由。")
         data.update(decision=data["decision"].upper(), jobId=job["jobId"], reason=str(data.get("reason") or ""))
         data = decision_metadata(data)
+        if full_jd.enabled(self.s):
+            validate_full_jd_decision(data, self.s["current_jd"])
         sub = data.get("sub") or {}
         required = [key for key in LABELS if key != "location" or work_city(self.profile)]
         missing = [f"sub.{key}" for key in required if not sub.get(key)] if isinstance(sub, dict) else ["sub"]
@@ -674,6 +738,13 @@ class Workflow:
         if decision.get("jobId") != job["jobId"] or s["current_jd"].get("jobId") != job["jobId"]:
             raise ValueError("决策与当前岗位不匹配。")
         jd = s["current_jd"]
+        if full_jd.enabled(s) and s["jd_batch_stage"] == "review":
+            return full_jd.review_decision(self, job, jd, decision)
+        if full_jd.enabled(s) and self.ledger.seen(job["jobId"]):
+            previous = self.ledger.get_operation(self.operation_id())
+            if previous:
+                return self.complete(previous)
+            return full_jd.skip(self, job, "duplicate", "already_recorded", "本批核查后，台账已有该岗位的沟通或待核对记录。")
         if (decision.get("automatic") and decision["decision"] == "REJECT" and not jd.get("jd_text")
                 and decision.get("reason") == "规则排除：" + job.get("rule_reason", "") and self.refresh_salary_skip(job)):
             s["phase"] = "queue"
@@ -724,7 +795,13 @@ class Workflow:
                 self.save()
             raise
         except BrowserError as exc:
+            if (full_jd.enabled(s) and not getattr(exc, "attempted", True)
+                    and exc.code in {"incomplete_jd", "stale_job", "job_identity_unverified"}):
+                return full_jd.incomplete(self, job, exc.code, exc)
             if exc.code in {"wrong_landing", "empty_list"} and not getattr(exc, "attempted", True):
+                if full_jd.enabled(s):
+                    s.update(inflight=None, phase="queue", current_jd=None, decision=None)
+                    return self.halt(exc.code, str(exc))
                 row = self.commit(job, decision, "failed", str(exc), op, halt_after=exc.code, outcome_code=exc.code)
                 return self.complete(row)
             if exc.code in {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch",
@@ -811,7 +888,8 @@ class Workflow:
             self.ledger.review_attempt(prior["operation_id"], self.args.outcome, self.args.reason)
             self.log("manual_review", jobId=prior["jobId"], outcome=self.args.outcome)
             if (prior.get("round_id") and prior["round_id"] == s.get("round_id") and
-                    s.get("phase") not in {"finished", "halted"} and self.target_state() == "target_reached"):
+                    s.get("phase") not in {"finished", "halted"} and not full_jd.reviewing(s)
+                    and self.target_state() == "target_reached"):
                 return self.halt("target_reached", "")
             return {"status": self.args.outcome, "next": self.next_step(), "report": self.report(),
                     **self.target_progress()}
@@ -873,19 +951,29 @@ class Workflow:
             return self.reconcile()
         city_hold = is_location_stop(s.get("stop_reason"), s.get("stop_detail"))
         restartable = city_hold or s.get("stop_reason") in {"profile_changed", "day_changed"}
-        if s["phase"] in {"finished", "halted"} and not restartable:
+        same_jd_batch = self._same_jd_batch()
+        resume_jd_hold = (same_jd_batch and s["phase"] == "halted"
+                          and ((s.get("stop_manual") and self.args.step == "init" and self.args.ack_risk)
+                               or (s.get("stop_reason") == "target_reached" and s["jd_batch_stage"] in {"verify_window", "review"})))
+        if s["phase"] in {"finished", "halted"} and not (restartable or resume_jd_hold):
             return {"phase":s["phase"], "code":s.get("stop_reason"), "next":self.next_step(),
                     **self.target_progress()}
         # Rebuild and confirm the queue when the effective criteria have changed.
         # Resume a matching city-stopped queue only after checking the actual page.
         if (s["phase"] == "opening" or s["date"] != now().date().isoformat() or
                 s.get("profile_hash") != digest(self.profile) or
-                (restartable and (not city_hold or s.get("halted_from") not in
+                (restartable and not same_jd_batch and (not city_hold or s.get("halted_from") not in
                  {"confirm", "batch", "build", "queue", "judgment", "decide", "evolve", "keyword"} or not s.get("tab_id")))):
             return self.init()
         limit = self.target_state()
-        if limit in {"target_reached", "daily_limit"}:
+        if limit == "daily_limit" or (limit == "target_reached" and not (
+                same_jd_batch and s["jd_batch_stage"] in {"verify_window", "review"})):
             return self.halt(limit, "本轮目标或平台当日限额已达到。")
+        if same_jd_batch:
+            if not s.get("tab_id") or self.has_legacy_tab() or not s.get("target_page"):
+                raise BrowserError("wrong_landing", "完整 JD 批次缺少可核对的原 Chrome 标签和列表来源。")
+            if self.args.ack_risk:
+                self.browser().check()
         if self.has_legacy_tab():
             expected = self.expected_url()
             driver = self.browser()
@@ -899,15 +987,15 @@ class Workflow:
             try:
                 info = self.check_current_page()
             except BrowserError as exc:
-                if (city_hold or self.city_marker) and exc.code in {"wrong_landing", "stale_page"}:
+                if not same_jd_batch and (city_hold or self.city_marker) and exc.code in {"wrong_landing", "stale_page"}:
                     # A newly selected list may have different filters. Its cards require a fresh queue.
                     return self.init(fresh_page=True)
                 raise
         self.location_rechecked()
         self.set_tab(info)
-        if city_hold:
+        if city_hold or (same_jd_batch and s["phase"] == "halted"):
             s.update(phase=s["halted_from"], stop_reason="", stop_label="", stop_detail="",
-                     stop_at="", stop_manual=False, stop_config=None, halted_from="")
+                     stop_at="", stop_manual=False, stop_config=None, halted_from="", target_met=False)
         s["profile_binding"] = dict(self.binding)
         self.save()
         return {"page": info, "next": self.next_step(), **self.target_progress()}
@@ -936,6 +1024,7 @@ class Workflow:
         check_stop_requested()
         a, s = self.args, self.s
         batch_stop_path = self.root / "batch_delivery_stop.json"
+        acknowledged_marker = None
         browser_steps = {"init", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}
         if a.step in browser_steps and not (s.get("inflight") and a.step == "resume"):
             self.load_config()
@@ -946,7 +1035,10 @@ class Workflow:
                 if is_location_stop(code, batch_stop.get("detail")):
                     self.city_marker = batch_stop
                 elif (a.step == "init" and a.ack_risk and not (code == "daily_limit" and same_day)):
-                    batch_stop_path.unlink()
+                    if full_jd.enabled(s):
+                        acknowledged_marker = batch_stop
+                    else:
+                        batch_stop_path.unlink()
                 else:
                     return {"code": code, "detail": batch_stop.get("detail", "独立批次已暂停，请先查看原页。"),
                             "next": "次日重新初始化" if code == "daily_limit" and same_day else "人工处理后 init --ack-risk"}
@@ -1035,13 +1127,17 @@ class Workflow:
             if self.has_legacy_tab() and a.step != "resume":
                 raise ValueError("请先执行 resume 在 Chrome 中重新绑定原任务的职位页。")
             limit = self.target_state()
-            if limit in {"daily_limit", "target_reached"}:
+            review_loaded = full_jd.reviewing(s) and s["jd_batch_stage"] in {"verify_window", "review"}
+            if limit == "daily_limit" or (limit == "target_reached" and not review_loaded):
                 return self.halt(limit, "累计去重成功数达到画像目标，或当日沟通已达硬顶。")
         action = getattr(self, a.step.replace("-","_"))
         try:
             if self.city_marker and a.step in {"read", "decide", "confirm", "next-batch"}:
                 self.check_current_page()
-            return action()
+            result = action()
+            if acknowledged_marker and result.get("page") and read_json(batch_stop_path) == acknowledged_marker:
+                batch_stop_path.unlink(missing_ok=True)
+            return result
         except BrowserError as exc:
             if self.driver and self.driver.tab_id is not None:
                 s = self.s

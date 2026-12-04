@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.4.2。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.5.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -33,7 +33,19 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 不带搜索词时从推荐页开始，可以保留「产品经理（广州）」等求职意向和「实习」等页面筛选。按岗位实际工作城市筛选时，填 `"location_mode": "target_city"` 和 `target_city`；关键词搜索也需限定城市时，填城市选择器对应的九位 `city_code`。工作地点不限时填 `"location_mode": "any"`，保留旧城市名或编码也可以。此模式下关键词搜索不附加城市参数，岗位地址缺失、异地或驻场本身均不会淘汰岗位。旧画像未填 `location_mode` 时，依据 `target_city` 判断；空值、「不限」和「全国」均表示地点不限。
 
-画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。程序按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
+画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。默认模式按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
+
+## 先读完整 JD，再筛选
+
+向 WorkBuddy 说「使用 boss-submit，本轮先读完整 JD，再筛选」。在技能目录可用以下命令初始化本轮模式。
+
+```powershell
+py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
+```
+
+要作为长期偏好，在画像设置 `"screening_mode": "full_jd_first"`。旧画像默认 `card_first`，也可在新一轮用 `init --screening-mode card_first` 选择卡片初筛。继续已启动的任务用 `resume`。
+
+推荐页和关键词搜索页都逐条核查本批已加载的不同岗位。卡片用于定位。WorkBuddy 读完完整正文后，以主要职责原文核对方向，按已有薪资等条件和投递优先级写下判定。身份无法核实或 JD 未读全的条目在本机单列「未完成核查」并记录原因。整批核查完成后按批准项的 `priority` 从小到大投递，同级保持核查顺序。发送前再次核对岗位、账号及去重台账。此模式使用串行入口完成核查和发送，独立批投脚本会提示回到串行流程。
 
 ## 查看进度、续跑与汇报
 

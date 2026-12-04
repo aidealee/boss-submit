@@ -1,0 +1,166 @@
+"""Two-pass batch review. Only the delivery pass may enter the ordinary contact workflow."""
+from collections import Counter
+
+from browser import BrowserError, approved_detail_matches
+from policy import approval_reject_reason, validate_decision, validate_full_jd_decision
+
+
+def enabled(state):
+    return state.get("screening_mode") == "full_jd_first"
+
+
+def reviewing(state):
+    return (enabled(state) and state.get("phase") in {"batch", "build", "queue", "judgment", "decide"}
+            and state.get("jd_batch_stage") in {"collect_more", "verify_window", "review"})
+
+
+def summary(state):
+    reviews = state.get("jd_reviews", {}).values()
+    counts = Counter(row["status"] for row in reviews)
+    return {"stage": state.get("jd_batch_stage"), "counts": dict(counts),
+            "incomplete": [row for row in reviews if row["status"] == "incomplete"],
+            "delivery_order": state.get("jd_delivery_order", [])}
+
+
+def record(flow, key, job, status, reason, *, code="", priority=None, duties=None):
+    state = flow.s
+    row = {name: job.get(name) for name in ("jobId", "title", "company", "source_url")}
+    row.update(status=status, reason=reason, code=code, priority=priority,
+               page=state["page"]["pages_processed"], batch=state["batch"]["batch_num"])
+    if duties:
+        row["duties_evidence"] = duties
+    state.setdefault("jd_reviews", {})[key] = row
+    flow.log("jd_review", **row)
+
+
+def build_queue(flow):
+    state = flow.s
+    reviews = state.setdefault("jd_reviews", {})
+    queue = state["queue"]
+    seen = {job["jobId"] for job in queue}
+    for card in state["window"]:
+        key = card["jobId"]
+        if key in seen:
+            continue
+        seen.add(key)
+        prior = reviews.get(key)
+        if prior and (prior["status"] != "incomplete" or prior["page"] == state["page"]["pages_processed"]):
+            continue
+        queue.append(dict(card, page_index=len(queue) + 1))
+    state["jd_batch_stage"] = "review"
+    advance(flow)
+    flow.save()
+    return {"total": len(queue), "stage": state["jd_batch_stage"], "next": flow.next_step()}
+
+
+def advance(flow, *, observed_window=False):
+    state = flow.s
+    queue, batch = state["queue"], state["jd_batch_reviews"]
+    if state["jd_batch_stage"] == "review":
+        for index, job in enumerate(queue, 1):
+            if job["jobId"] not in batch:
+                state.update(next_index=index, phase="queue")
+                return
+        if not state["batch"]["exhausted"] and state["jd_batch_loaded"] < flow.plan["timing"]["batch_size"]:
+            state.update(jd_batch_stage="collect_more", next_index=0, phase="batch")
+            return
+        if not observed_window:
+            # Opening a detail can also load more cards. Recheck the mounted window
+            # without scrolling before freezing this batch's priority order.
+            state.update(jd_batch_stage="verify_window", next_index=0, phase="batch")
+            return
+        approved = [i for i, job in enumerate(queue, 1) if batch[job["jobId"]]["status"] == "approved"]
+        state["jd_delivery_order"] = sorted(approved, key=lambda i: batch[queue[i-1]["jobId"]]["decision"]["priority"])
+        state["jd_batch_stage"] = "delivery"
+    done = set(state["processed"])
+    for index in state["jd_delivery_order"]:
+        if index not in done:
+            state.update(next_index=index, phase="queue")
+            return
+    state.update(jd_batch_stage="done", next_index=0, phase="evolve" if state["batch"]["exhausted"] else "batch")
+    if state["phase"] == "evolve":
+        flow.end_page()
+
+
+def skip(flow, job, status, code, detail):
+    state = flow.s
+    key = job["jobId"]
+    record(flow, key, job, status, str(detail), code=code)
+    state["jd_batch_reviews"][key] = {"status": status}
+    if state["next_index"] not in state["processed"]:
+        state["processed"].append(state["next_index"])
+    state.update(inflight=None, decision=None, current_jd=None)
+    advance(flow)
+    flow.save()
+    return {"status":status, "label":"未完成核查" if status == "incomplete" else "重复岗位", "jobId":key, "code_detail":code,
+            "detail":str(detail), "next":flow.next_step()}
+
+
+def incomplete(flow, job, code, detail):
+    return skip(flow, job, "incomplete", code, detail)
+
+
+def read(flow):
+    state, job = flow.s, flow.job()
+    if state["phase"] != "queue" and not flow.args.reread:
+        return flow.read_output()
+    delivery = state["jd_batch_stage"] == "delivery"
+    if delivery:
+        previous = flow.ledger.get_operation(flow.operation_id())
+        if previous:
+            return flow.complete(previous)
+    try:
+        jd = flow.browser().read_complete(job)
+    except BrowserError as exc:
+        if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
+            return incomplete(flow, job, exc.code, exc)
+        # A global page/account/bridge stop keeps this entry pending for a safe retry.
+        record(flow, job["jobId"], job, "incomplete", str(exc), code=exc.code)
+        flow.save()
+        raise
+    current = {**job, **jd, "index":state["next_index"], "surface_info":job}
+    current["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
+    if delivery:
+        review = state["jd_batch_reviews"][job["jobId"]]
+        prior = review["jd"]
+        if (not approved_detail_matches(prior, current)
+                or any(prior.get(k) != current.get(k) for k in ("salary", "city", "location", "stage", "scale"))):
+            return incomplete(flow, job, "changed_jd", "发送前核对发现岗位、来源、正文或审核条件已变更，原审批已失效。")
+        decision = review["decision"]
+    else:
+        decision = None
+    state.update(current_jd=current, current_index=state["next_index"], decision=decision,
+                 phase="decide" if delivery else "judgment")
+    flow.save()
+    return flow.read_output()
+
+
+def review_decision(flow, job, jd, decision):
+    state = flow.s
+    validate_full_jd_decision(decision, jd)
+    gate = validate_decision(decision, jd["jd_text"], profile=flow.profile, job=jd)
+    flow.audit(decision, gate)
+    reason = decision["reason"]
+    if flow.ledger.seen(job["jobId"]):
+        status, reason = "duplicate", "已读完 JD 并核查职责，历史台账已有沟通、待核对或终止记录。"
+    else:
+        if decision["decision"] == "APPROVE":
+            blocked = ("取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
+                       if gate.get("forced_decision") == "REJECT" else
+                       approval_reject_reason(job, flow.profile, jd, decision))
+            if blocked:
+                reason = blocked
+                decision.update(decision="REJECT", reason=reason, automatic=True)
+        status = "approved" if decision["decision"] == "APPROVE" else "rejected"
+    review = {"status": status}
+    if status == "approved":
+        review.update(jd=jd, decision=decision)
+    elif status == "rejected":
+        flow.commit(job, decision, "rejected", reason, flow.operation_id())
+    record(flow, job["jobId"], job, status, reason, priority=decision.get("priority"),
+           duties=decision["sub"]["function"]["evidence"])
+    state["jd_batch_reviews"][job["jobId"]] = review
+    state.update(current_jd=None, decision=None)
+    advance(flow)
+    flow.save()
+    return {"status":status, "stage":state["jd_batch_stage"], "next":flow.next_step(), **flow.target_progress()}

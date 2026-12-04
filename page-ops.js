@@ -78,9 +78,11 @@
     const props = el?.__vue__?.$props ?? el?.__vueParentComponent?.props ?? {};
     return props.data || props.job || props.jobInfo || props.item || el?.__vue__?.$data?.jobInfo || {};
   };
+  const unidentified = [];
   const jobCards = () => {
     const records = [];
     const byId = new Map();
+    const unknownRows = new Set();
     for (const el of all(s.cards)) {
       if (!visible(el)) continue;
       const links = el.matches(s.card_link) ? [el, ...all(s.card_link,el)] : all(s.card_link, el);
@@ -89,15 +91,27 @@
       const ids = new Set([model.encryptJobId, el.dataset.encryptJobId, el.dataset.jobId,
         viewModel(row).encryptJobId, row.dataset.encryptJobId, row.dataset.jobId,
         ...links.map(a => cardId(a.href))].filter(Boolean).map(String));
-      // A list wrapper can enclose many cards; never use it as a job.
-      if (ids.size !== 1) continue;
+      // Report an observable job row without inventing an ID for a wrapper or ad.
+      const noteUnknown = reason => {
+        if (!job.fullJdFirst || !["cards","inspect"].includes(op) || unknownRows.has(row) || row.querySelector(s.cards)) return;
+        const title = plain(model.jobName) || text(first(s.card_title,row));
+        if (!title && !ids.size && !links.length) return;
+        unknownRows.add(row);
+        unidentified.push({title, company:plain(model.brandName) || text(first(s.card_company,row)),
+          salary:decode(model.salaryDesc || text(first(s.card_salary,row))), observed_ids:[...ids].sort(),
+          source_url:source, reason});
+      };
+      if (ids.size !== 1) {
+        noteUnknown(ids.size ? "卡片的岗位编号相互冲突" : "卡片没有可核实的岗位编号");
+        continue;
+      }
       const [id] = ids;
       const link = links.find(a => cardId(a.href) === id);
       // If nested containers represent exactly the same job, choose its own row.
       const wrappers = byId.get(id) || [];
       if (wrappers.some(other=>other.contains(el) || el.contains(other))) continue;
       const title = plain(model.jobName) || text(first(s.card_title, row)) || text(link).split("\n")[0];
-      if (!title) continue;
+      if (!title) { noteUnknown("卡片没有可核实的岗位名称"); continue; }
       const locationText = text(first(s.card_city, row));
       const tags = values(s.card_tags, row);
       const salary = decode(model.salaryDesc || text(first(s.card_salary, row)));
@@ -125,23 +139,39 @@
     return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
   }
   if (op === "inspect") {
+    const identified = jobCards().length;
     return {url:pageKey(url,false),target_url:source,title:document.title,city,city_code:new URL(url).searchParams.get("city")||"",user:account,
-      rows:jobCards().length,empty:Boolean(first(s.empty) || word(body, w.empty)),remaining,used:num,
+      rows:identified + unidentified.length,...(job.fullJdFirst ? {identified_rows:identified,unidentified_rows:unidentified.length} : {}),
+      empty:Boolean(first(s.empty) || word(body, w.empty)),remaining,used:num,
       diagnostic:body.length < 200 ? body : ""};
   }
   const cards = jobCards();
-  if (op === "cards") return {jobs:cards.map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
-    empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
-  if (op === "scroll" || op === "restore_list") {
-    const row = cards.at(-1)?.el;
-    if (!row) return failure("selector_broken", "列表中没有可用于加载下一批的卡片");
-    let scrollRoot = row.parentElement;
-    while (scrollRoot && scrollRoot !== document.body && !(/(auto|scroll)/.test(getComputedStyle(scrollRoot).overflowY) && scrollRoot.scrollHeight > scrollRoot.clientHeight)) {
-      scrollRoot = scrollRoot.parentElement;
+  const listScrollRoot = row => {
+    let root = row?.parentElement;
+    while (root && root !== document.body && !(/(auto|scroll)/.test(getComputedStyle(root).overflowY) && root.scrollHeight > root.clientHeight)) {
+      root = root.parentElement;
     }
-    if (!scrollRoot || scrollRoot===document.body) scrollRoot=document.scrollingElement;
+    return (!root || root === document.body) ? document.scrollingElement : root;
+  };
+  if (op === "cards") {
+    const result = {jobs:cards.map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
+      empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
+    if (job.fullJdFirst) {
+      const root = listScrollRoot(cards.at(-1)?.el || first(s.cards));
+      Object.assign(result, {unidentified, account_name:account, source_url:source, position:root.scrollTop,
+        at_end:root.scrollTop + root.clientHeight >= root.scrollHeight - 1});
+    }
+    return result;
+  }
+  if (op === "scroll" || op === "restore_list") {
+    const row = cards.at(-1)?.el || (job.fullJdFirst && first(s.cards));
+    if (!row && !(job.fullJdFirst && op === "restore_list")) {
+      return failure("selector_broken", "列表中没有可用于加载下一批的卡片");
+    }
+    const scrollRoot = listScrollRoot(row);
     const position = scrollRoot.scrollTop;
     if (op==="restore_list") scrollRoot.scrollTop=job.position;
+    else if (job.fullJdFirst) scrollRoot.scrollTop += Math.max(1, Math.floor(scrollRoot.clientHeight * 0.85));
     else {
       row.scrollIntoView({block:"end",behavior:"instant"});
       scrollRoot.scrollTop = scrollRoot.scrollHeight;
@@ -203,7 +233,26 @@
     target.info.degree,target.info.experience,target.info.location,...target.info.tags].filter(Boolean));
   const content = (heading < 0 ? lines : lines.slice(heading+1)).filter(line=>!controls.has(line));
   const fallback = content.some(line=>!metadata.has(line)) ? content.join("\n") : "";
-  const jd = text(desc) || fallback;
+  let jd = text(desc) || fallback;
+  let descriptionNodes = [];
+  if (panel && job.fullJdFirst) {
+    const candidates = all(s.body,panel).filter(visible);
+    descriptionNodes = candidates.filter(node=>!candidates.some(parent=>parent!==node && parent.contains(node)));
+    const beforeFooter = values => {
+      const lastHeading = values.findLastIndex(line=>w.jd_headings.includes(line.trim().replace(/[：:]$/,"")));
+      const end = values.findIndex((line,i)=>i > lastHeading && /^(?:公司介绍|公司信息|工商信息|工作地址|相似职位|推荐职位)[：:]?$/.test(line.trim()));
+      return end < 0 ? values : values.slice(0,end);
+    };
+    const bodyText = beforeFooter(descriptionNodes.map(text).filter(Boolean).join("\n").split("\n")).join("\n");
+    if (heading >= 0) {
+      const section = beforeFooter(content);
+      jd = section.some(line=>!metadata.has(line) && !w.jd_headings.includes(line.replace(/[：:]$/,""))) ? section.join("\n") : "";
+      // Preserve role declarations preceding a heading inside the actual description.
+      if (jd && bodyText.includes(jd)) jd = bodyText;
+    } else {
+      jd = bodyText;
+    }
+  }
   if (op === "locate" || op === "select") {
     const baseline = {title:panelTitle || "",body:jd || ""};
     if (dialogs.length) return failure("selector_broken", "当前有对话框遮挡岗位卡片，需先确认其内容");
@@ -276,8 +325,19 @@
     if (el) el.click();
     return {clicked:Boolean(el), dialog:dialogs.length};
   }
-  if (!verified) return Object.assign(reply,{ready:false});
+  if (!verified) {
+    if (job.fullJdFirst && op === "detail") reply.jd_section_found = Boolean(jd);
+    return Object.assign(reply,{ready:false});
+  }
   const expandControl = () => all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
+  const clippedDescription = () => (descriptionNodes.length ? descriptionNodes : [panel]).some(el=>{
+    for (let node = el; node; node = node.parentElement) {
+      const overflow = getComputedStyle(node).overflowY;
+      if (/hidden|clip/.test(overflow) && node.scrollHeight > node.clientHeight + 1) return true;
+      if (node === panel || /(auto|scroll)/.test(overflow)) break;
+    }
+    return false;
+  });
   if (op==="expand") {
     const more = expandControl();
     if (more) more.click();
@@ -287,7 +347,12 @@
     const fields = values(s.panel_tags,panel);
     const boss = first(s.panel_boss,panel);
     const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
-    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(panelText),account_name:account,
+    const completeness = {};
+    if (job.fullJdFirst) {
+      completeness.jd_section_found = Boolean(jd);
+      completeness.jd_clipped = clippedDescription();
+    }
+    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(panelText),account_name:account,...completeness,
       salary:rawSalary,salary_decrypted:decode(rawSalary),city:text(first(s.panel_city,panel)) || target.info.city,
       company:panelCompany || target.info.company,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
       degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
@@ -296,6 +361,9 @@
   }
   if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
   if (op==="begin") {
+    if (job.fullJdFirst && (expandControl() || clippedDescription())) {
+      return failure("incomplete_jd","沟通前岗位描述已折叠或正文不能读全");
+    }
     if (!button && (duplicateTitle || outsideIds.size)) {
       return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
     }

@@ -1,5 +1,6 @@
 """Google Chrome Kimi WebBridge client for the local BOSS page instructions."""
 
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,10 @@ class BrowserError(RuntimeError):
         self.detail = detail
 
 
+class MissingCardError(BrowserError):
+    """The original ID is absent in this window; restoring its original position may locate it."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -47,6 +52,19 @@ def display_name_key(value):
     if not isinstance(value, str):
         return value
     return re.sub(r"(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])", "", " ".join(value.split()))
+
+
+def approved_detail_matches(prior, current):
+    for field in ("jobId", "account_name", "source_url", "source_tab_id", "jd_text", "company", "job_title"):
+        expected = prior.get(field)
+        if not expected:
+            continue
+        actual = current.get(field)
+        if field in ("job_title", "company"):
+            expected, actual = display_name_key(expected), display_name_key(actual)
+        if expected != actual:
+            return False
+    return True
 
 
 def search_url(plan, profile, keyword):
@@ -162,6 +180,7 @@ class Browser:
         self.tab_id = tab_id
         self.borrowed_tab = None
         self.expected_user = ""
+        self.include_unidentified = False
         self.wait_for_confirmation = False
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
@@ -354,6 +373,8 @@ class Browser:
         if name not in self.plan["operations"] or self.tab_id is None:
             raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
         parameters = dict(arg or {})
+        if name == "inspect" and self.include_unidentified:
+            parameters["fullJdFirst"] = True
         if self.expected_url:
             parameters["expectedUrl"] = self.expected_url
         if self.expected_user:
@@ -557,6 +578,7 @@ class Browser:
         return page
 
     def open(self, profile, keyword=None, *, prefer_current=True):
+        self.include_unidentified = profile.get("screening_mode") == "full_jd_first"
         urls = self.plan["urls"]
         url = urls["recommend"] if keyword is None else search_url(self.plan, profile, keyword)
         prefer_recommendation = keyword is None and prefer_current
@@ -670,8 +692,8 @@ class Browser:
         same_id = [row for row in rows if job.get("jobId") and str(row["jobId"]) == str(job["jobId"])]
         if not same_id:
             if job.get("title") and any(display_name_key(row["title"]) == display_name_key(job["title"]) for row in rows):
-                raise BrowserError("job_identity_unverified","原岗位 ID 已离开列表，当前同名卡片不能替代原岗位")
-            raise BrowserError("stale_job","原岗位 ID 已离开当前列表")
+                raise MissingCardError("job_identity_unverified","原岗位 ID 已离开列表，当前同名卡片不能替代原岗位")
+            raise MissingCardError("stale_job","原岗位 ID 已离开当前列表")
         if len({(display_name_key(row.get("title")), display_name_key(row.get("company"))) for row in same_id}) > 1:
             raise BrowserError("job_identity_unverified","同一岗位 ID 在当前列表对应多条相互冲突的卡片")
         match = next((r for r in same_id if r["page_order"]==job.get("page_order")),same_id[0])
@@ -681,7 +703,93 @@ class Browser:
             raise BrowserError("job_identity_unverified","该 ID 的职位或公司与登记的卡片不一致")
         return {**job, **match, "page_index":match["page_order"]+1}
 
-    def collect(self, seen_ids, batch_state):
+    def _check_bound_account(self, actual):
+        if not actual or not self.expected_user:
+            raise BrowserError("auth_fail", "缺少已绑定的登录账号，无法核实当前职位页")
+        if actual != self.expected_user:
+            raise BrowserError("account_mismatch", "当前职位页账号与本轮已绑定账号不一致")
+
+    def _collect_review_window(self, seen_ids, batch_state, *, loaded_only=False):
+        """Return every distinct newly visible job before scrolling can recycle its card."""
+        self._owned_tab()
+        seen = set(map(str, seen_ids))
+        state = dict(batch_state)
+        known_unknowns = set(state.get("unidentified_keys", []))
+        unidentified = []
+        total = int(state.get("total_scrolls", 0))
+        timing = self.timing
+        last_window = None
+        stable = 0
+        empty_reads = 0
+        frontier = state.get("review_position")
+        while True:
+            obs = self._op("cards", {"fullJdFirst": True})
+            self._check_bound_account(obs.get("account_name"))
+            source = self._page_key(obs.get("source_url"))
+            if not source or source != self._page_key(self.expected_url):
+                raise BrowserError("wrong_landing", "采集窗口与本轮绑定的职位列表不一致")
+            pending = {}
+            for card in obs["jobs"]:
+                key = str(card["jobId"])
+                if key not in seen and key not in pending:
+                    pending[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
+            # These keys identify repeated observations only; they are never used to select or contact jobs.
+            occurrences = {}
+            for item in obs.get("unidentified", []):
+                fingerprint = hashlib.sha256(json.dumps(item, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+                ordinal = occurrences.get(fingerprint, 0)
+                occurrences[fingerprint] = ordinal + 1
+                key = f"{fingerprint}:{ordinal}"
+                if key not in known_unknowns:
+                    known_unknowns.add(key)
+                    unidentified.append(dict(item, observation_key=key, source_tab_id=self.tab_id))
+            if loaded_only:
+                break
+            window = (obs["position"], tuple(str(row["jobId"]) for row in obs["jobs"]))
+            # Opening a recycled card for final review can move the list backwards.
+            # Review anything new there first, then continue from the saved collection cursor.
+            if frontier is not None and obs["position"] != frontier:
+                if pending:
+                    reason = ""
+                    break
+                self._op("restore_list", {"fullJdFirst": True, "source_url": source, "position": frontier})
+                time.sleep(timing["render_wait_seconds"])
+                frontier = None
+                continue
+            frontier = None
+            state["review_position"] = obs["position"]
+            stable = stable + 1 if window == last_window else 0
+            last_window = window
+            reason = ("页面明确显示无结果" if obs.get("empty") and not obs["jobs"] and not obs.get("unidentified") else
+                      obs.get("end") if obs.get("end") and obs.get("at_end") else
+                      "达到单页滚动上限" if total >= timing["max_total_scrolls"] else
+                      "连续滚动没有新增" if stable >= timing["stable_threshold"] else "")
+            if pending or reason:
+                break
+            if not obs["jobs"] and not obs.get("unidentified"):
+                empty_reads += 1
+                if empty_reads >= timing["landing_checks"]:
+                    raise BrowserError("empty_list", "当前列表连续读取均无岗位卡或无结果提示")
+                time.sleep(timing["landing_poll_seconds"])
+                continue
+            empty_reads = 0
+            self._op("scroll", {"fullJdFirst": True})
+            total += 1
+            time.sleep(timing["scroll_wait_seconds"])
+        if not loaded_only:
+            state.update(total_scrolls=total, stable=stable, sample_count=len(obs["jobs"]),
+                         exhausted=bool(reason), exhaust_reason=reason or "")
+        state.update(remaining=obs.get("remaining"), used=obs.get("used"), unidentified_keys=sorted(known_unknowns))
+        if obs.get("virtual"):
+            state["virtualized"] = True
+        jobs = list(pending.values())
+        return {"jobs": jobs, "new_jobs": jobs, "unidentified": unidentified, "state": state}
+
+    def collect(self, seen_ids, batch_state, *, full_jd_first=False, loaded_only=False):
+        if full_jd_first:
+            return self._collect_review_window(seen_ids, batch_state, loaded_only=loaded_only)
+        if loaded_only:
+            raise ValueError("仅完整 JD 模式支持对已加载窗口的只读复核")
         self._verified_page(require_cards=True,allow_empty=True)
         t = self.timing
         seen = set(map(str, seen_ids))
@@ -762,6 +870,8 @@ class Browser:
             if time.monotonic()>=deadline:
                 if detail.get("identity_unverified"):
                     raise BrowserError("job_identity_unverified","现有面板证据无法在同名或相互冲突的卡片之间确认当前岗位")
+                if job.get("fullJdFirst"):
+                    raise BrowserError("incomplete_jd", "未能在已核验的岗位面板中读取完整展开的 JD")
                 raise BrowserError("selector_broken","卡片仍在当前列表，但其右侧详情超时或未能唯一核验；已保留列表现场")
             time.sleep(self.timing["panel_poll_seconds"])
 
@@ -782,6 +892,41 @@ class Browser:
             time.sleep(self.timing["panel_poll_seconds"])
             detail = self._wait_detail(dict(job,before=before), expanded=True)
         return dict(detail, source_tab_id=self.tab_id)
+
+    def read_complete(self, job):
+        """Re-locate this ID in its original list, open it and require an identified, fully expanded JD."""
+        source = self._page_key(job.get("source_url"))
+        if (not source or source != self._page_key(self.expected_url) or
+                job.get("source_tab_id") != self.tab_id):
+            raise BrowserError("wrong_landing", "待读岗位与本轮已绑定的来源列表或标签不一致")
+        try:
+            try:
+                aligned = self.align_card(job)
+            except MissingCardError:
+                if job.get("source_position") is None:
+                    raise
+                self._op("restore_list", {"fullJdFirst": True, "position": job["source_position"], "source_url": source})
+                time.sleep(self.timing["render_wait_seconds"])
+                aligned = self.align_card(job)
+            detail = self.read(dict(aligned, fullJdFirst=True))
+        except BrowserError as exc:
+            if exc.code != "empty_list":
+                raise
+            page = self._verified_page()
+            self._check_bound_account(page.get("user"))
+            if page.get("tabId") != job["source_tab_id"] or self._page_key(page.get("target_url")) != source:
+                raise BrowserError("wrong_landing", "岗位列表清空后无法核实原标签和来源") from exc
+            raise BrowserError("incomplete_jd", "已复核原标签、来源和账号，但列表已无可核实的岗位卡") from exc
+        self._check_bound_account(detail.get("account_name"))
+        if self._page_key(detail.get("source_url")) != source or detail.get("source_tab_id") != self.tab_id:
+            raise BrowserError("wrong_landing", "本次读取返回了不同来源的职位详情")
+        if detail.get("jobId") != job.get("jobId") or not detail.get("identity_basis"):
+            raise BrowserError("job_identity_unverified", "岗位 ID 与详情面板缺少一致的绑定证据")
+        if (detail.get("ready") is not True or detail.get("has_more") is not False or
+                detail.get("jd_section_found") is not True or detail.get("jd_clipped") is not False or
+                not str(detail.get("jd_text") or "").strip() or not str(detail.get("full_text") or "").strip()):
+            raise BrowserError("incomplete_jd", "未读到已展开、可定位至岗位描述区的完整 JD 正文")
+        return detail
 
     def read_sample(self, profile, keyword=None):
         """Verify one visible card through the normal JD reader in an isolated session."""
@@ -833,7 +978,14 @@ class Browser:
         if jd.get("source_url") and self.expected_url and self._page_key(jd["source_url"]) != self._page_key(self.expected_url):
             raise BrowserError("wrong_landing","当前页面与作出决策时记录的职位列表不同")
         arg = dict(job,expectedJD=jd["jd_text"],expectedUser=jd.get("account_name",""))
+        if "jd_section_found" in jd:
+            arg["fullJdFirst"] = True
         latest = self._op("detail", arg)
+        if arg.get("fullJdFirst") and latest.get("ready"):
+            self._check_bound_account(latest.get("account_name"))
+        if arg.get("fullJdFirst") and (latest.get("jd_section_found") is not True or
+                latest.get("jd_clipped") is not False or latest.get("has_more") is not False):
+            raise BrowserError("incomplete_jd", "沟通前岗位描述已无法核实为完整展开的正文")
         if not latest.get("ready") or latest["jd_text"]!=jd["jd_text"]:
             raise BrowserError("stale_job","决策后页面或岗位详情已变化，不能递交")
         start = self._op("inspect_delivery",arg)

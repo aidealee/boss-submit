@@ -31,11 +31,13 @@ def parser():
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
+    p.add_argument("--screening-mode", choices=("card_first", "full_jd_first"), help="init 时指定本轮先筛卡片或整批先核查完整 JD。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
     p.add_argument("--daemon-url", help="已连接 Chrome 的 Kimi 本地桥接地址。")
-    p.add_argument("--index", type=int, help="read/decide 的岗位序号；build-queue 时取前 N 个，0 表示全部。")
+    p.add_argument("--index", type=int, help="read/decide 的岗位序号。仅默认模式支持 build-queue 取前 N 个。")
     p.add_argument("--decision", choices=("APPROVE","REJECT"))
+    p.add_argument("--priority", type=int, help="完整 JD 核查通过岗位的投递优先级，正整数，1 最先。")
     p.add_argument("--reread", action="store_true", help="在当前岗位重新读取完整 JD 以补充判断依据。")
     p.add_argument("--decision-file", help="WorkBuddy 对当前岗位的完整 JSON 决策。")
     p.add_argument("--reason", default="", help="判定、人工核对或结束的具体理由。")
@@ -64,6 +66,10 @@ def main():
     flow = None
     try:
         directory = work_dir(args.work_dir)
+        if args.screening_mode is not None and args.step != "init":
+            raise ValueError("--screening-mode 用于 init；后续步骤沿用本轮的筛选模式。")
+        if args.priority is not None and (args.step != "write-decision" or args.priority < 1):
+            raise ValueError("--priority 用于 write-decision，需要一个正整数。")
         if args.additional is not None and (args.step != "init" or args.additional <= 0):
             raise ValueError("--additional 只用于 init，需要一个正整数。")
         if args.ack_risk and args.step != "init":

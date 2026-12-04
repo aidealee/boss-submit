@@ -5,6 +5,7 @@
   "experience": "",
   "domain_description": "",
   "location_mode": "target_city",
+  "screening_mode": "card_first",
   "target_city": "北京",
   "city_code": "101010100",
   "min_salary_k": 0,
