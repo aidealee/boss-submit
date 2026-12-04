@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.6.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
+**boss-submit 1.6.1** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 

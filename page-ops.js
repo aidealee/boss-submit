@@ -140,7 +140,69 @@
   }
   // Resolve a filter by its group and exact accessible label. Job cards and
   // arbitrary links elsewhere on a list cannot act as filter controls.
+  const filterContext = () => {
+    const roots = all(s.condition_root).filter(visible), inputs = all(s.search_keyword_input).filter(visible);
+    const query = new URL(url).searchParams.getAll("query");
+    if (roots.length !== 1 || inputs.length !== 1 || query.length !== 1 || !query[0] || inputs[0].value !== query[0]) return null;
+    const labels = all(s.condition_city, roots[0]).filter(visible);
+    const city_code = plain(roots[0].__vue__?.$data?.formData?.city);
+    const city_name = labels.length === 1 ? text(labels[0]) : "";
+    return city_name && /^[0-9]+$/.test(city_code) ? {city_code,city_name,keyword:query[0]} : null;
+  };
+  const conditionControl = (spec, requirements) => {
+    const label = value => plain(value).normalize("NFKC").replace(/\s+/gu," ").replace(/:$/,"").trim();
+    const groups = all(s.condition_group).filter(group => {
+      if (!visible(group) || group.closest(s.cards) || group.closest(s.panels)) return false;
+      const trigger = first(s.condition_trigger, group);
+      return trigger && label(text(first(s.condition_label, trigger))) === label(spec.group);
+    });
+    if (!groups.length) return null;
+    if (groups.length !== 1) return {state:"ambiguous"};
+    const group = groups[0], trigger = first(s.condition_trigger, group);
+    const options = all(s.condition_option, group);
+    const name = el => label(el.textContent);
+    const matches = options.filter(el => name(el) === label(spec.value));
+    if (matches.length > 1) return {state:"ambiguous"};
+    const option = matches[0];
+    const key = option?.getAttribute("ka")?.match(/^sel-job-rec-([A-Za-z_][A-Za-z0-9_]*)-[^-]+$/)?.[1] || "";
+    if (option && option.matches(s.condition_selected) && (group.matches(s.condition_applied) || visible(option))) {
+      const requested = requirements.filter(item => label(item.group) === label(spec.group)).map(item => label(item.value));
+      if (options.some(el => el.matches(s.condition_selected) && !requested.includes(name(el)))) return {state:"extra_selected",key};
+      return {state:"selected",key};
+    }
+    if (option && visible(option) && option.getAttribute("aria-disabled") !== "true" && !option.disabled)
+      return {state:"available",key,button:option};
+    if (!options.some(visible)) {
+      // BOSS exposes this menu with CSS :hover. Only return a pointer target
+      // when a card-independent selector identifies this exact group header.
+      const marker = option?.getAttribute("ka") || "";
+      if (/^[\w.-]+$/.test(marker)) {
+        const pointer = s.condition_group + ':has(' + s.condition_option + '[ka="' + marker + '"]) > ' + s.condition_trigger;
+        const targets = all(pointer);
+        if (targets.length === 1 && targets[0] === trigger) return {state:"closed",key,button:trigger,pointer};
+      }
+      return {state:"closed",key,button:trigger};
+    }
+    return {state:"missing",key};
+  };
   const filterControl = (spec, requirements) => {
+    if (w.intent_groups.includes(plain(spec.group)) && path.replace(/\/$/,"") === new URL(plan.urls.recommend).pathname) {
+      const groups = all(s.intent_group).filter(el=>visible(el) && !el.closest(s.cards) && !el.closest(s.panels));
+      if (groups.length > 1) return {state:"ambiguous"};
+      if (groups.length === 1) {
+        const group = groups[0];
+        const clean = value=>plain(value).normalize("NFKC").replace(/\s*([()])\s*/g,"$1").replace(/\s+/g," ");
+        const options = all(s.intent_option,group).filter(visible);
+        const matches = options.filter(el=>clean(text(first(s.intent_label,el)))===clean(spec.value));
+        if (matches.length !== 1) return {state:matches.length ? "ambiguous" : "missing"};
+        const selected = [...options, ...all(s.intent_synthesis,group).filter(visible)].filter(el=>el.matches(".active"));
+        if (selected.length > 1) return {state:"ambiguous"};
+        if (selected[0]===matches[0]) return {state:"selected"};
+        return {state:"available", button:matches[0], intent:true};
+      }
+    }
+    const condition = conditionControl(spec, requirements);
+    if (condition) return condition;
     const norm = str => plain(str).replace(/\s+/gu," ").replace(/[：:]$/,"").trim();
     const attr = (el,key) => el.getAttribute(key) || "";
     const labelled = el => [attr(el,"aria-label"),attr(el,"title"),el.labels && [...el.labels].map(text).join(" "),
@@ -227,15 +289,24 @@
       return failure("page_filter_unverified","当前页面未能确认本轮已绑定的筛选状态");
     }
     if (op==="filter_state") return {url:pageKey(url,false),target_url:source,user:account,
+      filter_context:filterContext(),
       city_code:new URL(url).searchParams.get("city")||"", states:checks.map(({state,key})=>({state,key}))};
     if (op==="filter_choose") {
       if (!account || account!==job.expectedUser) return failure("account_mismatch","操作筛选前未能确认本轮登录账号");
       const ctrl=checks[job.index];
       if (!ctrl || !ctrl.button || ctrl.state!==job.action) return {acted:false};
+      if (job.filterContext) {
+        const current = filterContext();
+        if (!current || ["city_code","city_name","keyword"].some(key => current[key] !== job.filterContext[key]))
+          return failure("wrong_landing","点击筛选前，当前城市或搜索框的关键词已改变");
+      }
       if (dialogs.some(dialog=>!dialog.contains(ctrl.button))) return failure("page_filter_unverified","筛选界面被对话框遮挡，请核实后恢复");
+      if (job.action === "closed" && ctrl.pointer) return {acted:false, pointer:ctrl.pointer};
       const el=ctrl.button;
-      if (el.closest("a[href]")) {
-        const dest=new URL(el.closest("a[href]").getAttribute("href"),url);
+      const link = el.closest("a[href]");
+      const inertIntent = ctrl.intent && link===el && /^javascript:\s*;?\s*$/i.test(link.getAttribute("href"));
+      if (link && !inertIntent) {
+        const dest=new URL(link.getAttribute("href"),url);
         if (dest.origin!==location.origin || !plan.urls.paths.includes(dest.pathname.replace(/\/$/,"")) ||
             dest.searchParams.get("query")!==new URL(url).searchParams.get("query")) {
           return failure("wrong_landing","筛选链接会离开当前职位入口或关键词");

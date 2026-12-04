@@ -26,7 +26,7 @@ CHROME_KIND_JS = r"""(() => {
   if (brands.includes("Google Chrome")) return "chrome";
   return brands.length ? "other" : "unbranded";
 })()"""
-COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot",
+COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot", "mouse_click",
             "close_tab", "finish_browser_work", "mark_tab"}
 OPERATIONS = set("inspect filter_state filter_choose cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
 
@@ -583,18 +583,20 @@ class Browser:
         page["city_verified"] = bool(code and current == code)
         return page
 
-    def _filter_checkpoint(self, base, filters):
+    def _filter_checkpoint(self, base, filters, city_transition=None):
         marker = {"tabId": self.tab_id, "borrowed": self.borrowed_tab == self.tab_id, "base_url": base,
                   "applied_filters": [dict(item) for item in filters]}
         if self.expected_user:
             marker["account_name"] = self.expected_user
+        if city_transition:
+            marker["city_transition"] = dict(city_transition)
         if self.pending_filter_page != marker:
             self.pending_filter_page = marker
             callback = getattr(self, "on_filter_pending", None)
             if callback:
                 callback(marker)
 
-    def _filter_route(self, actual, base, keyword):
+    def _filter_route(self, actual, base, keyword, *, explicit_city=None):
         canonical = self._page_key(actual)
         if not canonical or not base:
             raise BrowserError("wrong_landing", "无法核实筛选中的职位列表地址")
@@ -602,12 +604,15 @@ class Browser:
         params = parse_qs(parts.query, keep_blank_values=True)
         original = urlsplit(base)
         previous = parse_qs(original.query, keep_blank_values=True)
+        city_added = (keyword is not None and explicit_city and "city" not in previous
+                      and params.get("city") == [explicit_city])
         if (parts.path != original.path or params.get("query") != previous.get("query")
                 or (keyword is not None and params.get("query") != [keyword])
                 or (keyword is None and urlsplit(actual).path.rstrip("/") != urlsplit(self.plan["urls"]["recommend"]).path)
-                or params.get("city") != previous.get("city")):
+                or (params.get("city") != previous.get("city") and not city_added)):
             raise BrowserError("wrong_landing", "筛选操作中的页面类型、关键词或城市与本轮入口不符")
-        return {key for key in set(params) | set(previous) if params.get(key) != previous.get(key)}
+        return {key for key in set(params) | set(previous) if params.get(key) != previous.get(key)
+                and not (key == "city" and city_added)}
 
     def restore_filters(self, profile, keyword, page_filters, *, source_url=None):
         """Configure the registered tab under a scoped URL allowance, then pin its final URL."""
@@ -617,7 +622,12 @@ class Browser:
         filters = [dict(item) for item in page_filters]
         self._owned_tab()
         self.page_filters = []
-        self._filter_checkpoint(base, filters)
+        saved = self.pending_filter_page or {}
+        transition = None
+        if (saved.get("tabId") == self.tab_id and saved.get("base_url") == base and self.expected_user
+                and saved.get("account_name") == self.expected_user and saved.get("applied_filters") == filters):
+            transition = saved.get("city_transition")
+        self._filter_checkpoint(base, filters, transition)
         reserved = {"query", "city", *(key.casefold() for key in self.plan["urls"]["tracking_query_keys"])}
 
         def allowed_key(key):
@@ -631,7 +641,6 @@ class Browser:
         stable_url = None
         while True:
             page = self._op("filter_state", {"filters": filters, "filterBase": base})
-            changed = self._filter_route(page["url"], base, keyword)
             if not page.get("user"):
                 if time.monotonic() >= deadline:
                     raise BrowserError("auth_fail", "筛选页缺少可核实的登录账号")
@@ -641,6 +650,26 @@ class Browser:
             states = page["states"]
             if len(states) != len(filters):
                 raise BrowserError("page_filter_unverified", "筛选控件回报不完整")
+            context = page.get("filter_context") or {}
+            city_witness = (bool(keyword) and context.get("keyword") == keyword and bool(context.get("city_name"))
+                            and re.fullmatch(r"[0-9]+", str(context.get("city_code") or "")))
+            explicit_city = None
+            live_params = parse_qs(urlsplit(page["url"]).query, keep_blank_values=True)
+            if isinstance(transition, dict) and transition.get("observed") and "city" not in live_params:
+                raise BrowserError("wrong_landing", "已核实的搜索城市从筛选网址消失")
+            if "city" in live_params and city_witness and isinstance(transition, dict) and transition.get("acted") is True:
+                index = transition.get("index")
+                if (type(index) is int and 0 <= index < len(filters) and transition.get("context") == context
+                        and transition.get("group") == filters[index]["group"] and transition.get("value") == filters[index]["value"]
+                        and states[index].get("state") == "selected"):
+                    # Only the registered click, corroborated by the same UI on
+                    # both sides, can materialize an initially implicit city.
+                    before = self._page_key(transition.get("before"))
+                    if before and "city" not in parse_qs(urlsplit(before).query, keep_blank_values=True):
+                        before_delta = self._filter_route(before, base, keyword)
+                        if before_delta <= {spec.get("query_key") for spec in filters}:
+                            explicit_city = context["city_code"]
+            changed = self._filter_route(page["url"], base, keyword, explicit_city=explicit_city)
             for spec, state in zip(filters, states):
                 key = state.get("key")
                 if key and allowed_key(key):
@@ -651,7 +680,7 @@ class Browser:
             if unexpected:
                 # Without a declared/observable key, learn only a single URL delta
                 # immediately following our click on the exact selected option.
-                if last_click is None or len(unexpected) != 1:
+                if explicit_city or last_click is None or len(unexpected) != 1:
                     raise BrowserError("wrong_landing", "筛选网址有未核实的变化。请核对原列表和选项，使用可观察的筛选控件或提供已核实的 query_key。")
                 index, before = last_click
                 delta = self._filter_route(page["url"], before, keyword)
@@ -661,7 +690,9 @@ class Browser:
                 if states[index].get("state") != "selected":
                     raise BrowserError("page_filter_unverified", "网址已变化，但无法确认目标选项已选中")
                 filters[index]["query_key"] = inferred
-            self._filter_checkpoint(base, filters)
+            if explicit_city:
+                transition = dict(transition, observed=True)
+            self._filter_checkpoint(base, filters, transition)
             current = self._page_key(page["target_url"])
             pending = next((i for i, state in enumerate(states)
                             if state["state"] in {"available", "closed", "panel_closed"}), None)
@@ -679,9 +710,26 @@ class Browser:
                 action = states[pending]["state"]
                 token = (pending, action)
                 if action in {"panel_closed","closed","available","unapplied"} and token not in actions:
-                    result = self._op("filter_choose", {"source_url": current, "filters": filters,
-                                      "index": pending, "action": action, "filterBase": base})
+                    request = {"source_url": current, "filters": filters,
+                               "index": pending, "action": action, "filterBase": base}
+                    record_city = (city_witness and action in {"available","unapplied"}
+                                   and "city" not in parse_qs(urlsplit(current).query, keep_blank_values=True))
+                    if record_city:
+                        request["filterContext"] = context
+                        transition = {"index": pending, "group": filters[pending]["group"], "value": filters[pending]["value"],
+                                      "before": current, "context": context, "acted": False}
+                        self._filter_checkpoint(base, filters, transition)
+                    result = self._op("filter_choose", request)
+                    if action == "closed" and result.get("pointer"):
+                        # Native pointer input opens the hover-only menu. The next
+                        # observation must still find the requested visible option.
+                        self._command("mouse_click", {"tabId": self.tab_id, "selector": result["pointer"],
+                                                      "focus_emulation": True})
+                        result = {"acted": True}
                     if result.get("acted"):
+                        if record_city:
+                            transition = dict(transition, acted=True)
+                            self._filter_checkpoint(base, filters, transition)
                         actions.add(token)
                         if action == "available":
                             # Selection can close the menu. Allow reopening it once to verify.

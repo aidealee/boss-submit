@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.7",
+  "plan_version": "2026.11.26b-local.8",
   "runtime": "page-ops.js",
   "operations": ["inspect", "filter_state", "filter_choose", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {
@@ -14,6 +14,19 @@
     "login_paths": ["/web/user/", "/login", "/passport"]
   },
   "selectors": {
+    "intent_group": ".c-expect-select",
+    "intent_option": ".expect-list a.expect-item",
+    "intent_label": ".text-content",
+    "intent_synthesis": "a.synthesis",
+    "condition_group": ".c-filter-condition .condition-filter-select",
+    "condition_root": ".c-filter-condition",
+    "condition_city": ".city-label.active .cur-city-label",
+    "search_keyword_input": ".c-search-input input.input",
+    "condition_trigger": ".current-select",
+    "condition_label": ".placeholder-text",
+    "condition_option": ".filter-select-dropdown ul > li",
+    "condition_selected": ".active",
+    "condition_applied": ".is-select",
     "filter_group": "[data-filter-group], fieldset, [role='radiogroup'], [role='group'], [role='listbox'], .filter-select-box, .filter-select, .filter-item, .filter-group, .condition-item, .filter-condition, .job-filter-item, .filter-tab, .filter-select-item",
     "filter_label": "legend, [data-filter-label], .filter-label, .filter-name, .filter-title, .filter-select-text, .filter-select-title, .label, .title, dt, label, [aria-haspopup], [role='combobox']",
     "filter_option": "[role='option'], [role='radio'], [role='checkbox'], [role='tab'], [data-filter-option], input[type='radio'], input[type='checkbox'], option, li, a, button, label, .option, .item, .filter-option, .filter-select-item",
@@ -57,6 +70,7 @@
     "security_frame": "iframe[src*='captcha'], iframe[src*='safe-check'], iframe[src*='security-check'], iframe[src*='/verify']"
   },
   "words": {
+    "intent_groups": ["求职意向", "求职期望"],
     "end": ["没有更多了", "已经到底", "没有更多", "到底了", "已加载全部", "暂无更多", "No more"],
     "empty": ["暂无相关职位", "未找到相关职位", "暂无职位", "没有找到相关职位"],
     "unavailable": ["职位已关闭", "岗位已关闭", "职位不存在", "职位已下线", "岗位已下线", "该职位已失效", "停止招聘"],

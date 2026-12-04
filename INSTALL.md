@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.6.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.6.1。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 

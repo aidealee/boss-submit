@@ -2,7 +2,7 @@
 name: boss-submit
 description: 在 WorkBuddy 或 Dot 中使用已连接的 Google Chrome Kimi WebBridge 按个人画像搜索 BOSS 直聘职位、逐条读完整 JD、判断并投递，支持同权方向换词、进度查询、断点恢复和 HTML 汇报。当用户要求使用 boss-submit、开始或继续 BOSS 求职投递、配置画像或查看其投递结果时使用。
 metadata:
-  version: "1.6.0"
+  version: "1.6.1"
 ---
 
 # boss-submit

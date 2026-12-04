@@ -27,6 +27,8 @@ class FilterTabs(Browser):
         self.trace = []
         self.delta = {"option": "a"}
         self.option_key = ""
+        self.hover_only = False
+        self.hovered = set()
         self.user = "fixture"
         self.risk = None
         self.timing = dict(self.timing, panel_poll_seconds=0, locate_wait_seconds=0, page_ready_seconds=.05)
@@ -44,6 +46,11 @@ class FilterTabs(Browser):
             return {"tabId": tid, "url": args["url"]}
         if action == "attach_tab":
             return self.tabs[args["tabId"]]
+        if action == "mouse_click" and self.hover_only:
+            assert args["selector"] == ".fixture-current" and args["focus_emulation"]
+            self.hovered.add(args["tabId"])
+            self.trace.append(action)
+            return {"success": True}
         raise AssertionError(action)
 
     def _op(self, name, arg=None):
@@ -55,9 +62,15 @@ class FilterTabs(Browser):
         url = self._page_key(tab["url"])
         page = {"url": tab["url"], "target_url": url, "city_code": "", "user": self.user}
         if name == "filter_state":
-            return dict(page, states=[{"state": "selected" if tab["selected"] else "available", "key":self.option_key}])
+            state = "selected" if tab["selected"] else "available"
+            if self.hover_only and not tab["selected"] and self.tab_id not in self.hovered:
+                state = "closed"
+            return dict(page, states=[{"state": state, "key": self.option_key}])
         if name == "filter_choose":
             assert self.expected_user == self.user and arg["source_url"] == url
+            if self.hover_only and self.tab_id not in self.hovered:
+                assert arg["action"] == "closed"
+                return {"acted": False, "pointer": ".fixture-current"}
             tab["selected"] = True
             parts = urlsplit(url)
             tab["url"] = parts._replace(query=urlencode(dict(parse_qsl(parts.query)) | self.delta)).geturl()
@@ -81,7 +94,122 @@ class FilterTabs(Browser):
         raise AssertionError(name)
 
 
+class CitySearchTab(FilterTabs):
+    """A search facet exposes the existing UI city in the URL on selection."""
+    city = "101999001"
+    filtered_url = RECOMMEND + "?city=" + city + "&option=a&query=keywordA"
+
+    def __init__(self):
+        super().__init__()
+        self.expected_url = SEARCH
+        self.tabs[10].update(url=SEARCH)
+        self.option_key = "option"
+        self.before = {"city_code": self.city, "city_name": "示例地区", "keyword": "keywordA"}
+        self.after = dict(self.before)
+        self.destination = self.filtered_url
+        self.clicked = False
+        self.selection_applied = True
+
+    def _op(self, name, arg=None):
+        page = super()._op(name, arg)
+        if name == "filter_choose" and (arg or {}).get("action") == "available":
+            self.clicked = True
+            self.tabs[self.tab_id].update(url=self.destination, selected=self.selection_applied)
+        if name == "filter_state":
+            page["filter_context"] = self.after if self.clicked else self.before
+        return page
+
+
 class FilteredPages(unittest.TestCase):
+    def test_search_facet_pins_the_existing_ui_city_then_revisits_exact_source(self):
+        driver = CitySearchTab()
+        page = driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
+        self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+        self.assertEqual("option", page["applied_filters"][0]["query_key"])
+        visited = driver.return_to_source(PROFILE, "keywordA", page["target_url"], 10, page["applied_filters"])
+        self.assertEqual(page["target_url"], visited["target_url"])
+        driver.tabs[10]["url"] = driver.filtered_url.replace(driver.city, "101999002")
+        with self.assertRaises(BrowserError) as err:
+            driver.return_to_source(PROFILE, "keywordA", page["target_url"], 10, page["applied_filters"])
+        self.assertEqual("wrong_landing", err.exception.code)
+
+    def test_pending_search_resume_requires_the_same_confirmed_click(self):
+        original = CitySearchTab()
+        marks = []
+        original.on_filter_pending = marks.append
+        original.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
+        confirmed = next(mark for mark in marks if mark.get("city_transition", {}).get("acted"))
+        for change in ["none", "not_acted", "wrong_tab", "wrong_account"]:
+            with self.subTest(change=change):
+                driver = CitySearchTab()
+                driver.tabs[10].update(url=driver.filtered_url, selected=True)
+                marker = json.loads(json.dumps(confirmed))
+                if change == "not_acted":
+                    marker["city_transition"]["acted"] = False
+                elif change == "wrong_tab":
+                    marker["tabId"] += 1
+                elif change == "wrong_account":
+                    marker["account_name"] = "different"
+                driver.pending_filter_page = marker
+                if change == "none":
+                    page = driver.restore_filters(PROFILE, "keywordA", marker["applied_filters"], source_url=SEARCH)
+                    self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+                else:
+                    with self.assertRaises(BrowserError) as err:
+                        driver.restore_filters(PROFILE, "keywordA", marker["applied_filters"], source_url=SEARCH)
+                    self.assertEqual("wrong_landing", err.exception.code)
+                self.assertNotIn("filter_choose", driver.trace)
+
+    def test_search_can_infer_one_filter_key_if_the_city_stays_implicit(self):
+        driver = CitySearchTab()
+        driver.option_key = ""
+        driver.destination = SEARCH + "&option=a"
+        page = driver.open(PROFILE, "keywordA", page_filters=[CHOICE])
+        self.assertEqual("option", page["applied_filters"][0]["query_key"])
+        self.assertEqual(driver._page_key(driver.destination), page["target_url"])
+
+    def test_search_facet_blocks_unproven_city_or_keyword_changes(self):
+        for case in ["missing_before", "missing_after", "different_ui_city", "different_ui_label",
+                     "different_ui_keyword", "different_url_city", "different_url_keyword",
+                     "previous_url_city", "not_selected", "external_navigation"]:
+            with self.subTest(case=case):
+                driver = CitySearchTab()
+                source = SEARCH
+                if case == "missing_before":
+                    driver.before = {}
+                elif case == "missing_after":
+                    driver.after = {}
+                elif case == "different_ui_city":
+                    driver.after["city_code"] = "101999002"
+                elif case == "different_ui_label":
+                    driver.after["city_name"] = "其他地区"
+                elif case == "different_ui_keyword":
+                    driver.after["keyword"] = "keywordB"
+                elif case == "different_url_city":
+                    driver.destination = driver.filtered_url.replace(driver.city, "101999002")
+                elif case == "different_url_keyword":
+                    driver.destination = driver.filtered_url.replace("keywordA", "keywordB")
+                elif case == "previous_url_city":
+                    source += "&city=101999002"
+                    driver.tabs[10]["url"] = source
+                elif case == "not_selected":
+                    driver.selection_applied = False
+                elif case == "external_navigation":
+                    driver.tabs[10].update(url=driver.filtered_url, selected=True)
+                with self.assertRaises(BrowserError) as err:
+                    driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=source)
+                self.assertIn(err.exception.code, {"wrong_landing", "page_filter_unverified"})
+                self.assertNotIn("detail", driver.trace)
+
+    def test_rechecks_hover_only_search_filter_before_binding(self):
+        browser = FilterTabs()
+        browser.hover_only = True
+        page = browser.open(PROFILE, "keywordA", page_filters=[CHOICE])
+        start = browser.trace.index("mouse_click")
+        self.assertEqual(["filter_state","filter_choose","filter_state"], browser.trace[start+1:start+4])
+        self.assertEqual({page["tabId"]}, browser.hovered)
+        self.assertEqual({"query":"keywordA","option":"a"}, dict(parse_qsl(urlsplit(page["target_url"]).query)))
+
     def test_search_is_bound_after_filters_and_full_jd_is_read(self):
         browser = FilterTabs()
         marks = []
@@ -171,6 +299,121 @@ class FilteredPages(unittest.TestCase):
         with self.assertRaises(BrowserError) as missing:
             browser.return_to_source(PROFILE, "keywordB", second["target_url"], second["tabId"], second["applied_filters"])
         self.assertEqual("stale_page", missing.exception.code)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the offline DOM fixture")
+    def test_recommendation_widgets_require_selection_in_the_requested_control(self):
+        # The two widgets use different markup. Keep their class names and DOM
+        # relationships as observed, with synthetic labels and URL values.
+        program = r"""
+const fs=require("node:fs"), vm=require("node:vm");
+const plan=JSON.parse(fs.readFileSync("plan.json","utf8"));
+function node(parent, tag, classes="", label="") {
+  const el={parentElement:parent, children:[], tagName:tag.toUpperCase(), className:classes,
+    label, dataset:{}, hidden:false, attributes:{},
+    get innerText(){return [this.label,...this.children.map(c=>c.innerText)].filter(Boolean).join(" ")},
+    get textContent(){return this.innerText},
+    get classList(){return {contains:c=>this.className.split(/\s+/).includes(c)}},
+    getAttribute(k){return k==="class" ? this.className : this.attributes[k] ?? null},
+    hasAttribute(k){return this.getAttribute(k)!==null},
+    getClientRects(){return this.hidden || this.parentElement && !this.parentElement.getClientRects().length ? [] : [1]},
+    contains(n){return !!n && (this===n || this.contains(n.parentElement))},
+    matches(sel){return sel.split(",").some(s=>match(this,s.trim()))},
+    closest(sel){for(let n=this;n;n=n.parentElement) if(n.matches(sel)) return n; return null},
+    querySelectorAll(sel){return this.children.flatMap(c=>[...(c.matches(sel)?[c]:[]),...c.querySelectorAll(sel)])},
+    querySelector(sel){return this.querySelectorAll(sel)[0] || null},
+  };
+  if(parent) parent.children.push(el);
+  return el;
+}
+// Only the tag and class selectors present on this fixture can match. Native
+// ARIA, input and data-attribute controls are exercised in the other fixture.
+function match(el,selector) {
+  const hover=selector.match(/^(.+):has\((.+)\)\s*>\s*(\.[\w-]+)$/);
+  if(hover) return match(el,hover[3]) && !!el.parentElement && match(el.parentElement,hover[1])
+    && !!el.parentElement.querySelector(hover[2]);
+  const pieces=selector.split(/\s+/); let compound=pieces.pop();
+  const ka=compound.match(/^(li)\[ka="([^"]+)"\]$/);
+  if(ka) {if(el.getAttribute("ka")!==ka[2]) return false; compound=ka[1];}
+  if(compound==="a[href]") return el.tagName==="A" && el.hasAttribute("href") && !pieces.length;
+  if(!/^(?:[\w-]+)?(?:\.[\w-]+)*$/.test(compound) || !compound) return false;
+  const [tag,...classes]=compound.split(".");
+  if(tag && tag.toUpperCase()!==el.tagName || classes.some(c=>!el.classList.contains(c))) return false;
+  if(!pieces.length) return true;
+  if(pieces.at(-1)===">") {pieces.pop(); return !!el.parentElement && match(el.parentElement,pieces.join(" "));}
+  for(let p=el.parentElement;p;p=p.parentElement) if(match(p,pieces.join(" "))) return true;
+  return false;
+}
+const doc=node(null,"html"), body=doc.body=node(doc,"body"); doc.getElementById=()=>null;
+node(body,"span","user-avatar-text","fixture");
+const intent=node(body,"div","c-expect-select");
+const allIntents=node(intent,"a","synthesis active","综合");
+const list=node(intent,"div","expect-list");
+const tab=node(list,"a","expect-item expect-sharking has-tooltip");
+tab.attributes.href="javascript:;";
+tab.click=()=>{tab.className+=" active"; allIntents.className="synthesis"};
+node(tab,"span","text-content","示例意向（甲地）");
+const bar=node(body,"div","c-filter-condition");
+function facet(group,value,active) {
+  const box=node(bar,"div","condition-filter-select is-select");
+  const trigger=node(box,"div","current-select");
+  node(trigger,"span","placeholder-text",group); node(trigger,"span","","(1)");
+  const menu=node(box,"div","filter-select-dropdown"), ul=node(menu,"ul");
+  const option=node(ul,"li",active?"active":"",value); menu.hidden=true;
+  option.attributes.ka="sel-job-rec-fixtureFlag-"+box.parentElement.children.length;
+  trigger.click=()=>{menu.hidden=false};
+  option.click=()=>{option.className="active"; box.className="condition-filter-select is-select"; menu.hidden=true};
+  return option;
+}
+const target=facet("示例分组","示例选项",true);
+facet("其他分组","示例选项",true);
+const decoy=node(body,"div","job-card-box");
+node(decoy,"li","active","示例选项");
+const location=new URL("https://www.zhipin.com/web/geek/jobs?jobType=fixture");
+const run=vm.runInNewContext(fs.readFileSync("page-ops.js","utf8"),{
+  document:doc,location,URL,URLSearchParams,getComputedStyle:()=>({visibility:"visible"})
+});
+const filters=[{group:"求职意向",value:"示例意向(甲地)"},{group:"示例分组",value:"示例选项"}];
+const op=(name,args)=>run(plan,name,{filters,expectedUser:"fixture",...args},"chrome",false);
+const states=()=>op("filter_state").states.map(x=>x.state);
+const before=states();
+const click=op("filter_choose",{index:0,action:"available",source_url:location.href});
+const selected=states();
+target.className="";
+const otherGroup=states(), bound=op("inspect",{boundFilters:filters});
+location.pathname="/web/geek/job"; location.search="?query=fixture";
+bar.__vue__={$data:{formData:{city:"101999001"}}};
+const city=node(bar,"div","city-label active");
+node(city,"span","cur-city-label","示例地区");
+const searchBox=node(body,"div","c-search-input");
+const searchInput=node(searchBox,"input","input"); searchInput.value="fixture";
+const facetOnly={filters:[filters[1]]};
+const context=op("filter_state",facetOnly).filter_context;
+searchInput.value="other";
+const staleContext=op("filter_state",facetOnly).filter_context;
+searchInput.value="fixture";
+const expanded=op("filter_choose",{...facetOnly,index:0,action:"closed",source_url:location.href});
+const pointer=expanded.pointer && doc.querySelector(expanded.pointer);
+if(pointer) pointer.click();
+const atomicClick={...facetOnly,index:0,action:"available",source_url:location.href,filterContext:context};
+searchInput.value="other";
+const staleClick=op("filter_choose",atomicClick);
+searchInput.value="fixture";
+const chosen=op("filter_choose",atomicClick);
+const search=op("filter_state",facetOnly);
+console.log(JSON.stringify({before,acted:click.acted,selected,otherGroup,bound:bound.error,
+  context, staleContext:!!staleContext, staleClick:staleClick.error,
+  search:[!!pointer,chosen.acted,search.states[0].state,new URL(search.url).searchParams.get("query")]}));
+"""
+        result = json.loads(subprocess.check_output(["node", "-e", program], cwd=ROOT))
+        self.assertEqual(["available", "selected"], result["before"])
+        self.assertTrue(result["acted"])
+        self.assertEqual(["selected", "selected"], result["selected"])
+        self.assertNotEqual("selected", result["otherGroup"][1])
+        self.assertEqual("page_filter_unverified", result["bound"])
+        self.assertEqual([True, True, "selected", "fixture"], result["search"])
+        self.assertEqual({"city_code":"101999001","city_name":"示例地区","keyword":"fixture"}, result["context"])
+        self.assertFalse(result["staleContext"])
+        self.assertEqual("wrong_landing", result["staleClick"])
 
     @unittest.skipUnless(shutil.which("node"), "Node is needed for the offline DOM fixture")
     def test_real_page_operations_use_group_selection_and_bound_page_guards(self):

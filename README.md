@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.6.0** 是一款在 Windows 11 上通过 WorkBuddy 使用的 BOSS 直聘求职 Skill。你设定岗位方向、工作地范围、薪资和累计成功目标，WorkBuddy 逐条阅读职位描述，给出筛选理由。你确认本次任务后，它通过 Chrome 中的 Kimi WebBridge 向符合条件的岗位发起沟通。报告记录每次岗位沟通的证据，区分页面确认和已观测到的发送点击。
+**boss-submit 1.6.1** 是一款在 Windows 11 上通过 WorkBuddy 使用的 BOSS 直聘求职 Skill。你设定岗位方向、工作地范围、薪资和累计成功目标，WorkBuddy 逐条阅读职位描述，给出筛选理由。你确认本次任务后，它通过 Chrome 中的 Kimi WebBridge 向符合条件的岗位发起沟通。报告记录每次岗位沟通的证据，区分页面确认和已观测到的发送点击。
 
 ## 安装
 

@@ -325,6 +325,7 @@ class Workflow:
                     driver.tab_id = partial["tabId"]
                     driver.borrowed_tab = driver.tab_id if partial.get("borrowed") else None
                     driver.expected_url = partial["base_url"]
+                    driver.pending_filter_page = partial
                     info = driver.restore_filters(self.profile, keyword, partial.get("applied_filters") or filters,
                                                   source_url=partial["base_url"])
                 else:
