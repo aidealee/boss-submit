@@ -7,7 +7,7 @@ from uuid import uuid4
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
-from policy import (LABELS, card_reject_reason, clean_keyword, decision_metadata, decision_override, decision_prompt,
+from policy import (LABELS, approval_reject_reason, clean_keyword, decision_metadata, decision_prompt,
                     keyword_evaluation, parse_salary_max_k, rule_screen, search_city_code,
                     startup_selfcheck, validate_decision, work_city)
 from reporting import write_report
@@ -478,6 +478,15 @@ class Workflow:
         row = self.commit(job, decision, "skipped", str(detail), self.operation_id(), outcome_code=code)
         return self.complete(row)
 
+    def refresh_salary_skip(self, job):
+        """Re-screen a pending pre-1.4.1 card; recorded outcomes remain authoritative."""
+        if not job.get("skip") or job.get("rule_name") != "非月薪":
+            return False
+        rule = rule_screen(job, self.profile)
+        job.update(skip=rule["verdict"] == "REJECT", rule_verdict=rule["verdict"],
+                   rule_name=rule["rule"], rule_reason=rule["reason"])
+        return not job["skip"]
+
     def read(self):
         self.require("queue", "judgment", "decide")
         s = self.s
@@ -490,7 +499,7 @@ class Workflow:
         reason = None
         if job["jobId"] in s["page_done_ids"] or self.ledger.seen(job["jobId"]):
             reason = "重复投递拦截，台账已有投递记录或待核对结果"
-        elif job["skip"]:
+        elif job["skip"] and not self.refresh_salary_skip(job):
             reason = "规则排除：" + job["rule_reason"]
         jd = {}
         if reason is None:
@@ -665,6 +674,10 @@ class Workflow:
         if decision.get("jobId") != job["jobId"] or s["current_jd"].get("jobId") != job["jobId"]:
             raise ValueError("决策与当前岗位不匹配。")
         jd = s["current_jd"]
+        if (decision.get("automatic") and decision["decision"] == "REJECT" and not jd.get("jd_text")
+                and decision.get("reason") == "规则排除：" + job.get("rule_reason", "") and self.refresh_salary_skip(job)):
+            s["phase"] = "queue"
+            return self.read()
         gate = validate_decision(decision, jd.get("jd_text", ""), profile=self.profile, job=jd)
         self.audit(decision, gate)
         if decision["decision"] == "APPROVE":
@@ -674,8 +687,7 @@ class Workflow:
             elif gate.get("forced_decision") == "REJECT":
                 reason = "取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
             else:
-                reason = card_reject_reason(job, self.profile) or decision_override(
-                    dict(job) | jd, self.profile, jd.get("jd_text", ""), decision)
+                reason = approval_reject_reason(job, self.profile, jd, decision)
             if reason:
                 decision.update(decision="REJECT", reason=reason, automatic=True)
         op = self.operation_id()

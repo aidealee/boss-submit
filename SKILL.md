@@ -2,7 +2,7 @@
 name: boss-submit
 description: 在 WorkBuddy 或 Dot 中使用已连接的 Google Chrome Kimi WebBridge 按个人画像搜索 BOSS 直聘职位、逐条读完整 JD、判断并投递，支持同权方向换词、进度查询、断点恢复和 HTML 汇报。当用户要求使用 boss-submit、开始或继续 BOSS 求职投递、配置画像或查看其投递结果时使用。
 metadata:
-  version: "1.4.0"
+  version: "1.4.1"
 ---
 
 # boss-submit
@@ -45,7 +45,7 @@ if (!(Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe).Sour
 
 按本轮范围判断岗位实际工作地。推荐页的求职意向和「实习」等筛选项属于页面设置。例如，「产品经理（广州）」中的城市只描述这个求职意向。限定工作城市时用卡片或 JD 中的工作地址、驻场地核实；地点不限时允许跨城、驻场及未标明地址的岗位，`sub.location` 填 PASS，地点证据可为空。专职剪辑、摄影、设计、标注等按本人实际职能要求判断。保险、匿名代招、合作/合伙、培训机构、行业与公司黑名单遵照当前画像及 `rules.json`。碰到混合岗位、餐饮与文旅交叉等情况，按实际职责与画像判断。解析月薪区间的上限，跨过底线属于可谈，月薪金额未知时结合全文核实。
 
-标题含「实习」时按画像筛选，画像中的 `black_title`、`t_exclude` 继续生效。日薪等短周期计酬是实习岗位常见的报价方式。标题或正文明确用工性质为兼职时，以及非实习岗位按时、天、周或次计酬时，按照 `part_time_policy` 核实是否允许，并核对核心方向、实际雇主成立满五年和可靠企业背景三项依据。
+卡片显示日薪、标题未说明用工性质时，先读该岗位完整 JD。标题或正文明确写有实习岗位、实习补贴及金额等依据时，按实习规则和画像筛选。仅写日薪、要求有过往实习经历或负责带教实习生，都不足以确认本岗是实习。标题或 JD 明确为兼职时优先执行兼职规则。性质仍不明时，继续执行原有非月薪及兼职限制。画像中的 `black_title`、`t_exclude` 及其他条件继续生效。
 
 决策结构包含 `jobId`、`decision`、`reason`、`prompt_version` 和 `sub`。四项键为 `location`、`function`、`salary`、`direction`。每项写 `verdict`（PASS / REJECT / UNKNOWN）与 `evidence`（当前岗位的一段连续原文）。限定工作地时，四项最低引用长度分别为 4、10、5、10 个规范化字符。地点不限时只免除地点引文要求。APPROVE 填写四项判定，证据优先引用 `jd_text`。shadow 会报告分项冲突与引文问题；`BOSS_DECISION_GATE=enforce` 强制执行批准的取证要求。当审核建议 NEED_JD 时，执行 `read --index N --reread` 后再判断。最终决策接受 APPROVE 或 REJECT，REJECT 须写具体理由。写入时自动记录提示版本、规则版本和决策时间。画像数据、证据、拒绝理由与回执均写在本机。
 

@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.4.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
+**boss-submit 1.4.1** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 
@@ -43,7 +43,7 @@ If a run has its own profile, give WorkBuddy the file path and keep the data dir
 
 - **Find vacancies.** The skill starts with recommendations and processes listings in batches, in page order. After exhausting a page, WorkBuddy uses the titles and duties of jobs where a greeting was delivered, together with your profile, to choose the next search term. For equally important career directions, it tracks keyword coverage and applications separately.
 - **Read each vacancy.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for duties, pay and career direction, checks the vacancy’s work address when you specify a city, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.
-- **Distinguish internships from part-time jobs.** Internships, including those quoting daily pay, follow the usual profile and job-description checks. A title or description that explicitly identifies the employment type as part-time triggers the part-time criteria. You can exclude internship roles in your profile.
+- **Distinguish internships from part-time jobs.** When a card quotes daily pay without identifying the employment type, the skill reads the full job description. An explicit internship role or internship stipend qualifies the job for internship screening. Daily pay alone or a request for previous internship experience leaves the usual restrictions in place. Explicitly part-time roles follow the part-time criteria.
 - **Confirm delivery.** The skill checks the job ID before contact and looks for a receipt on the page afterward. It remembers previous contacts across runs. An uncertain outcome stays pending until you check the original conversation. Login challenges, CAPTCHAs, platform restrictions and contact limits pause the run and preserve the checkpoint.
 - **Review results.** The local HTML report shows results for today (Beijing time), the current session and the full history. The `daily_target` setting uses distinct successful jobs across the data directory. The platform’s daily contact cap is checked separately. It lists delivered greetings, failures, skips, exclusions and pending outcomes with their recorded reasons and receipts.
 

@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.4.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.4.1。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -123,7 +123,7 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
-薪资筛选取月薪区间的上限。实习岗位可按日等单位报价，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。标题或 JD 明确用工性质为兼职的岗位，以及其他按时、天、周或次计酬的非实习岗位，按兼职条件核实核心方向、雇主成立年限和企业背景。
+薪资筛选取月薪区间的上限。日薪卡片未说明用工性质时，技能读取正文，发送前复核同一岗位的 JD。正文明确写有本岗位的实习性质或实习补贴及金额时，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。明确兼职或读完仍无法确认性质的岗位沿用非月薪排除及兼职审核规则。
 
 常规累计模式中，平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 

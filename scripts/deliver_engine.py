@@ -7,7 +7,7 @@ else:
     import standalone as cli
 
 from ledger import is_confirmed_delivery, terminal_failure
-from policy import decision_override, rule_screen
+from policy import approval_reject_reason
 from storage import check_stop_requested
 
 
@@ -162,9 +162,7 @@ def run_batch(args, root):
             if isinstance(prior,dict) and any(prior.get(k) and prior[k]!=jd.get(k)
                                               for k in ("jobId","account_name","source_url","jd_text","company","job_title")):
                 raise cli.BrowserError("stale_job","审批文件中的原岗位详情与现场不一致，请重新审核")
-            screening = rule_screen(job,profile)
-            blocked = (screening["reason"] if screening["verdict"]=="REJECT"
-                       else decision_override(job,profile,jd["jd_text"],approval))
+            blocked = approval_reject_reason(job, profile, jd, approval)
             outcome = ({"status":"skip","detail":blocked} if blocked else driver.deliver(job,jd,before_contact=reserve))
         except cli.BrowserError as exc:
             code = exc.code

@@ -245,14 +245,49 @@ def _hit(value, words):
     return next((word for word in words if word and word in value), "")
 
 
+_ROLE_FIELD = (r"(?:(?:岗位|职位|工作|用工|雇佣)(?:性质|类型|形式|类别|方式)\s*(?:[:为是]|属于)?"
+               r"|(?:本岗(?:位)?|该岗(?:位)?|本职位|该职位|此岗位)\s*(?:属于|为|是|系|(?:仅|只)招(?:收|聘)?)"
+               r"|这是(?:一份|一个))\s*")
+_ROLE_START = r"(?:^|[\n。；;，,！？!?【〔（(])\s*(?:[-•·*]|\d{1,2}[、.])?\s*"
+_INTERN = r"(?:(?:暑期|寒假|暑假|日常|全职|全日制|带薪|长期|短期|在校生)\s*)*实习"
+_PART_TIME_ROLE = re.compile(
+    _ROLE_FIELD + r"(?:远程|线下|线上)?\s*兼职|"
+    + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招)\s*(?:远程)?兼职|兼职(?:岗位|职位)(?:\s|[，。:；]|$))")
+_REGULAR_ROLE = re.compile(
+    r"(?:非|不是|不属于)实习(?:岗|职|生|$)|(?:不招(?:收|聘)?|不接受)实习生|"
+    + _ROLE_FIELD + r"(?:非实习|正式(?:员工|岗)|全职(?!\s*实习))")
+_INTERN_POSITION = r"[\w-]{0,16}?实习(?:生|岗位|职位|岗)(?=[\s。，,；;:（(、！!]|$)"
+_INTERN_ROLE = re.compile(
+    _ROLE_FIELD + _INTERN + r"(?!经验|经历)|"
+    + _ROLE_FIELD + r"(?!(?:负责|带教|指导|管理|培训|招聘|招募|培养|对接|协助))"
+    + _INTERN_POSITION + r"|"
+    + _ROLE_START + _INTERN + r"(?:生岗位|岗位|职位|岗)(?:职责|要求|\s|[，。:；、]|$)|"
+    + _ROLE_START + r"(?:(?:我们|本团队|本公司)\s*)?(?:现|正在)?(?:招聘|招募|诚聘)\s*"
+    + _INTERN_POSITION + r"|"
+    + _ROLE_START + r"(?:(?:我们|公司|本岗(?:位)?)?提供\s*)?实习(?:生)?(?:补贴|津贴|薪资|薪酬|工资|待遇)\s*[:为]?\s*"
+    r"(?:日薪|时薪|月薪|薪资面议|面议|[￥¥]?\s*\d)|"
+    + _ROLE_START + r"实习(?:时长|期(?:限)?)\s*[:为]?\s*(?:至少|不少于|不低于)?\s*[\d一二三四五六半]+\s*个?月|"
+    + _ROLE_START + r"(?:要求|需要|需)?每周实习\s*(?:至少|不少于)?\s*[1-7一二三四五六七]\s*天(?=[\s。，,；;]|$)")
+
+
+def _employment_type(title, body):
+    """Use the position's own title and JD. Pay frequency and experience requirements are not role declarations."""
+    if "兼职" in title or _PART_TIME_ROLE.search(body):
+        return "part_time"
+    if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(body):
+        return "regular"
+    if "实习" in title or _INTERN_ROLE.search(body):
+        return "internship"
+    return "unknown"
+
+
 def _part_time(job, jd=""):
-    title = _width(job.get("title", ""))
-    if "兼职" in title or re.search(r"(?:岗位性质|用工形式|职位性质|工作性质)\s*[:：]?\s*兼职", jd):
-        return True
-    # An internship may quote a daily rate for a full working day.
-    if "实习" in title:
+    title = _width(job.get("title"))
+    kind = _employment_type(title, _width(jd or job.get("jd_text")))
+    if kind == "internship":
         return False
-    return bool(_hit(title, rules()["part_time_words"]) or _SHORT_PAY.search(_width(job.get("salary"))))
+    return (kind == "part_time" or bool(_hit(title, rules()["part_time_words"]))
+            or bool(_SHORT_PAY.search(_width(job.get("salary")))))
 
 
 def _inconsistent_city(title, target):
@@ -293,9 +328,14 @@ def _screen(job, profile):
         return _result("REJECT", name, detail)
     def review(name, detail):
         return _result("REVIEW", name, detail)
-    internship = "实习" in title
-    part_time = internship and _part_time(job)
-    if not internship and any(unit in salary for unit in r["non_monthly"]):
+    jd = _width(job.get("jd_text")).strip()
+    kind = _employment_type(_width(title), jd)
+    # A title advertising both an internship and part-time work keeps its prior part-time checks.
+    internship = kind == "internship" or (kind == "part_time" and "实习" in title)
+    part_time = internship and kind == "part_time"
+    non_monthly = any(unit in salary for unit in r["non_monthly"])
+    needs_jd = not jd and kind == "unknown" and (non_monthly or bool(_SHORT_PAY.search(_width(salary))))
+    if non_monthly and not internship and not needs_jd:
         return reject("非月薪", salary)
     if part_time and not profile.get("part_time_policy", {}).get("allowed", True):
         return reject("兼职待核", "画像排除兼职")
@@ -306,7 +346,7 @@ def _screen(job, profile):
             return review("餐饮误杀保护", f"{word} / {context}")
         return reject("标题硬排除", word)
     for name, value, words in (
-        ("标题硬排除", title, [w for w in r["base_title_exclude"] if not (internship and w in r["part_time_words"])] + (profile.get("t_exclude") or [])),
+        ("标题硬排除", title, [w for w in r["base_title_exclude"] if not ((internship or needs_jd) and w in r["part_time_words"])] + (profile.get("t_exclude") or [])),
         ("画像黑名单", title, profile.get("black_title") or []),
     ):
         word = _hit(value, words)
@@ -339,6 +379,8 @@ def _screen(job, profile):
         return review("地点未取证", "须从详情核实实际工作地点")
     if part_time:
         return review("兼职待核", "核对核心方向、成立时间和雇主背景")
+    if needs_jd:
+        return review("薪资待核", "卡片仅说明计薪单位，读取本岗位完整 JD 核实用工性质")
     threshold = profile.get("min_salary_k", 0)
     lo, hi = salary_bounds(salary)
     if threshold and lo and hi and hi < threshold:
@@ -369,6 +411,19 @@ def rule_screen(job, profile):
 def card_reject_reason(job, profile):
     result = rule_screen(job, profile)
     return result["reason"] if result["verdict"] == "REJECT" else ""
+
+
+def approval_reject_reason(job, profile, jd, decision):
+    """Apply the pre-contact rules to the same job description the decision was based on."""
+    body = jd.get("jd_text")
+    if not str(body or "").strip():
+        raise ValueError("发送前复核需要该岗位的完整 JD。")
+    screening = card_reject_reason(dict(job, jd_text=body), profile)
+    if screening:
+        return screening
+    details = job | jd
+    details["salary"] = jd.get("salary_decrypted") or job.get("salary") or jd.get("salary")
+    return decision_override(details, profile, body, decision)
 
 
 def reset_rule_stats():
@@ -422,7 +477,7 @@ def decision_prompt(profile):
         "方向：根据 domain_description、role_summary、experience、prefer/avoid、core_prefer、generic_prefer、black_title/industry 和 direction_priority 查验业务实质。无领域描述时依据偏好和搜索词。仅有泛词不足以证明匹配。业务、策划、运营、内容、流程提效可与画像对照；排除研发时，纯研发、算法、前后端、测试和运维须拒绝。",
         "画像排除猎头时，拒绝代招和外包。画像排除大厂时，已上市或人数达 2000 的企业拒绝。保险禁令检查岗位标题、公司与行业标签，命中以下行业词则拒绝：" + "、".join(r["insurance"]) + "。福利中的五险与保险业务须区分。",
         "画像排除匿名代招时，核实以某、知名等模糊称呼替代真实名称的雇主。标题或正文出现以下合作招募词时拒绝：" + "、".join(r["cooperation"]) + "。公司/标题额外排除词一并核查，理由写明命中项。",
-        "实习岗位可按日等单位报价，按画像的岗位偏好审核。标题或正文的用工性质明确为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
+        "标题或本岗位完整 JD 明示实习性质（如实习岗位、实习补贴及金额）时，日薪实习按画像偏好审核。单有日薪、要求过往实习经验或负责带教实习生均不足以认定实习。标题或正文明确用工性质为兼职时，仍须核对兼职条件。其他按时、天、周或次计酬及明确兼职岗，只在画像允许且三项均有依据时通过：专门方向命中核心词、实际雇主成立至少 5 年、雇主是集团/股份/国企/控股或有上市、融资、百人规模凭据。方向泛词、任职经验和公司愿景不能代替证明。信息不足直接拒绝。可在决策附 part_time_evidence 对象，键 core、age、background 对应页面实际文字。",
         "本轮生效的条件需要原文证据，去空白规范化后的最短长度 " + json.dumps(
             {k:v for k,v in mins.items() if k != "location" or city}, ensure_ascii=False
         ) + "。引用整段中连续的一句或片段。生效条件缺证据时填 UNKNOWN、evidence 为空，reason 写清缺项。拒绝也要引用判负项。",
