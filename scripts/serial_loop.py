@@ -31,6 +31,7 @@ def parser():
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
+    p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
     p.add_argument("--screening-mode", choices=("card_first", "full_jd_first"), help="init 时指定本轮先筛卡片或整批先核查完整 JD。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
@@ -66,6 +67,8 @@ def main():
     flow = None
     try:
         directory = work_dir(args.work_dir)
+        if args.round_plan is not None and args.step != "init":
+            raise ValueError("--round-plan 仅用于 init；后续步骤沿用本轮计划。")
         if args.screening_mode is not None and args.step != "init":
             raise ValueError("--screening-mode 用于 init；后续步骤沿用本轮的筛选模式。")
         if args.priority is not None and (args.step != "write-decision" or args.priority < 1):

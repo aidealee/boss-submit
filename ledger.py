@@ -19,8 +19,9 @@ from storage import CHINA, Checkpoint, now as local_now, read_json, write_json
 STATUS_ORDER = ("unknown", "rejected", "skipped", "failed", "success")
 CARD_FIELDS = ("title", "salary", "company", "industry", "city")
 
-TERMINAL_FAILURE_TEXT = (
-    "重复投递", "已投递", "已经投递", "已沟通", "已经沟通", "继续沟通", "已达上线",
+CONTACT_HISTORY_TEXT = ("重复投递", "已投递", "已经投递", "已沟通", "已经沟通", "继续沟通")
+TERMINAL_FAILURE_TEXT = CONTACT_HISTORY_TEXT + (
+    "已达上线",
     "达到上限", "沟通上限", "今日上限", "不感兴趣", "职位已关闭", "岗位已关闭",
     "职位已下线", "岗位已下线", "停止招聘", "职位不存在", "职位已失效",
 )
@@ -126,6 +127,15 @@ def is_confirmed_delivery(row):
         # Standalone batch receipts store the driver's kind at the top level.
         kind = row.get("evidence_kind")
     return kind in ("delivery_notice", "contact_transition")
+
+
+def _reviewable_contact(row):
+    if row["status"] == "unknown":
+        return True
+    if row["status"] == "success":
+        return not is_confirmed_delivery(row)
+    detail = " ".join(str(row.get(k) or "") for k in ("detail", "deliver_detail", "deliver_status"))
+    return row["status"] in {"skipped", "failed"} and any(word in detail for word in CONTACT_HISTORY_TEXT)
 
 
 def _confirmed_round_count(successes, round_id):
@@ -416,7 +426,7 @@ class Ledger:
                        (status, json.dumps(row, ensure_ascii=False, allow_nan=False), operation_id))
             return row
 
-    def review_attempt(self, operation_id, outcome, reason):
+    def review_attempt(self, operation_id, outcome, reason, *, existing_job_id=None):
         """Preserve the unresolved observation and attach its verified resolution as a new event."""
         self._require_writer()
         if outcome not in {"success", "failed"} or not str(reason or "").strip():
@@ -424,11 +434,16 @@ class Ledger:
         review_op = operation_id + "/review"
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            item = db.execute("SELECT payload FROM records WHERE operation_id=? AND outcome='unknown'",
+            item = db.execute("SELECT payload FROM records WHERE operation_id=?",
                               (operation_id,)).fetchone()
             if not item:
                 raise ValueError("该操作没有待人工核对的结果。")
             original = json.loads(item[0])
+            if existing_job_id is not None and original["jobId"] != existing_job_id:
+                raise ValueError("人工核账的岗位与原操作不一致。")
+            if original["status"] != "unknown" and not (
+                    existing_job_id and outcome == "success" and _reviewable_contact(original)):
+                raise ValueError("该操作没有可核对的沟通回执。")
             previous = db.execute("SELECT payload FROM records WHERE operation_id=?", (review_op,)).fetchone()
             if previous:
                 row = json.loads(previous[0])
@@ -440,6 +455,10 @@ class Ledger:
                        receipt={"manual": True}, reviewed_operation=operation_id)
             for prior_only in ("legacy_source", "legacy_record", "outcome_code", "evidence_kind"):
                 row.pop(prior_only, None)
+            if original["status"] != "unknown":
+                # Confirming pre-existing communication cannot establish a *new* delivery
+                # for the round that observed it on the page.
+                row.pop("round_id", None)
             db.execute("INSERT INTO records VALUES(?,?,?,?,?,?)", (
                 review_op, row["jobId"], row["session_id"], row["date"], outcome,
                 json.dumps(row, ensure_ascii=False, allow_nan=False),
@@ -457,6 +476,17 @@ class Ledger:
             return 0
         saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
         return _confirmed_round_count((json.loads(row[0]) for row in saved), round_id)
+
+    def confirmed_job_ids(self):
+        """Jobs with a positive site receipt or a documented manual confirmation, across runs."""
+        saved = self._read("SELECT payload FROM records WHERE outcome='success'")
+        receipts = (json.loads(body) for (body,) in saved)
+        return {row["jobId"] for row in receipts if is_confirmed_delivery(row)}
+
+    def reviewable_contacts(self, job_id):
+        raw = self._read("SELECT payload FROM records WHERE job_id=? ORDER BY rowid", (job_id,))
+        outcomes = _current_outcomes([json.loads(body) for (body,) in raw])
+        return [row for row in outcomes if _reviewable_contact(row)]
 
     def pending_round_contacts(self, round_id):
         """Keep one slot per contacted job until its uncertain receipt has been resolved."""

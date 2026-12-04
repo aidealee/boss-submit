@@ -65,6 +65,9 @@ def run_batch(args, root):
         return {"ok": False, "error": {"code": "full_jd_first_requires_serial",
                 "message": "完整 JD 模式由串行流程逐个核查本批岗位，并按确认的优先级投递。"},
                 "next": "status" if active_full_review else "init --screening-mode full_jd_first"}
+    if state.get("round_plan") and state.get("phase") != "finished":
+        return {"ok": False, "error": {"code": "round_plan_requires_serial",
+                "message": "本轮已指定页面筛选，请使用串行断点核验最终列表后继续。"}, "next": "status"}
     rows = approved(args.jobs_file)
     if args.max < 0:
         raise ValueError("--max 必须为非负数")

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.6",
+  "plan_version": "2026.11.26b-local.7",
   "runtime": "page-ops.js",
-  "operations": ["inspect", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
+  "operations": ["inspect", "filter_state", "filter_choose", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {
     "recommend": "https://www.zhipin.com/web/geek/jobs?ka=header-jobs",
     "search": "https://www.zhipin.com/web/geek/job?query={keyword}&city={city}",
@@ -14,6 +14,15 @@
     "login_paths": ["/web/user/", "/login", "/passport"]
   },
   "selectors": {
+    "filter_group": "[data-filter-group], fieldset, [role='radiogroup'], [role='group'], [role='listbox'], .filter-select-box, .filter-select, .filter-item, .filter-group, .condition-item, .filter-condition, .job-filter-item, .filter-tab, .filter-select-item",
+    "filter_label": "legend, [data-filter-label], .filter-label, .filter-name, .filter-title, .filter-select-text, .filter-select-title, .label, .title, dt, label, [aria-haspopup], [role='combobox']",
+    "filter_option": "[role='option'], [role='radio'], [role='checkbox'], [role='tab'], [data-filter-option], input[type='radio'], input[type='checkbox'], option, li, a, button, label, .option, .item, .filter-option, .filter-select-item",
+    "filter_selected": "[aria-selected='true'], [aria-checked='true'], [aria-pressed='true'], [data-selected='true'], .active, .selected, .is-active, .is-selected, .cur, .current, .checked, .on",
+    "filter_summary": "[data-filter-value], .filter-selected, .selected-value, .filter-select-text, .filter-value, [role='combobox']",
+    "filter_apply": "[data-filter-apply], .filter-confirm, .filter-apply, .btn-confirm, button[type='submit']",
+    "filter_panel_open": "[data-open-filters], .filter-btn, .filter-button, .filter-trigger, [aria-controls*='filter'][aria-expanded='false']",
+    "list_container": "[data-job-list], .job-list-box, .search-job-result, .job-list-container, .job-recommend-main, .recommend-list, .job-list-wrap, .job-list-wrapper",
+    "list_status": "[data-list-end], [data-list-status], .list-end, .job-list-end, .loadmore, .load-more, .no-more, .no-data, .job-list-empty, .search-no-result, p, [role='status']",
     "cards": ".job-card-wrap, .job-card-box, .job-card-wrapper, .job-list-box li, .search-job-result li",
     "card_wrapper": ".job-card-wrap",
     "card_inner": "li.job-card-box",

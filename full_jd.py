@@ -1,5 +1,6 @@
 """Two-pass batch review. Only the delivery pass may enter the ordinary contact workflow."""
 from collections import Counter
+import tiers
 
 from browser import BrowserError, approved_detail_matches
 from policy import approval_reject_reason, validate_decision, validate_full_jd_decision
@@ -29,6 +30,8 @@ def record(flow, key, job, status, reason, *, code="", priority=None, duties=Non
                page=state["page"]["pages_processed"], batch=state["batch"]["batch_num"])
     if duties:
         row["duties_evidence"] = duties
+        if tiers.enabled(state):
+            row["review_source"] = tiers.review_source(state, job)
     state.setdefault("jd_reviews", {})[key] = row
     flow.log("jd_review", **row)
 
@@ -40,6 +43,8 @@ def build_queue(flow):
     seen = {job["jobId"] for job in queue}
     for card in state["window"]:
         key = card["jobId"]
+        if tiers.enabled(state) and tiers.conflicting_card(state, reviews.get(key), card):
+            continue
         if key in seen:
             continue
         seen.add(key)
@@ -56,11 +61,17 @@ def build_queue(flow):
 def advance(flow, *, observed_window=False):
     state = flow.s
     queue, batch = state["queue"], state["jd_batch_reviews"]
+    if tiers.enabled(state) and state["jd_batch_stage"] == "delivery":
+        tiers.advance(flow)
+        return
     if state["jd_batch_stage"] == "review":
         for index, job in enumerate(queue, 1):
             if job["jobId"] not in batch:
                 state.update(next_index=index, phase="queue")
                 return
+        if tiers.enabled(state) and state["cross_page"].get("retry"):
+            tiers.end_window(flow)
+            return
         if not state["batch"]["exhausted"] and state["jd_batch_loaded"] < flow.plan["timing"]["batch_size"]:
             state.update(jd_batch_stage="collect_more", next_index=0, phase="batch")
             return
@@ -68,6 +79,9 @@ def advance(flow, *, observed_window=False):
             # Opening a detail can also load more cards. Recheck the mounted window
             # without scrolling before freezing this batch's priority order.
             state.update(jd_batch_stage="verify_window", next_index=0, phase="batch")
+            return
+        if tiers.enabled(state):
+            tiers.end_window(flow)
             return
         approved = [i for i, job in enumerate(queue, 1) if batch[job["jobId"]]["status"] == "approved"]
         state["jd_delivery_order"] = sorted(approved, key=lambda i: batch[queue[i-1]["jobId"]]["decision"]["priority"])
@@ -85,6 +99,8 @@ def advance(flow, *, observed_window=False):
 def skip(flow, job, status, code, detail):
     state = flow.s
     key = job["jobId"]
+    if tiers.enabled(state):
+        tiers.skip(flow, job, status, detail)
     record(flow, key, job, status, str(detail), code=code)
     state["jd_batch_reviews"][key] = {"status": status}
     if state["next_index"] not in state["processed"]:
@@ -110,6 +126,11 @@ def read(flow):
         if previous:
             return flow.complete(previous)
     try:
+        if tiers.enabled(state):
+            plan = state["cross_page"]
+            source = plan["candidates"][job["jobId"]] if delivery else plan.get("retry")
+            if source:
+                flow.restore_candidate_source(source)
         jd = flow.browser().read_complete(job)
     except BrowserError as exc:
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
@@ -138,10 +159,12 @@ def read(flow):
 def review_decision(flow, job, jd, decision):
     state = flow.s
     validate_full_jd_decision(decision, jd)
+    tiers.validate_decision(state, decision)
     gate = validate_decision(decision, jd["jd_text"], profile=flow.profile, job=jd)
     flow.audit(decision, gate)
     reason = decision["reason"]
-    if flow.ledger.seen(job["jobId"]):
+    seen = flow.ledger.seen(job["jobId"])
+    if seen and not tiers.enabled(state):
         status, reason = "duplicate", "已读完 JD 并核查职责，历史台账已有沟通、待核对或终止记录。"
     else:
         if decision["decision"] == "APPROVE":
@@ -152,6 +175,11 @@ def review_decision(flow, job, jd, decision):
                 reason = blocked
                 decision.update(decision="REJECT", reason=reason, automatic=True)
         status = "approved" if decision["decision"] == "APPROVE" else "rejected"
+        if seen:
+            status = "duplicate"
+            reason = "已读完整 JD，台账中已有该岗位的记录。"
+    if tiers.enabled(state):
+        tiers.stage(flow, job, jd, decision, status)
     review = {"status": status}
     if status == "approved":
         review.update(jd=jd, decision=decision)

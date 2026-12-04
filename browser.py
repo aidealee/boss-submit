@@ -28,7 +28,7 @@ CHROME_KIND_JS = r"""(() => {
 })()"""
 COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot",
             "close_tab", "finish_browser_work", "mark_tab"}
-OPERATIONS = set("inspect cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
+OPERATIONS = set("inspect filter_state filter_choose cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
 
 
 class BrowserError(RuntimeError):
@@ -182,6 +182,9 @@ class Browser:
         self.expected_user = ""
         self.include_unidentified = False
         self.wait_for_confirmation = False
+        self.page_filters = []
+        self.pending_filter_page = None
+        self.retain_source_tabs = False
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
         self.http = build_opener(ProxyHandler({}), _NoRedirect())
@@ -375,8 +378,11 @@ class Browser:
         parameters = dict(arg or {})
         if name == "inspect" and self.include_unidentified:
             parameters["fullJdFirst"] = True
-        if self.expected_url:
+        configuring = name in {"filter_state", "filter_choose"}
+        if self.expected_url and not configuring:
             parameters["expectedUrl"] = self.expected_url
+        if self.page_filters and not configuring:
+            parameters["boundFilters"] = self.page_filters
         if self.expected_user:
             parameters["expectedUser"] = self.expected_user
         if not self.identified:
@@ -385,7 +391,7 @@ class Browser:
         inputs = ",".join(json.dumps(item, ensure_ascii=False) for item in (self.plan, name, parameters))
         code = f"{self.runtime}({inputs}, {CHROME_KIND_JS}, {json.dumps(native)})"
         result = self._command("evaluate", {"tabId":self.tab_id,"code":code},
-                               read_only=name in {"inspect","cards","detail","inspect_delivery"},
+                               read_only=name in {"inspect","filter_state","cards","detail","inspect_delivery"},
                                page_guarded=True).get("value")
         if not isinstance(result, dict):
             raise BrowserError("bridge_error", f"本地指令 {name} 返回格式异常")
@@ -405,9 +411,9 @@ class Browser:
                 raise BrowserError("comm_limit",page["quota_notice"])
             if page.get("weak"):
                 raise BrowserError("risk_control","平台持续提示："+page["weak"])
-        observed = self._observe("inspect",{})
+        observed = self._observe("filter_state",arg) if name in {"filter_state", "filter_choose"} else self._observe("inspect",{})
         check_notice(observed)
-        if name=="inspect":
+        if name in {"inspect", "filter_state"}:
             return observed
         result = self._observe(name,arg)
         check_notice(result)
@@ -420,7 +426,7 @@ class Browser:
         tabs = result.get("tabs", [])
         for tab in tabs:
             if tab.get("tabId") == self.tab_id and (tab.get("borrowed") is False or self.borrowed_tab == self.tab_id):
-                if tidy and self.borrowed_tab is None:
+                if tidy and self.borrowed_tab is None and not self.retain_source_tabs:
                     self._tidy_extra_tabs(tabs)
                 return tab
         raise BrowserError("stale_page", "原专用标签页已关闭或不再属于本次 WebBridge 会话")
@@ -577,7 +583,177 @@ class Browser:
         page["city_verified"] = bool(code and current == code)
         return page
 
-    def open(self, profile, keyword=None, *, prefer_current=True):
+    def _filter_checkpoint(self, base, filters):
+        marker = {"tabId": self.tab_id, "borrowed": self.borrowed_tab == self.tab_id, "base_url": base,
+                  "applied_filters": [dict(item) for item in filters]}
+        if self.expected_user:
+            marker["account_name"] = self.expected_user
+        if self.pending_filter_page != marker:
+            self.pending_filter_page = marker
+            callback = getattr(self, "on_filter_pending", None)
+            if callback:
+                callback(marker)
+
+    def _filter_route(self, actual, base, keyword):
+        canonical = self._page_key(actual)
+        if not canonical or not base:
+            raise BrowserError("wrong_landing", "无法核实筛选中的职位列表地址")
+        parts = urlsplit(canonical)
+        params = parse_qs(parts.query, keep_blank_values=True)
+        original = urlsplit(base)
+        previous = parse_qs(original.query, keep_blank_values=True)
+        if (parts.path != original.path or params.get("query") != previous.get("query")
+                or (keyword is not None and params.get("query") != [keyword])
+                or (keyword is None and urlsplit(actual).path.rstrip("/") != urlsplit(self.plan["urls"]["recommend"]).path)
+                or params.get("city") != previous.get("city")):
+            raise BrowserError("wrong_landing", "筛选操作中的页面类型、关键词或城市与本轮入口不符")
+        return {key for key in set(params) | set(previous) if params.get(key) != previous.get(key)}
+
+    def restore_filters(self, profile, keyword, page_filters, *, source_url=None):
+        """Configure the registered tab under a scoped URL allowance, then pin its final URL."""
+        base = self._page_key(source_url or self.expected_url)
+        if not base or not page_filters:
+            raise BrowserError("page_filter_unverified", "缺少可核实的来源或本轮筛选要求")
+        filters = [dict(item) for item in page_filters]
+        self._owned_tab()
+        self.page_filters = []
+        self._filter_checkpoint(base, filters)
+        reserved = {"query", "city", *(key.casefold() for key in self.plan["urls"]["tracking_query_keys"])}
+
+        def allowed_key(key):
+            return isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", key) and key.casefold() not in reserved
+
+        if any("query_key" in spec and not allowed_key(spec["query_key"]) for spec in filters):
+            raise ValueError("筛选字段不能替换关键词、城市、跟踪字段或无效参数名")
+        deadline = time.monotonic() + self.timing["page_ready_seconds"]
+        actions = set()
+        last_click = None
+        stable_url = None
+        while True:
+            page = self._op("filter_state", {"filters": filters, "filterBase": base})
+            changed = self._filter_route(page["url"], base, keyword)
+            if not page.get("user"):
+                if time.monotonic() >= deadline:
+                    raise BrowserError("auth_fail", "筛选页缺少可核实的登录账号")
+                time.sleep(self.timing["panel_poll_seconds"])
+                continue
+            self.check_profile(page, profile, search=keyword is not None)
+            states = page["states"]
+            if len(states) != len(filters):
+                raise BrowserError("page_filter_unverified", "筛选控件回报不完整")
+            for spec, state in zip(filters, states):
+                key = state.get("key")
+                if key and allowed_key(key):
+                    if spec.get("query_key") and spec["query_key"] != key:
+                        raise BrowserError("page_filter_unverified", "界面筛选字段与本轮输入不一致")
+                    spec["query_key"] = key
+            unexpected = changed - {spec.get("query_key") for spec in filters}
+            if unexpected:
+                # Without a declared/observable key, learn only a single URL delta
+                # immediately following our click on the exact selected option.
+                if last_click is None or len(unexpected) != 1:
+                    raise BrowserError("wrong_landing", "筛选网址有未核实的变化。请核对原列表和选项，使用可观察的筛选控件或提供已核实的 query_key。")
+                index, before = last_click
+                delta = self._filter_route(page["url"], before, keyword)
+                inferred = next(iter(unexpected))
+                if delta != unexpected or not allowed_key(inferred) or filters[index].get("query_key"):
+                    raise BrowserError("wrong_landing", "筛选动作不能解释当前网址变化")
+                if states[index].get("state") != "selected":
+                    raise BrowserError("page_filter_unverified", "网址已变化，但无法确认目标选项已选中")
+                filters[index]["query_key"] = inferred
+            self._filter_checkpoint(base, filters)
+            current = self._page_key(page["target_url"])
+            pending = next((i for i, state in enumerate(states)
+                            if state["state"] in {"available", "closed", "panel_closed"}), None)
+            if pending is None:
+                pending = next((i for i, state in enumerate(states)
+                                if state["state"] not in {"selected","unapplied"}), None)
+            if pending is None:
+                pending = next((i for i, state in enumerate(states) if state["state"] == "unapplied"), None)
+            if pending is None:
+                if stable_url == current:
+                    break
+                stable_url = current
+            else:
+                stable_url = None
+                action = states[pending]["state"]
+                token = (pending, action)
+                if action in {"panel_closed","closed","available","unapplied"} and token not in actions:
+                    result = self._op("filter_choose", {"source_url": current, "filters": filters,
+                                      "index": pending, "action": action, "filterBase": base})
+                    if result.get("acted"):
+                        actions.add(token)
+                        if action == "available":
+                            # Selection can close the menu. Allow reopening it once to verify.
+                            actions.discard((pending, "closed"))
+                            actions.discard((pending, "panel_closed"))
+                        last_click = (pending, current) if action in {"available","unapplied"} else None
+            if time.monotonic() >= deadline:
+                missing = [spec["group"] + " / " + spec["value"] for spec, state in zip(filters, states)
+                           if state["state"] != "selected"]
+                note = ("筛选分组另有本轮未要求的选项，请在原标签核实并取消多选项后恢复。"
+                        if any(s["state"] == "extra_selected" for s in states) else "请在原标签核实筛选条件后恢复。")
+                raise BrowserError("page_filter_unverified", note + "、".join(missing))
+            time.sleep(self.timing["panel_poll_seconds"])
+        self.expected_url = current
+        self.page_filters = filters
+        page = self._verified_page(require_cards=True, allow_empty=True)
+        self.check_profile(page, profile, search=keyword is not None)
+        self.pending_filter_page = None
+        return dict(page, applied_filters=filters, borrowed=self.borrowed_tab == self.tab_id)
+
+    def return_to_source(self, profile, keyword, source_url, source_tab_id, page_filters=None, *, known_url=None):
+        """Revisit only the registered tab/URL of a previously reviewed candidate."""
+        source = self._page_key(source_url)
+        if not source or type(source_tab_id) is not int or source_tab_id <= 0 or not self.expected_user:
+            raise BrowserError("wrong_landing", "回访岗位缺少原列表、标签编号或已核实的账号")
+        if self.tab_id is not None and self.tab_id != source_tab_id:
+            previous = self._verified_page()
+            self._check_bound_account(previous.get("user"))
+        tabs = self._navigation_tabs(all_boss=True)
+        matches = [tab for tab in tabs if tab.get("tabId") == source_tab_id]
+        if len(matches) != 1:
+            raise BrowserError("stale_page", "岗位原标签页已关闭，无法核实原来源")
+        self._check_challenge_urls(matches)
+        live = self._page_key(matches[0].get("url"))
+        if not live:
+            raise BrowserError("wrong_landing", "岗位原标签已离开职位列表")
+        can_restore = False
+        if live != source and page_filters:
+            try:
+                delta = self._filter_route(matches[0]["url"], source, keyword)
+                can_restore = delta <= {f.get("query_key") for f in page_filters}
+            except BrowserError:
+                pass
+        navigate_back = live != source and not can_restore
+        if navigate_back and live != self._page_key(known_url or (
+                self.expected_url if self.tab_id == source_tab_id else None)):
+            raise BrowserError("wrong_landing", "原标签的现场地址与本轮登记的页面均不符")
+        selected = self._command("attach_tab", {"tabId": source_tab_id})
+        if selected.get("tabId") != source_tab_id or self._page_key(selected.get("url")) != live:
+            raise BrowserError("wrong_landing", "回访岗位时原标签或其来源发生变化")
+        self.tab_id = source_tab_id
+        self.borrowed_tab = None if selected.get("borrowed") is False else source_tab_id
+        self.page_filters = []
+        self.expected_url = live
+        if navigate_back:
+            if self.borrowed_tab is not None:
+                raise BrowserError("wrong_landing", "借用的原标签已切换到其他列表")
+            self._check_bound_account(self._verified_page().get("user"))
+            info = self._command("navigate", {"tabId": source_tab_id, "url": source})
+            if info.get("tabId") != source_tab_id:
+                raise BrowserError("stale_page", "回访原列表时标签编号发生变化")
+        self.expected_url = source
+        if page_filters:
+            page = self.restore_filters(profile, keyword, page_filters, source_url=source)
+        else:
+            page = self._verified_page(require_cards=True, allow_empty=True)
+            self.check_profile(page, profile, search=keyword is not None)
+        if self._page_key(page.get("target_url")) != source:
+            raise BrowserError("wrong_landing", "原岗位的最终列表筛选条件未能复原")
+        return dict(page, borrowed=self.borrowed_tab == self.tab_id)
+
+    def open(self, profile, keyword=None, *, prefer_current=True, page_filters=None):
         self.include_unidentified = profile.get("screening_mode") == "full_jd_first"
         urls = self.plan["urls"]
         url = urls["recommend"] if keyword is None else search_url(self.plan, profile, keyword)
@@ -586,6 +762,12 @@ class Browser:
             self._restore_owned_tab(url)
         page = None
         if self.tab_id is not None:
+            if prefer_recommendation and page_filters:
+                original = self._owned_tab()
+                if self._is_recommendation(original.get("url")):
+                    self._navigation_tabs()
+                    return self.restore_filters(profile, None, page_filters,
+                                                source_url=self.expected_url or original["url"])
             # Never navigate away from a challenge as a means of resuming.
             page = self._verified_page()
             if prefer_recommendation and self._is_recommendation(page["url"]) and not (page["rows"] or page["empty"]):
@@ -599,16 +781,23 @@ class Browser:
                 page = self._verified_page(require_cards=True, allow_empty=True)
                 self.check_profile(page, profile)
             if page and self._is_recommendation(page["url"]):
+                if page_filters:
+                    return self.restore_filters(profile, None, page_filters, source_url=page["target_url"])
                 self.expected_url = page["target_url"]
                 return {**page, "borrowed": self.borrowed_tab == self.tab_id}
-        if self.tab_id is not None and self.borrowed_tab != self.tab_id:
+        if self.tab_id is not None and self.borrowed_tab != self.tab_id and not self.retain_source_tabs:
             args = {"tabId":self.tab_id,"url":url}
         else:
             args = {"url":url,"newTab":True,"group_title":"boss-submit 求职"}
         info = self._command("navigate", args)
+        if not args.get("newTab") and info.get("tabId") != self.tab_id:
+            raise BrowserError("stale_page", "导航返回了与原任务不同的标签页")
         self.tab_id = info["tabId"]
+        self.page_filters = []
         if args.get("newTab"):
             self.borrowed_tab = None
+        if page_filters:
+            return self.restore_filters(profile, keyword, page_filters, source_url=url)
         # Use the previous binding up to navigation, and the requested new one
         # thereafter. Never silently adopt an unexpected landing after redirect.
         self.expected_url = self._page_key(url)
@@ -779,6 +968,9 @@ class Browser:
         if not loaded_only:
             state.update(total_scrolls=total, stable=stable, sample_count=len(obs["jobs"]),
                          exhausted=bool(reason), exhaust_reason=reason or "")
+            state["exhaust_verified"] = bool(reason and (
+                (obs.get("list_empty_verified") and not obs["jobs"] and not obs.get("unidentified")) or
+                (obs.get("list_end_verified") and obs.get("at_end"))))
         state.update(remaining=obs.get("remaining"), used=obs.get("used"), unidentified_keys=sorted(known_unknowns))
         if obs.get("virtual"):
             state["virtualized"] = True

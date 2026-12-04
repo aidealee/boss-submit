@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
+import tiers
 from storage import Checkpoint, RunLocked, exclusive, read_json, work_dir
 
 
@@ -157,7 +158,7 @@ def _jd_review(state):
         batch_status = "<p>本窗口的岗位已核查，继续采集同一批次的岗位。</p>"
     elif stage == "verify_window":
         batch_status = "<p>正在核对列表中是否有阅读期间新加载的岗位。</p>"
-    elif stage == "delivery":
+    elif stage == "delivery" and not tiers.enabled(state):
         batch_status = "<p>本批核查已结束，当前按批准项的优先级处理投递。</p>"
     detail = ""
     if incomplete:
@@ -167,6 +168,23 @@ def _jd_review(state):
                           _text(item.get("code")), _text(item.get("source_url"))) for item in incomplete))
     return (f"<section><h2>完整 JD 核查（当前会话）</h2>{batch_status}{summary}"
             f"<h3>未完成核查（{len(incomplete)}）</h3>{detail}</section>")
+
+
+def _cross_page(state):
+    if not tiers.enabled(state):
+        return ""
+    progress = tiers.summary(state)
+    counts = _table(("本轮档位", "符合条件", "已确认送达（含历史）"),
+                    ((_text(row["tier"]), _text(row["eligible"]), _text(row["confirmed"])) for row in progress["tiers"]))
+    scope = [("", "推荐页"), *((k, k) for k in progress["planned_keywords"])]
+    pages = _table(("本轮页面", "核查进度"),
+                   ((_text(label), "已核实页尾" if key in progress["finished_pages"] else "尚未核完") for key, label in scope))
+    blocked = ""
+    if progress["blockers"]:
+        blocked = _table(("待核岗位或页面", "阻塞原因"), (
+            (_text(item.get("jobId") or item.get("keyword") or "来源列表"), _text(item["reason"]))
+            for item in progress["blockers"]))
+    return f"<section><h2>跨页分档投递</h2>{pages}{counts}{blocked}</section>"
 
 
 def _audit(audit):
@@ -318,7 +336,7 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
         _text(stats["generated_at"][:19].replace("T", " ")), '（北京时间）</p></header>',
         '<div class="metrics">', metrics, '</div><section><h2>投递统计</h2>', headline,
         '<p class="metadata">', paragraph, '</p>', industry_detail, '</section>',
-        _status(state, plan_version), _jd_review(state), _directions(state), _audit(stats["audit"]),
+        _status(state, plan_version), _jd_review(state), _cross_page(state), _directions(state), _audit(stats["audit"]),
         _jobs("成功投递明细", stats["delivered"], empty=True),
         _jobs("失败记录", stats["failed"]),
         _jobs("结果待确认的操作", outstanding),

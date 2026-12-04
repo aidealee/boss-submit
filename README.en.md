@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.5.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
+**boss-submit 1.6.0** is a WorkBuddy skill for job seekers on BOSS Zhipin (BOSS 直聘) using Windows 11. You choose the roles, work locations, minimum salary and cumulative success target. WorkBuddy reads job descriptions one at a time and records why each vacancy fits or falls outside your criteria. Once you confirm the scope, it contacts matching employers through Kimi WebBridge in Chrome. Each contact records its basis, including a site acknowledgement or a completed click on the send button.
 
 ## Install
 
@@ -25,7 +25,7 @@ In Dot, run `python3 scripts/serial_loop.py --step doctor` from the skill direct
 
 > Use boss-submit to set up my job search profile.
 
-Enter your search terms, minimum monthly salary (in thousands of yuan) and cumulative target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Set `location_mode` to `any` to consider jobs in all locations. To screen by a specific work city, use `target_city` for the mode and fill in the city name. To restrict keyword searches to that city, supply its nine-digit code from the BOSS URL. The skill checks work locations against the listing and full job description. A recommendation preference such as “Product Manager (Guangzhou)” can stay selected for a nationwide search. [Profile template](user_profile.example.json)
+Enter your search terms, minimum monthly salary (in thousands of yuan) and cumulative target. You can also specify experience, equally important career directions, employers to exclude and conditions for part-time work. Set `location_mode` to `any` to consider jobs in all locations. To screen by a specific work city, use `target_city` for the mode and fill in the city name. To restrict keyword searches to that city, supply its nine-digit code from the BOSS URL. The skill checks work locations against the listing and full job description. A saved recommendation preference can stay selected during a nationwide search. [Profile template](user_profile.example.json)
 
 If a run has its own profile, give WorkBuddy the file path and keep the data directory that holds your contact history. The top-level `profile_binding` in the `doctor` output identifies the profile it loaded, its SHA-256 and the effective location mode. To recover from an earlier city mismatch, resume with the current profile and let the skill check the page again. [Configuration and data (Chinese)](INSTALL.md#配置与数据)
 
@@ -36,13 +36,17 @@ If a run has its own profile, give WorkBuddy the file path and keep the data dir
 | Review each full JD before screening | Use boss-submit to read every full job description in this batch before screening. |
 | Start contacting employers | Use boss-submit to start today’s applications using my profile. |
 | Check progress | Show today’s boss-submit progress. |
-| Request three more confirmed contacts | Use boss-submit to contact three more employers. The round starts at zero and keeps the existing profile and contact history. |
+| Request additional confirmed contacts | Use boss-submit to reach the additional contact target given for this run. The round starts at zero and keeps the existing profile and contact history. |
 | Continue an existing run | Resume boss-submit from the last checkpoint. |
 | Finish and read the report | Finish this boss-submit run and generate the HTML report. |
 
 ## How it selects and tracks jobs
 
 For this run, use `init --screening-mode full_jd_first` to review every distinct loaded vacancy on recommendation and search pages. To save this preference, set `"screening_mode": "full_jd_first"` in the profile. WorkBuddy compares the role’s main duties with your profile after reading the full description. Approved jobs are contacted in priority order once the batch review is complete. The report lists vacancies whose identity or full description could not be verified, with the reason for each. The default `card_first` mode keeps the existing card screening workflow.
+
+A run can request separate filter groups and options for the recommendation page and keyword pages. The skill verifies the account, tab, keyword and selected controls before binding the resulting list URL.
+
+To use priority tiers across pages, give the agent the search terms, tier definitions, their order and the confirmed-delivery target for this run. It collects distinct jobs and reviews each full description across all specified pages before contacting candidates in tier order. An incomplete review that could affect the current tier, or an eligible job in that tier without confirmed delivery, pauses further progression. Reaching the run target ends the round. [Round plan format (Chinese)](INSTALL.md#本轮页面筛选和跨页分档)
 
 - **Find vacancies.** The skill starts with recommendations and processes listings in batches, in page order. After exhausting a page, WorkBuddy uses the titles and duties of jobs where a greeting was delivered, together with your profile, to choose the next search term. For equally important career directions, it tracks keyword coverage and applications separately.
 - **Read vacancies in the default mode.** Listing cards identify clear exclusions. WorkBuddy reads the full description of each remaining vacancy, cites evidence for duties, pay and career direction, checks the vacancy’s work address when you specify a city, and applies your preferences for recruiters, anonymous employers, insurance and part-time work.

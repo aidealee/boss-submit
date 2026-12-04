@@ -135,8 +135,119 @@
     account = header.match(/(?:你好|欢迎)[，,\s]+([^\n，,。!！]{1,16})(?:[\n，,。!！]|$)/)?.[1]?.trim() || "";
   }
   const city = text(first(s.city));
-  if (job.expectedUser && (account || op!=="inspect") && compact(account)!==compact(job.expectedUser)) {
+  if (job.expectedUser && (account || !["inspect","filter_state"].includes(op)) && compact(account)!==compact(job.expectedUser)) {
     return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
+  }
+  // Resolve a filter by its group and exact accessible label. Job cards and
+  // arbitrary links elsewhere on a list cannot act as filter controls.
+  const filterControl = (spec, requirements) => {
+    const norm = str => plain(str).replace(/\s+/gu," ").replace(/[：:]$/,"").trim();
+    const attr = (el,key) => el.getAttribute(key) || "";
+    const labelled = el => [attr(el,"aria-label"),attr(el,"title"),el.labels && [...el.labels].map(text).join(" "),
+      attr(el,"aria-labelledby").split(/\s+/).filter(Boolean).map(id=>text(document.getElementById(id))).join(" ")];
+    const has = (values,label) => values.some(v=>norm(v)===norm(label));
+    const labels = el => [...labelled(el),attr(el,"data-filter-group")];
+    const groups = all(s.filter_group+", select").filter(el=>visible(el) && !el.closest(s.cards) && !el.closest(s.panels));
+    let matching = groups.filter(el=>has(labels(el),spec.group) ||
+      all(s.filter_label,el).some(node=>has([...labelled(node),text(node)],spec.group)));
+    if (!matching.length && spec.query_key) {
+      matching = groups.filter(el=>{
+        const keys=[attr(el,"data-filter-key"),attr(el,"data-query-key"),el.tagName==="SELECT" && el.name];
+        const names=[...labels(el),...all(s.filter_label,el).filter(visible).map(text)].filter(Boolean);
+        return keys.includes(spec.query_key) && names.every(name=>requirements.some(req=>
+          req.group===spec.group && has([name],req.value)));
+      });
+    }
+    const leaves = nodes => nodes.filter(el=>!nodes.some(child=>child!==el && el.contains(child)));
+    const scopes = leaves(matching);
+    if (!scopes.length) {
+      const open = all(s.filter_panel_open).filter(el=>visible(el) && !el.closest(s.cards) && !el.closest(s.panels) &&
+        (attr(el,"aria-expanded")==="false" || el.hasAttribute("data-open-filters")));
+      if (open.length===1) return {state:"panel_closed",button:open[0]};
+    }
+    if (scopes.length!==1) return {state:scopes.length ? "ambiguous" : "missing"};
+    const scope = scopes[0];
+    const trigger = [scope,...all(s.filter_label,scope)].find(el=>visible(el) &&
+      has([...labels(el),text(el)],spec.group) &&
+      (el.matches("[aria-haspopup],[role='combobox'],button") || el!==scope));
+    const refs = [scope,trigger].filter(Boolean).flatMap(el=>[attr(el,"aria-controls"),attr(el,"aria-owns")])
+      .flatMap(ids=>ids.split(/\s+/)).filter(Boolean);
+    const roots = [scope,...refs.map(id=>document.getElementById(id)).filter(Boolean)];
+    const optionNodes = [...new Set(roots.flatMap(el=>all(s.filter_option,el)))].filter(el=>
+      !el.closest(s.cards) && !el.closest(s.panels));
+    const optionNames = el => [...labelled(el),text(el),el.tagName==="OPTION" ? el.label : ""].filter(Boolean);
+    const matchingOptions = optionNodes.filter(el=>has(optionNames(el),spec.value));
+    const options = leaves(matchingOptions);
+    const picked = el => el.selected===true || el.checked===true || el.matches(s.filter_selected) ||
+      (el.tagName==="LABEL" && el.control?.checked===true);
+    const summary = all(s.filter_summary,scope).some(el=>visible(el) &&
+      has([text(el),attr(el,"data-filter-value")],spec.value));
+    if (options.length>1) return {state:"ambiguous"};
+    const option = options[0];
+    let key = [scope,option,trigger].filter(Boolean).map(el=>attr(el,"data-query-key") ||
+      attr(el,"data-filter-key") || (el.tagName==="SELECT" ? el.name : "")).find(Boolean) || "";
+    const anchor = option?.closest("a[href]") || matchingOptions.find(el=>el.matches("a[href]"));
+    if (!key && anchor && job.filterBase) {
+      // An option's own list link can identify its filter field before a human
+      // completes the choice. Never learn a key from an unrelated URL drift.
+      const href = new URL(anchor.getAttribute("href"),url), base = new URL(job.filterBase);
+      if (href.origin===location.origin && plan.urls.paths.includes(href.pathname.replace(/\/$/,""))) {
+        const to = new URL(pageKey(href.href)), currentBase = new URL(pageKey(base.href));
+        const from = currentBase.searchParams, dest = to.searchParams;
+        const keys = [...new Set([...from.keys(),...dest.keys()])].filter(k=>
+          JSON.stringify(from.getAll(k))!==JSON.stringify(dest.getAll(k)));
+        if (to.pathname===currentBase.pathname && keys.length===1 && !["query","city"].includes(keys[0]) &&
+            href.pathname.replace(/\/$/,"")===location.pathname.replace(/\/$/,"")) key=keys[0];
+      }
+    }
+    if (matchingOptions.some(picked) || summary && (!option || !visible(option))) {
+      const requested = requirements.filter(item=>item.group===spec.group);
+      const extras = leaves(optionNodes.filter(el=>picked(el) && !el.matches(s.filter_apply)))
+        .filter(el=>optionNames(el).length && !requested.some(item=>has(optionNames(el),item.value)));
+      if (extras.length) return {state:"extra_selected",key};
+      const apply = [...new Set(roots.flatMap(el=>all(s.filter_apply,el)))].filter(el=>visible(el) &&
+        !el.disabled && attr(el,"aria-disabled")!=="true" && !el.closest(s.cards) && !el.closest(s.panels));
+      if (apply.length>1) return {state:"ambiguous",key};
+      return apply.length ? {state:"unapplied",key,button:apply[0]} : {state:"selected",key};
+    }
+    if (option && !option.disabled && attr(option,"aria-disabled")!=="true" &&
+        (visible(option) || option.tagName==="OPTION" && visible(option.closest("select")))) {
+      return {state:"available",key,button:option};
+    }
+    if (trigger && attr(trigger,"aria-expanded")!=="true") return {state:"closed",key,button:trigger};
+    return {state:"missing",key};
+  };
+  if (op==="filter_state" || op==="filter_choose" || job.boundFilters?.length) {
+    if (job.boundFilters?.length && job.expectedUser && account!==job.expectedUser) {
+      return failure("account_mismatch","已绑定页面的登录账号未能再次确认");
+    }
+    const requirements = job.boundFilters || job.filters || [];
+    const checks = requirements.map(spec=>filterControl(spec,requirements));
+    if (job.boundFilters?.length && checks.some(result=>result.state!=="selected")) {
+      return failure("page_filter_unverified","当前页面未能确认本轮已绑定的筛选状态");
+    }
+    if (op==="filter_state") return {url:pageKey(url,false),target_url:source,user:account,
+      city_code:new URL(url).searchParams.get("city")||"", states:checks.map(({state,key})=>({state,key}))};
+    if (op==="filter_choose") {
+      if (!account || account!==job.expectedUser) return failure("account_mismatch","操作筛选前未能确认本轮登录账号");
+      const ctrl=checks[job.index];
+      if (!ctrl || !ctrl.button || ctrl.state!==job.action) return {acted:false};
+      if (dialogs.some(dialog=>!dialog.contains(ctrl.button))) return failure("page_filter_unverified","筛选界面被对话框遮挡，请核实后恢复");
+      const el=ctrl.button;
+      if (el.closest("a[href]")) {
+        const dest=new URL(el.closest("a[href]").getAttribute("href"),url);
+        if (dest.origin!==location.origin || !plan.urls.paths.includes(dest.pathname.replace(/\/$/,"")) ||
+            dest.searchParams.get("query")!==new URL(url).searchParams.get("query")) {
+          return failure("wrong_landing","筛选链接会离开当前职位入口或关键词");
+        }
+      }
+      if (el.tagName==="OPTION") {
+        const select=el.closest("select");
+        el.selected=true;
+        for (const event of ["input","change"]) select.dispatchEvent(new Event(event,{bubbles:true}));
+      } else el.click();
+      return {acted:true};
+    }
   }
   if (op === "inspect") {
     const identified = jobCards().length;
@@ -158,8 +269,17 @@
       empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
     if (job.fullJdFirst) {
       const root = listScrollRoot(cards.at(-1)?.el || first(s.cards));
+      const anchors = [...cards.map(row=>row.el),...all(s.cards).filter(visible)];
+      const regions = all(s.list_container).filter(el=>visible(el) && !el.closest(s.panels) &&
+        !el.closest(s.cards) && (!anchors.length || anchors.some(row=>el.contains(row))));
+      const statusNodes = all(s.list_status).filter(el=>visible(el) && !el.closest(s.cards) && !el.closest(s.panels) &&
+        (regions.some(region=>region.contains(el) || region.nextElementSibling===el) ||
+         !anchors.length && el.matches(".job-list-empty,.search-no-result")));
+      const lineMatches = (node, terms) => text(node).split("\n").some(line=>terms.includes(plain(line)));
       Object.assign(result, {unidentified, account_name:account, source_url:source, position:root.scrollTop,
-        at_end:root.scrollTop + root.clientHeight >= root.scrollHeight - 1});
+        at_end:root.scrollTop + root.clientHeight >= root.scrollHeight - 1,
+        list_end_verified:statusNodes.some(el=>lineMatches(el,w.end)),
+        list_empty_verified:statusNodes.some(el=>el.matches(s.empty) && lineMatches(el,w.empty))});
     }
     return result;
   }

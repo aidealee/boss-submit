@@ -1,6 +1,6 @@
 # boss-submit 在 Windows 11 上的安装与使用
 
-本文适用于 boss-submit 1.5.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+本文适用于 boss-submit 1.6.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
 
 ## 安装
 
@@ -31,7 +31,7 @@ py -3 .\scripts\serial_loop.py --step doctor
 
 要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，需要关键词搜索时追加 `--keyword "搜索词"`。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
 
-不带搜索词时从推荐页开始，可以保留「产品经理（广州）」等求职意向和「实习」等页面筛选。按岗位实际工作城市筛选时，填 `"location_mode": "target_city"` 和 `target_city`；关键词搜索也需限定城市时，填城市选择器对应的九位 `city_code`。工作地点不限时填 `"location_mode": "any"`，保留旧城市名或编码也可以。此模式下关键词搜索不附加城市参数，岗位地址缺失、异地或驻场本身均不会淘汰岗位。旧画像未填 `location_mode` 时，依据 `target_city` 判断；空值、「不限」和「全国」均表示地点不限。
+不带搜索词时从推荐页开始，可以保留当前求职意向和页面筛选。按岗位实际工作城市筛选时，填 `"location_mode": "target_city"` 和 `target_city`；关键词搜索也需限定城市时，填城市选择器对应的九位 `city_code`。工作地点不限时填 `"location_mode": "any"`，保留旧城市名或编码也可以。此模式下关键词搜索不附加城市参数，岗位地址缺失、异地或驻场本身均不会淘汰岗位。旧画像未填 `location_mode` 时，依据 `target_city` 判断；空值、「不限」和「全国」均表示地点不限。
 
 画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。默认模式按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
 
@@ -47,12 +47,33 @@ py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
 
 推荐页和关键词搜索页都逐条核查本批已加载的不同岗位。卡片用于定位。WorkBuddy 读完完整正文后，以主要职责原文核对方向，按已有薪资等条件和投递优先级写下判定。身份无法核实或 JD 未读全的条目在本机单列「未完成核查」并记录原因。整批核查完成后按批准项的 `priority` 从小到大投递，同级保持核查顺序。发送前再次核对岗位、账号及去重台账。此模式使用串行入口完成核查和发送，独立批投脚本会提示回到串行流程。
 
+## 本轮页面筛选和跨页分档
+
+把推荐页和搜索页各自需要的筛选写在本轮提示词中。启用跨页分档时，同时给出搜索词、各档的判断依据、执行顺序和本轮新增确认送达目标。WorkBuddy 或 Dot 根据这次要求生成本地 JSON。下例的尖括号内容是待替换的占位符。
+
+```json
+{
+  "page_filters": {
+    "recommend": [{"group": "<推荐页筛选组>", "value": "<该组选项>"}],
+    "search": [{"group": "<搜索页筛选组>", "value": "<该组选项>"}]
+  },
+  "cross_page_priority": {
+    "tiers": ["<先处理的档名>", "<随后处理的档名>"],
+    "keywords": ["<本轮搜索词>"]
+  }
+}
+```
+
+- 仅需页面筛选时，提供 `page_filters`，用 `init --round-plan 文件`。可只指定一种页面；同一页面有多项要求时逐项列出。进入推荐页、切换搜索词或恢复时，技能核对标签、账号、搜索词和实际选中状态，再绑定最终网址。若筛选控件关联的查询参数需要显式声明，给该条件加 `query_key`，内容为界面实际使用的单一参数名。关键词、城市和跟踪参数由原有页面校验处理。
+- 跨页执行时，使用 `init --round-plan 文件 --additional N`，将 N 换成本轮目标。此模式自动逐岗核查完整 JD。`keywords` 按顺序列出本轮全部搜索词；只查推荐页时显式写空数组。`tiers` 按先后列出档名。执行 agent 从完整 JD 按提示词给每个批准项写 `tier` 和档内 `priority`。技能按岗位 ID 跨页去重，核查全部声明页面后，再按照档位和档内顺序联系。
+- 本轮确认送达数达到 N 时结束。当前档有合格岗位尚未确认送达、核查受阻或页面范围未能核实穷尽时，查看 `status` 的原因并按 `next` 处理。续跑使用同一数据目录的 `resume`。筛选和档位计划随本轮断点保存。
+
 ## 查看进度、续跑与汇报
 
 | 目的 | WorkBuddy 指令示例 | 对应步骤 |
 | --- | --- | --- |
 | 开始新会话，重置当轮页面、队列与换词进度 | 使用 boss-submit 开始今天的任务 | `--step init` |
-| 本轮新增确认送达 N 个岗位 | 使用 boss-submit，再投 3 个 | `--step init --additional 3` |
+| 本轮新增确认送达 N 个岗位 | 使用 boss-submit，再投 N 个 | `--step init --additional N` |
 | 查看今日、会话及累计数量 | 查看 boss-submit 进度 | `--step status` |
 | 接着上一次的岗位处理 | 使用 boss-submit 从断点继续 | `--step resume` |
 | 结束并生成 HTML | 结束本次 boss-submit 投递并生成汇报 | `--step finish` |
