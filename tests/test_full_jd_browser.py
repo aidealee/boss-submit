@@ -38,7 +38,7 @@ class ReviewTab(Browser):
             return {"target_url":URL, "user":self.expected_user, "rows":len(window["jobs"]), "empty":False}
         if name == "cards":
             return dict(account_name=self.expected_user, source_url=URL, position=self.position,
-                        at_end=self.position == len(self.windows)-1, **window)
+                        at_end=self.position == len(self.windows)-1) | window
         if name == "scroll":
             self.position = min(self.position + 1, len(self.windows)-1)
             return {}
@@ -57,6 +57,41 @@ class ReviewTab(Browser):
 
 
 class FullJdBrowserTests(unittest.TestCase):
+    def test_bottom_of_loaded_list_with_end_words_in_jd_can_load_another_card(self):
+        tab = ReviewTab([{"jobs": [card("seen")], "end": "没有更多", "at_end": True, "list_end_verified": False},
+                         {"jobs": [card("new")]}])
+        batch = tab.collect(["seen"], {})
+        self.assertEqual(["new"], [job["jobId"] for job in batch["new_jobs"]])
+        self.assertEqual(["cards", "scroll", "cards"], tab.actions)
+        self.assertFalse(batch["state"]["exhausted"])
+
+    def test_revisiting_after_scroll_budget_is_spent_reaches_new_jobs(self):
+        from tiers import resume_coverage
+        tab = ReviewTab([{"jobs": [card("seen")]}, {"jobs": [card("new")]}])
+        tab.timing["max_total_scrolls"] = 2
+        held = tab.collect(["seen"], {"total_scrolls": 2})["state"]
+        self.assertEqual("达到单页滚动上限", held["exhaust_reason"])
+        self.assertEqual(["cards"], tab.actions)
+        state = {"batch": held, "page": {"page_type": "search"}}
+        resume_coverage(state)
+        second = tab.collect(["seen"], state["batch"])
+        self.assertEqual(["new"], [job["jobId"] for job in second["new_jobs"]])
+        self.assertEqual(3, second["state"]["total_scrolls"])
+        self.assertFalse(second["state"]["exhausted"])
+
+    def test_repeated_scroll_on_same_jobs_has_no_verified_end_until_marker_appears(self):
+        tab = ReviewTab([{"jobs": [card("seen")]}])
+        tab.timing.update(stable_threshold=3, max_total_scrolls=10)
+        batch = tab.collect(["seen"], {})["state"]
+        self.assertEqual(3, tab.actions.count("scroll"))
+        self.assertEqual("连续滚动没有新增", batch["exhaust_reason"])
+        self.assertFalse(batch["exhaust_verified"])
+
+        tab.windows[0].update(end="Fixture end marker", list_end_verified=True)
+        observed = tab.collect(["seen"], batch)["state"]
+        self.assertTrue(observed["exhaust_verified"])
+        self.assertEqual("Fixture end marker", observed["exhaust_reason"])
+
     def test_wait_for_same_job_confirmation_before_counting_a_contact(self):
         base = dict(verified=True, button="", dialog=False, draft=False, stay=False, remaining=None, used=None)
         for observations, expected, kind in [
@@ -87,7 +122,7 @@ class FullJdBrowserTests(unittest.TestCase):
     def test_first_batch_includes_all_observed_ids_even_above_batch_size(self):
         first = [card(str(i)) for i in range(60)]
         tab = ReviewTab([{"jobs":first + [first[0]], "end":"end", "virtual":True},
-                         {"jobs":[first[-1], card("last")], "end":"end", "virtual":True}])
+                         {"jobs":[first[-1], card("last")], "end":"end", "list_end_verified":True, "virtual":True}])
         batch = tab.collect({"5"}, {"total_extracted":500})
         self.assertEqual(59, len(batch["jobs"]))
         self.assertEqual(["cards"], tab.actions)
@@ -126,7 +161,8 @@ class FullJdBrowserTests(unittest.TestCase):
         self.assertEqual(1, tab.actions.count("restore_list"))
 
     def test_newly_visible_jobs_on_displaced_window_before_restoring_collection_cursor(self):
-        tab = ReviewTab([{"jobs":[card("a")]}, {"jobs":[card("b")]}, {"jobs":[card("c")],"end":"end"}])
+        tab = ReviewTab([{"jobs":[card("a")]}, {"jobs":[card("b")]},
+                         {"jobs":[card("c")], "end":"end", "list_end_verified":True}])
         first = tab.collect([], {})
         second = tab.collect(["a"], first["state"])
         self.assertEqual(1, second["state"]["review_position"])
@@ -142,7 +178,7 @@ class FullJdBrowserTests(unittest.TestCase):
         self.assertTrue(end["state"]["exhausted"])
 
     def test_final_loaded_window_check_picks_up_late_arrivals_without_moving_or_reopening_the_page(self):
-        tab = ReviewTab([{"jobs":[card("first")]}, {"jobs":[card("last")], "end":"end"}])
+        tab = ReviewTab([{"jobs":[card("first")]}, {"jobs":[card("last")], "end":"end", "list_end_verified":True}])
         first = tab.collect([], {})
         end = tab.collect(["first"], first["state"])
         tab.read_complete(first["jobs"][0])

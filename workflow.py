@@ -317,7 +317,7 @@ class Workflow:
             return "evolve"
         if phase == "tier_discovery":
             if self.s["cross_page"].get("deferred_keywords"):
-                return "set-keywords / revisit-source"
+                return "set-keywords / revisit-source" if tiers.adaptive(self.s) else "revisit-source"
             return "set-keywords / seal-discovery"
         if (self.can_pause_source() and self.s["page"]["page_type"] == "recommend"
                 and tiers.pending_keywords(self.s)):
@@ -475,6 +475,8 @@ class Workflow:
             self.s["page"].update(snapshot["page"])
             del parked[keyword or ""]
             del self.s["pending_page"]
+            if self.s["jd_batch_stage"] == "coverage_hold":
+                tiers.resume_coverage(self.s)
             self.location_rechecked()
             if self.s["phase"] == "queue" and self.s.get("jd_batch_stage") == "review":
                 full_jd.advance(self)
@@ -531,7 +533,7 @@ class Workflow:
         p.update(page_type="search" if keyword else "recommend", current_keyword=keyword or "",
                  pages_processed=p["pages_processed"] + 1,
                  page_start_delivered=self.ledger.stats(self.s["session_id"])["cumulative"]["success"])
-        if tiers.adaptive(self.s):
+        if tiers.enabled(self.s):
             p["source_number"] = p["pages_processed"]
         self.s.update(phase="confirm" if first_source else "batch", batch=blank_batch(), window=[], queue=[],
                       seen_ids=[], page_done_ids=[], processed=[], current_jd=None, decision=None,
@@ -763,7 +765,7 @@ class Workflow:
 
     def end_page(self):
         p = self.s["page"]
-        if p["page_type"] == "search":
+        if p["page_type"] == "search" and self.s["batch"].get("exhaust_verified"):
             for run in reversed(p["keyword_runs"]):
                 if run["keyword"] == p["current_keyword"]:
                     run["exhausted"] = True
@@ -1177,7 +1179,8 @@ class Workflow:
         parked[page["current_keyword"]] = {
             "phase": s["phase"], "target": dict(target), "account_name": s["account_name"],
             "progress": deepcopy({key: s[key] for key in SOURCE_PROGRESS}),
-            "page": {key: page[key] for key in ("page_type", "current_keyword", "source_number", "page_start_delivered")}}
+            "page": {"page_type": page["page_type"], "current_keyword": page["current_keyword"],
+                     "source_number": full_jd.page_number(s), "page_start_delivered": page["page_start_delivered"]}}
 
     def start_delivery(self):
         reason = self.args.reason.strip()
@@ -1195,7 +1198,7 @@ class Workflow:
         keyword, reason = self.args.keyword.strip(), self.args.reason.strip()
         if (keyword not in plan.get("deferred_keywords", {}) or keyword not in plan.get("parked_sources", {})
                 or not reason or plan.get("early_delivery") or plan.get("discovery_sealed")):
-            raise ValueError("需指明因本轮条件暂缓的原搜索词及值得续查的新依据。")
+            raise ValueError("需指明已暂缓的原搜索词及值得续查的新依据。")
         plan["condition_events"].append({"action": "revisit", "keyword": keyword, "reason": reason,
                                          "counts": dict(plan.get("condition_counts", {}).get(keyword, {}))})
         del plan["deferred_keywords"][keyword]
@@ -1207,7 +1210,7 @@ class Workflow:
     def evolve(self):
         if tiers.enabled(self.s):
             s = self.s
-            if tiers.at_review_boundary(s) and self.args.reason.strip():
+            if s["phase"] in {"batch", "queue"} and tiers.at_review_boundary(s) and self.args.reason.strip():
                 if not tiers.trigger(self, "switch", self.args.reason.strip()):
                     raise ValueError("没有可据此提前离开当前词的自定义条件或现场核查记录。")
                 self.save()

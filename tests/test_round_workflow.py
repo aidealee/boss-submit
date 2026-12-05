@@ -599,6 +599,95 @@ class RoundWorkflow(unittest.TestCase):
         self.assertIn("Synthetic scroll budget", str(self.state["cross_page"]["blockers"]))
         self.assertEqual([], self.contacts())
 
+    def test_stalled_keyword_is_resumable_while_other_keywords_keep_their_review_order(self):
+        self.site.pages = {QUERY: ["shared"], "second": ["shared", "late-card"]}
+        self.site.verified_end = False
+        self.start_discovery([QUERY, "second"], recommend=False)
+        original = self.state["target_page"]
+        self.review(["shared"])
+        self.assertEqual("tier_next_page", self.state["phase"])
+        before = self.state["cross_page"]["candidates"]["shared"]
+        coverage = self.step("status")["cross_page_priority"]
+        self.assertEqual([], coverage["finished_pages"])
+        parked = next(item for item in coverage["unfinished_sources"] if item["keyword"] == QUERY)
+        self.assertIn("Synthetic scroll budget", parked["reason"])
+        self.assertFalse(self.state["page"]["keyword_runs"][0]["exhausted"])
+
+        self.step("resume")
+        self.step("evolve")
+        self.site.verified_end = True
+        self.review(["late-card"])
+        self.assertEqual(["second"], self.state["cross_page"]["finished_pages"])
+        self.assertEqual(before, self.state["cross_page"]["candidates"]["shared"])
+        self.assertEqual("tier_discovery", self.state["phase"])
+        with self.assertRaises(ValueError):
+            self.step("seal-discovery")
+
+        self.site.pages[QUERY].append("newly-visible")
+        self.step("revisit-source", "--keyword", QUERY, "--reason", "Another result appeared on the original list.")
+        self.assertEqual(original, self.state["target_page"])
+        self.review(["newly-visible"])
+        self.assertEqual(["second", QUERY], self.state["cross_page"]["finished_pages"])
+        self.assertTrue(self.state["page"]["keyword_runs"][0]["exhausted"])
+        self.assertEqual(["shared", "late-card", "newly-visible"],
+                         [key for op, key, _ in self.site.events if op == "read"])
+        self.step("seal-discovery")
+        self.assertEqual("late-card", self.state["queue"][0]["jobId"])
+        self.assertEqual([], self.contacts())
+
+    def test_resume_of_legacy_fixed_keyword_coverage_hold_switches_and_keeps_approved_jobs(self):
+        self.plan["cross_page_priority"].update(include_recommendation=False, keywords=[QUERY, "second"])
+        write_json(self.criteria, self.plan)
+        self.site.pages = {QUERY: ["earlier"], "second": ["later"]}
+        self.step("init", "--additional", "1", "--round-plan", str(self.criteria))
+        self.step("next-batch")
+        self.step("build-queue")
+        self.review_card("earlier")
+        # 1.10.0 stored this state after checking the mounted window without a verified end.
+        checkpoint = Checkpoint(self.root)
+        saved = checkpoint.state
+        saved["page"].pop("source_number", None)
+        saved.update(phase="tier_hold", jd_batch_stage="coverage_hold", next_index=0, current_index=0)
+        reason = "连续滚动没有新增"
+        saved["batch"].update(exhausted=True, exhaust_verified=False, exhaust_reason=reason,
+                              stable=3, total_scrolls=8, review_position=20)
+        saved["cross_page"]["blockers"] = [{"kind": "page", "keyword": QUERY, "reason": reason}]
+        checkpoint.save()
+        candidate = saved["cross_page"]["candidates"]["earlier"]
+
+        resumed = self.step("resume")
+        self.assertEqual("tier_next_page", resumed["phase"])
+        self.assertEqual([], self.state["cross_page"]["finished_pages"])
+        self.assertEqual(candidate, self.state["cross_page"]["candidates"]["earlier"])
+        self.step("resume")
+        events = self.state["cross_page"]["condition_events"]
+        self.assertEqual([("defer_coverage", reason)], [(event["action"], event["reason"]) for event in events])
+        self.step("evolve")
+        self.review(["later"])
+        self.assertEqual(["second"], self.state["cross_page"]["finished_pages"])
+        self.assertNotEqual("delivery", self.state["jd_batch_stage"])
+        self.site.pages[QUERY].append("on-revisit")
+        self.step("revisit-source", "--keyword", QUERY, "--reason", "New results appeared.")
+        resumed_batch = self.state["batch"]
+        self.assertEqual((8, 8, 20), (resumed_batch["scroll_budget_start"], resumed_batch["total_scrolls"],
+                                      resumed_batch["review_position"]))
+        self.review(["on-revisit"])
+        self.assertEqual("delivery", self.state["jd_batch_stage"])
+        self.assertEqual([], self.contacts())
+
+    def test_unverified_end_keeps_an_ordinary_keyword_run_incomplete(self):
+        write_json(self.criteria, {"page_filters": self.filters})
+        self.site.pages = {"": [], QUERY: []}
+        self.step("init", "--round-plan", str(self.criteria))
+        self.step("next-batch")
+        self.step("evolve")
+        self.step("navigate-search", "--keyword", QUERY)
+        self.site.verified_end = False
+        self.step("next-batch")
+        self.assertEqual("evolve", self.state["phase"])
+        self.assertFalse(self.state["page"]["keyword_runs"][0]["exhausted"])
+        self.assertEqual([], self.contacts())
+
     def test_releases_only_finished_idle_search_after_new_binding_is_durable(self):
         # Capture closure at the bridge boundary, after reloading the actual checkpoint.
         self.site.pages.update({QUERY: ["rejected-card"], "second": ["rejected-card", "late-card"], "third": ["low-card"]})

@@ -1099,6 +1099,7 @@ class Browser:
         last_window = None
         stable = 0
         empty_reads = 0
+        verified_end = verified_empty = False
         frontier = state.get("review_position")
         while True:
             obs = self._op("cards")
@@ -1145,13 +1146,16 @@ class Browser:
             state["review_position"] = obs["position"]
             stable = stable + 1 if window == last_window else 0
             last_window = window
-            reason = ("页面明确显示无结果" if obs.get("empty") and not obs["jobs"] and not obs.get("unidentified") else
-                      obs.get("end") if obs.get("end") and obs.get("at_end") else
-                      "达到单页滚动上限" if total >= timing["max_total_scrolls"] else
-                      "连续滚动没有新增" if stable >= timing["stable_threshold"] else "")
+            has_rows = bool(obs["jobs"] or obs.get("unidentified"))
+            verified_end = bool(obs.get("list_end_verified") and obs.get("at_end"))
+            verified_empty = bool(obs.get("list_empty_verified") and not has_rows)
+            reason = ("页面明确显示无结果" if verified_empty else
+                      (obs.get("end") or "列表已显示结束标记") if verified_end else
+                      "达到单页滚动上限" if has_rows and total - state.get("scroll_budget_start", 0) >= timing["max_total_scrolls"] else
+                      "连续滚动没有新增" if has_rows and stable >= timing["stable_threshold"] else "")
             if pending or changed or reason:
                 break
-            if not obs["jobs"] and not obs.get("unidentified"):
+            if not has_rows:
                 empty_reads += 1
                 if empty_reads >= timing["landing_checks"]:
                     raise BrowserError("empty_list", "当前列表连续读取均无岗位卡或无结果提示")
@@ -1164,9 +1168,7 @@ class Browser:
         if not loaded_only:
             state.update(total_scrolls=total, stable=stable, sample_count=len(obs["jobs"]),
                          exhausted=bool(reason), exhaust_reason=reason or "")
-            state["exhaust_verified"] = bool(reason and (
-                (obs.get("list_empty_verified") and not obs["jobs"] and not obs.get("unidentified")) or
-                (obs.get("list_end_verified") and obs.get("at_end"))))
+            state["exhaust_verified"] = verified_end or verified_empty
         state.update(remaining=obs.get("remaining"), used=obs.get("used"), unidentified_keys=sorted(known_unknowns))
         if obs.get("virtual"):
             state["virtualized"] = True

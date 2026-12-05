@@ -127,7 +127,7 @@ def _status(state, plan_version):
         ("页面", page.get("page_type")), ("关键词", page.get("current_keyword")),
         ("已处理页面", page.get("pages_processed")), ("批次", batch.get("batch_num")),
         ("当前页卡片", batch.get("total_cards")), ("当前页已采集", batch.get("total_extracted")),
-        ("当前页滚动", batch.get("total_scrolls")), ("页面结束原因", batch.get("exhaust_reason")),
+        ("当前页滚动", batch.get("total_scrolls")), ("本次停止采集原因", batch.get("exhaust_reason")),
         ("会话累计采集", state.get("total_new_all")), ("会话累计滚动", state.get("total_scrolls_all")),
         ("会话累计批次", state.get("total_batches_all")), ("结束说明", state.get("finish_note")),
         ("岗位序号", state.get("current_index")),
@@ -204,7 +204,7 @@ def _cross_page(state):
     events = progress.get("condition_events", [])
     transitions = ""
     if events:
-        actions = {"switch": "按条件换词", "deliver": "转入投递", "revisit": "恢复暂缓来源"}
+        actions = {"defer_coverage": "未核实页尾，暂缓续查", "switch": "按条件换词", "deliver": "转入投递", "revisit": "恢复暂缓来源"}
         entries = []
         for event in events:
             observed = event.get("counts", {})

@@ -295,6 +295,34 @@ def _hold(state, blockers):
     state.update(phase="tier_hold", next_index=0, current_index=0, decision=None, current_jd=None)
 
 
+def _defer_search_coverage(flow):
+    """Park an unverified search frontier without counting it as a completed source."""
+    state = flow.s
+    plan = state["cross_page"]
+    keyword = state["page"]["current_keyword"]
+    if state["page"]["page_type"] != "search" or not keyword:
+        return False
+    reason = state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
+    event = {"action": "defer_coverage", "keyword": keyword, "reason": reason,
+             "total_scrolls": state["batch"].get("total_scrolls", 0)}
+    state["batch"]["exhausted"] = False
+    flow.park_source()
+    plan.setdefault("condition_events", []).append(event)
+    plan.setdefault("deferred_keywords", {})[keyword] = event
+    plan["blockers"] = []
+    state["phase"] = "tier_next_page" if next_source(state) is not None else "tier_discovery"
+    return True
+
+
+def resume_coverage(state):
+    """Keep the collection cursor and cumulative scrolls, with a fresh bounded attempt."""
+    batch = state["batch"]
+    batch.update(exhausted=False, exhaust_reason="", exhaust_verified=False, stable=0)
+    if state["page"]["page_type"] == "search":
+        batch["scroll_budget_start"] = batch.get("total_scrolls", 0)
+    state.update(jd_batch_stage="collect_more", phase="batch")
+
+
 def end_window(flow):
     """Finish a reviewed batch without releasing contacts while any source is open."""
     state = flow.s
@@ -311,6 +339,7 @@ def end_window(flow):
         state["jd_batch_stage"] = "coverage_hold"
         reason = state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
         _hold(state, [{"kind": "page", "keyword": keyword, "reason": reason}])
+        _defer_search_coverage(flow)
         return
     flow.end_page()
     if keyword not in plan["finished_pages"]:
@@ -318,7 +347,7 @@ def end_window(flow):
     if next_source(state) is not None:
         state["phase"] = "tier_next_page"
         return
-    if adaptive(state) and not plan["discovery_sealed"]:
+    if plan.get("deferred_keywords") or (adaptive(state) and not plan["discovery_sealed"]):
         state["phase"] = "tier_discovery"
         return
     advance(flow)
@@ -397,9 +426,9 @@ def resume(flow):
     if state.get("phase") != "tier_hold":
         return
     if state.get("jd_batch_stage") == "coverage_hold":
-        state["batch"].update(exhausted=False, exhaust_reason="", exhaust_verified=False)
-        state.update(jd_batch_stage="collect_more", phase="batch")
-        plan["blockers"] = []
+        if not _defer_search_coverage(flow):
+            resume_coverage(state)
+            plan["blockers"] = []
         return
     advance(flow)
     if state["phase"] != "tier_hold":
@@ -523,19 +552,22 @@ def summary(state):
             "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
             "source_strategy": plan.get("source_strategy", "fixed"),
             "include_recommendation": plan.get("include_recommendation", True)}
-    if adaptive(state):
+    if adaptive(state) or plan.get("deferred_keywords"):
         exclude = None
         if (state.get("target_page") and state.get("phase") in {"confirm", "batch", "build", "queue", "judgment", "decide"}
-                and not plan["discovery_sealed"]):
+                and not plan.get("discovery_sealed")):
             exclude = state["page"]["current_keyword"]
-        info.update(discovery_sealed=plan["discovery_sealed"], pending_keywords=pending_keywords(state),
-                    next_source=next_source(state, exclude=exclude), parked_sources=list(plan.get("parked_sources", {})),
+        info.update(pending_keywords=pending_keywords(state), next_source=next_source(state, exclude=exclude),
+                    parked_sources=list(plan.get("parked_sources", {})),
                     source_results=_source_results(state))
-    if plan.get("discovery_policy"):
+    if adaptive(state):
+        info["discovery_sealed"] = plan["discovery_sealed"]
+    if plan.get("discovery_policy") or plan.get("condition_events"):
         info.update(condition_counts=plan.get("condition_counts", {}), condition_events=plan.get("condition_events", []),
                     ready_by_tier=_ready_counts(state), early_delivery=plan.get("early_delivery"),
                     deferred_keywords=list(plan.get("deferred_keywords", {})),
                     unfinished_sources=[{"keyword": kw, "phase": snap.get("phase", "batch"),
+                                         "reason": plan.get("deferred_keywords", {}).get(kw, {}).get("reason", ""),
                                          "pending_job_ids": [j["jobId"] for j in snap["progress"]["queue"]
                                             if j["jobId"] not in snap["progress"]["jd_batch_reviews"]]}
                                         for kw, snap in plan.get("parked_sources", {}).items()])
