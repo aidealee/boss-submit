@@ -150,7 +150,7 @@ def stage(flow, job, jd, decision, status):
 def skip(flow, job, status, detail):
     state, key = flow.s, job["jobId"]
     plan = state["cross_page"]
-    if state["jd_batch_stage"] == "delivery":
+    if state["jd_batch_stage"] in {"immediate", "delivery"}:
         candidate = plan["candidates"][key]
         candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
     elif status == "incomplete":
@@ -161,7 +161,7 @@ def skip(flow, job, status, detail):
 
 def note_outcome(flow, row):
     state = flow.s
-    if not enabled(state) or state.get("jd_batch_stage") != "delivery":
+    if not enabled(state) or state.get("jd_batch_stage") not in {"immediate", "delivery"}:
         return
     candidate = state["cross_page"]["candidates"][row["jobId"]]
     candidate.update(status="confirmed" if is_confirmed_delivery(row) else "unconfirmed",

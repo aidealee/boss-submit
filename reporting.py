@@ -158,6 +158,8 @@ def _jd_review(state):
         batch_status = "<p>本窗口的岗位已核查，继续采集同一批次的岗位。</p>"
     elif stage == "verify_window":
         batch_status = "<p>正在核对列表中是否有阅读期间新加载的岗位。</p>"
+    elif stage == "immediate":
+        batch_status = "<p>当前岗位符合本轮指定的即时类别，正在复核岗位或核对回执。</p>"
     elif stage == "delivery" and not tiers.enabled(state):
         batch_status = "<p>本批核查已结束，当前按批准项的优先级处理投递。</p>"
     detail = ""

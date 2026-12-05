@@ -84,6 +84,28 @@ const run = vm.runInNewContext(fs.readFileSync('page-ops.js', 'utf8'),
 panel.dataset.jobId = job.jobId;
 const detail = () => run(plan, 'detail', job, 'chrome', false);
 const good = detail();
+// Both native action decisions see the field in the mounted card at click time.
+const model = card.__vue__.$props.data, start = element(plan.words.start[0]);
+const draft = element(plan.words.draft[0]), send = element(plan.words.send[0]);
+const clicks = [];
+start.click = () => clicks.push('begin');
+send.click = () => clicks.push('send');
+panel.children.set(s.start_chat, [start]);
+draft.children.set(s.dialog_button, [send]);
+model.brandIndustry = 'Fixture field at approval';
+const approved = run(plan, 'detail', {...job, immediateReview:true}, 'chrome', false);
+const action = op => run(plan, op, {...job, expectedJD:approved.jd_text,
+  immediateFields:{industry:approved.industry}}, 'chrome', false);
+model.brandIndustry = 'Changed field';
+const staleBegin = action('begin');
+model.brandIndustry = approved.industry;
+const validBegin = action('begin');
+document.children.set(s.dialog, [draft]);
+model.brandIndustry = 'Changed again before send';
+const staleSend = action('send');
+model.brandIndustry = approved.industry;
+const validSend = action('send');
+document.children.set(s.dialog, []);
 panel.dataset.jobId = 'unrelated-id';
 const wrongId = detail();
 panel.dataset.jobId = job.jobId;
@@ -94,12 +116,18 @@ title.innerText = 'Agent ML运维';
 const wrongTitle = detail();
 card.__vue__.$props.data.jobName = 'Agent ML运维';
 const wrongCard = detail();
-console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard]));
+console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
+  approved.industry, staleBegin, validBegin, staleSend, validSend, clicks]));
 """
         result = subprocess.run(["node", "-e", fixture, json.dumps(APPROVED)], cwd=ROOT, capture_output=True, check=True)
-        good, wrong_id, wrong_company, wrong_title, wrong_card = json.loads(result.stdout)
+        (good, wrong_id, wrong_company, wrong_title, wrong_card, industry, stale_begin,
+         valid_begin, stale_send, valid_send, clicks) = json.loads(result.stdout)
         self.assertTrue(good["ready"])
         self.assertEqual("panel_id", good["identity_basis"])
         for rejected in (wrong_id, wrong_company, wrong_title):
             self.assertFalse(rejected["ready"])
         self.assertEqual("job_identity_unverified", wrong_card["error"])
+        self.assertEqual("Fixture field at approval", industry)
+        self.assertEqual(("stale_job", "stale_job"), (stale_begin["error"], stale_send["error"]))
+        self.assertTrue(valid_begin["clicked"] and valid_send["clicked"])
+        self.assertEqual(["begin", "send"], clicks)

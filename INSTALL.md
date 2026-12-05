@@ -1,55 +1,37 @@
-# boss-submit 在 Windows 11 上的安装与使用
+# Windows 安装与使用
 
-本文适用于 boss-submit 1.7.0。WorkBuddy 负责读 JD、判断岗位和调度每一步。Python 管理本地记录，并把浏览器操作交给 Chrome 中现有的 Kimi WebBridge。需要 Python 3.9 或更高版本，运行依赖均在 Python 标准库内。
+适用于 boss-submit 1.8.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
 
 ## 安装
 
-1. 解压完整压缩包，进入含有 `SKILL.md` 和 `install.ps1` 的目录。
-2. 在该目录打开 PowerShell，运行下面的命令。安装位置是当前 Windows 用户的 `~\.workbuddy\skills\boss-submit`。
+1. 在 Windows 11 安装 WorkBuddy，确认可用的 Python 为 3.9 或更高版本。技能运行只需要标准库。
+2. 下载并解压完整仓库。在含 `SKILL.md` 和 `install.ps1` 的目录打开 PowerShell，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`。该执行策略仅适用于本次子进程。
+3. 安装位置为 `%USERPROFILE%\.workbuddy\skills\boss-submit`。打开新的 WorkBuddy 对话。如未发现该技能，重启 WorkBuddy 后再打开新对话。
 
-   ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+升级已有安装时，先等待当前步骤结束，再从新解压的包执行同一命令。安装器按清单更新，并通过安装回执识别本地修改。如果提示受管文件有改动，先对照新旧文件处理冲突。画像、台账和断点使用[数据目录](#配置与数据)。
 
-3. 打开一个新的 WorkBuddy 对话，输入「使用 boss-submit，帮我建立求职画像」。若 WorkBuddy 尚未发现技能，重新启动 WorkBuddy 后再打开新对话。已同时安装原版的用户可直接在对话中指定 `boss-submit`。
+## 连接 Chrome 并首次读岗
 
-这条命令中的执行策略仅适用于该 PowerShell 子进程。安装器只处理随包列出的技能文件。更新时先结束正在运行的步骤，再从新解压的目录运行同一条命令。遇到改过的本地程序或规则文件，安装器会在复制前指出冲突文件并停止。请对照新旧文件合并改动，将两处的该文件同步为自己确认的版本，再运行安装器。遇到同名且没有本安装器记录的目录会保留现场。
-
-## 首次使用
-
-在 Google Chrome 中打开求职时使用的浏览器配置文件，登录 BOSS 直聘。在同一配置文件启用 Kimi WebBridge 并连接本机服务。首次安装请使用官方 Chrome 扩展和 Kimi 指南中的 Windows「搭配 Local Agent」步骤。已有服务可以沿用。Skill 只调用普通 WebBridge 接口，扩展在内部执行所需的 CDP 操作。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
-
-WorkBuddy 可以代为执行以下命令。手动运行时，先切换到已安装的技能目录；若电脑使用 `python` 命令，请把下面的 `py -3` 替换成相应的 Python 3.9+ 解释器。
+在求职使用的 Chrome 配置文件中登录 BOSS 直聘，启用 Kimi 浏览器扩展，按官方 Windows「搭配 Local Agent」说明连接本机服务。已有连接可继续使用。技能通过扩展普通接口操作。底层浏览器操作由扩展管理。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
 
 ```powershell
 Set-Location (Join-Path $env:USERPROFILE '.workbuddy\skills\boss-submit')
 py -3 .\scripts\serial_loop.py --step setup
 py -3 .\scripts\serial_loop.py --step doctor
+py -3 .\scripts\serial_loop.py --step probe-read
 ```
 
-`setup` 可从模板建立个人画像，默认文件是数据目录内的 `user_profile.json`。填写搜索词列表 `search_keywords`、月薪下限 `min_salary_k`（千元/月）和累计成功目标 `daily_target`。示例中的偏好开关也会生效，尤其要核对猎头、匿名雇主、保险和兼职条件。可在 `role_summary`、`experience`、`domain_description` 中补充个人经历和职能边界，`prefer`、`avoid` 及黑名单用于具体偏好。`doctor` 用于检查环境，按返回的原因处理连接或配置问题。
+`setup` 将[模板](user_profile.example.json)复制为本机画像。核对其中会生效的方向、`search_keywords`、`min_salary_k`（千元/月）、`daily_target`、偏好开关及排除项，用自己的要求填写。可在 `role_summary`、`experience` 和 `domain_description` 补充职能边界和经历。`doctor` 检查环境及已加载的配置，`probe-read` 只读一条完整 JD。要验证关键词页，给 `probe-read` 加 `--keyword "本轮搜索词"`。
 
-要确认 Chrome 能读到真实职位，在 WorkBuddy 说「使用 boss-submit，只读核对一条岗位卡片和完整 JD」。也可在技能目录运行 `py -3 .\scripts\serial_loop.py --step probe-read`，需要关键词搜索时追加 `--keyword "搜索词"`。该步骤打开职位详情、核对岗位身份和正文，读完即结束，不发送招呼或写入投递记录、断点。遇到登录或安全验证时，在 Chrome 中处理后再运行。
-
-不带搜索词时从推荐页开始，可以保留当前求职意向和页面筛选。按岗位实际工作城市筛选时，填 `"location_mode": "target_city"` 和 `target_city`；关键词搜索也需限定城市时，填城市选择器对应的九位 `city_code`。工作地点不限时填 `"location_mode": "any"`，保留旧城市名或编码也可以。此模式下关键词搜索不附加城市参数，岗位地址缺失、异地或驻场本身均不会淘汰岗位。旧画像未填 `location_mode` 时，依据 `target_city` 判断；空值、「不限」和「全国」均表示地点不限。
-
-画像填好后，可在 WorkBuddy 说「使用 boss-submit，按我的画像开始今天的投递」。技能会先展示目标和方向供确认。推荐页和搜索词构成外层循环，各页面分批加载，批内依照卡片顺序逐岗处理。默认模式按岗位 ID 对齐卡片、筛查明确排除项；其余岗位由 WorkBuddy 读取详情、核对证据并写下判定。批准的岗位通过页面沟通流程尝试投递，以页面回执记录结果。
+限定岗位实际工作城市时填 `location_mode: "target_city"` 和 `target_city`。要同时限定搜索城市，再填 BOSS 城市选择器对应的九位 `city_code`。地点不限时使用 `location_mode: "any"`，也可仅给当轮命令传 `--location-mode any`。求职意向的城市描述界面设置。岗位所在地根据卡片地址及 JD 中的实际要求核对。
 
 ## 先读完整 JD，再筛选
 
-向 WorkBuddy 说「使用 boss-submit，本轮先读完整 JD，再筛选」。在技能目录可用以下命令初始化本轮模式。
-
-```powershell
-py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
-```
-
-要作为长期偏好，在画像设置 `"screening_mode": "full_jd_first"`。旧画像默认 `card_first`，也可在新一轮用 `init --screening-mode card_first` 选择卡片初筛。继续已启动的任务用 `resume`。
-
-推荐页和关键词搜索页都逐条核查本批已加载的不同岗位。卡片用于定位。WorkBuddy 读完完整正文后，以主要职责原文核对方向，按已有薪资等条件和投递优先级写下判定。身份无法核实或 JD 未读全的条目在本机单列「未完成核查」并记录原因。普通完整 JD 模式在整批核查完成后按批准项的 `priority` 从小到大投递，同级保持核查顺序。跨页分档模式在所有来源核查完毕并结束探索后统一排序。发送前再次核对岗位、账号及去重台账。此模式使用串行入口完成核查和发送，独立批投脚本会提示回到串行流程。
+默认 `card_first` 先筛卡片。给 `init` 加 `--screening-mode full_jd_first`，或在画像中设置 `"screening_mode": "full_jd_first"`，即可让执行 AI 先读完本批已经加载的不同岗位。身份或详情无法核实的条目会单列「未完成核查」。完整 JD 模式始终使用串行入口。普通完整 JD 批次按 `priority` 从小到大处理全部批准项。跨来源与按类别立即联系的时机见下节。
 
 ## 本轮页面筛选和跨页分档
 
-把推荐页和搜索页各自需要的筛选写在本轮提示词中。启用跨页分档时，给出各档的判断依据、顺序和本轮新增确认送达目标。WorkBuddy 或 Dot 使用你指定的词，也可以根据最高档的职责要求自行拟定起始词，再生成本地 JSON。下例的尖括号内容是待替换的占位符。
+执行 AI 将提示词中的筛选和档位整理成本机 UTF-8 JSON。为所需页面列出界面实际显示的筛选组和选项。只要求页面筛选时，计划只需 `page_filters`。下例使用占位符。
 
 ```json
 {
@@ -58,51 +40,85 @@ py -3 scripts/serial_loop.py --step init --screening-mode full_jd_first
     "search": [{"group": "<搜索页筛选组>", "value": "<该组选项>"}]
   },
   "cross_page_priority": {
-    "tiers": ["<先处理的档名>", "<随后处理的档名>"],
-    "keywords": ["<最高档的起始搜索词>"],
+    "tiers": ["<首档名称>", "<下一档名称>"],
+    "keywords": ["<首个搜索词>"],
     "include_recommendation": true
   }
 }
 ```
 
-- 仅需页面筛选时，提供 `page_filters`，用 `init --round-plan 文件`。可只指定一种页面；同一页面有多项要求时逐项列出。进入推荐页、切换搜索词或恢复时，技能核对标签、账号、搜索词和实际选中状态，再绑定最终网址。若筛选控件关联的查询参数需要显式声明，给该条件加 `query_key`，内容为界面实际使用的单一参数名。关键词、城市和跟踪参数由原有页面校验处理。
-- 跨页执行用 `init --round-plan 文件 --additional N`，将 N 换成本轮新增确认送达目标。`tiers` 按先后列出档名，`keywords` 按预期匹配度列出起始词。新计划默认使用 `"source_strategy": "adaptive"`。有起始词时从首词搜索页开始，首个来源通过页面筛选校验后执行 `confirm`。推荐页默认作为补充，`include_recommendation: false` 表示只查搜索页。要沿用先推荐、后按固定词表搜索的流程，可在 `cross_page_priority` 设置 `"source_strategy": "fixed"`。固定模式沿用原有的页面顺序和投递时机。升级前的断点按原有流程恢复。
-- 本轮确认送达数达到 N 时结束。当前档有合格岗位尚未确认送达、核查受阻或页面范围未能核实穷尽时，查看 `status` 的原因并按 `next` 处理。续跑使用同一数据目录的 `resume`。筛选和档位计划随本轮断点保存。
+用 `init --round-plan 文件` 加载计划，跨页分档还需 `--additional N` 指定本轮新增确认送达目标。此模式自动采用完整 JD 核查。筛选控件有明确的查询字段时，可附 `query_key`。关键词、城市和跟踪字段由页面核验处理。进入新页或恢复时，须同时核对账号、来源、关键词与实际选中项，最终绑定本次筛选完成后的网址。
 
-### 依据搜索结果调整下一页
+| 计划项 | 用途 |
+| --- | --- |
+| `tiers` | 按投递顺序排列的档名。批准项须填写其中的 `tier` 和正整数 `priority`。 |
+| `keywords` | 按本轮最高档职责选定的起始词。执行 AI 可采用用户指定的词，或根据本轮条件拟词。 |
+| `include_recommendation` | 默认 `true`，将推荐页作为补充来源。`false` 表示只查关键词页。 |
+| `source_strategy` | 新计划默认 `adaptive`，先开首个搜索词。显式 `fixed` 沿用固定词表和来源顺序。包含推荐页时先查推荐。 |
 
-执行 AI 逐岗读完 JD，按实际主要职责和本轮提示词判断档位、档内顺序及哪些相关词值得再搜。查看 `status` 的 `cross_page_priority.pending_keywords`，把仍要打开的词按新顺序写入本地 UTF-8 JSON 数组，例如 `["<下一搜索词>", "<保留的待搜词>"]`。随后从技能目录执行下面两步。
+### 调整搜索词与切页
+
+在 `status` 的 `cross_page_priority` 查看 `source_results`（各来源已核实数、未完成数及各档匹配数）、`pending_keywords`（尚未打开的词）、`parked_sources`（暂停待续的来源）和 `finished_pages`（已有结束证据的来源）。执行 AI 根据实际 JD 和各词命中情况更新队列。
 
 ```powershell
 py -3 scripts/serial_loop.py --step set-keywords --keywords-file .\待搜词.json
 py -3 scripts/serial_loop.py --step evolve
 ```
 
-`set-keywords` 整体替换尚未打开的词表。原来未打开的词若仍需搜索，应一起列出。只想保留已经打开的来源时，将数组设为 `[]`。已打开的来源、岗位 ID 和 JD 判定会保留。`evolve` 在安全切换点打开下一来源。当前页有待判断的岗位时先完成该条及所在核查窗口，稍后从原标签和绑定网址继续处理该页。每次打开或恢复来源都复核账号、标签、关键词和本轮指定的筛选。
+文件内容为有序 JSON 数组，例如 `["<下一个词>", "<仍要查的词>"]`。该步骤替换全部未开词。保留已打开和已完成来源的核查记录。在可切换的窗口边界调用 `evolve`。程序先保存原页进度并完成新页绑定，只收起本轮创建且已核查到末尾、无待处理事项的空闲搜索页。需续查、待投、身份冲突及待核账的来源继续保留原标签与网址。用户原有、前台或标记的页面也会保留。
 
-单个搜索词查完后可继续扩词，推荐页查完后也可追加搜索。待所有计划来源都具有实际结束依据，执行 AI 确认本轮没有值得追加的词时，运行 `py -3 scripts/serial_loop.py --step seal-discovery`。封口后词表固定。此前跨来源收集的不同岗位进入统一排序，档位最高且档内顺序最靠前的候选先处理。身份不清、JD 不完整或回执待核实的情况仍按原分档规则暂停。
+自适应模式下，所有纳入本轮的来源都有真实结束依据、执行 AI 确认没有值得追加的搜索词时，用 `seal-discovery` 结束扩词。固定模式在声明来源完成后按原分档规则推进。
+
+### 按本轮条件即时投递
+
+在本人明确授权的轮次，可在计划顶层添加 `immediate_categories`。键是本人指定或确认的类别名，值是这次判断该类别的具体条件。例如，单独启用时使用以下计划。
+
+```json
+{
+  "immediate_categories": {
+    "<本轮类别名>": "<该类别必须同时满足的完整条件>"
+  }
+}
+```
+
+用 `init --round-plan 文件` 启动，这会启用完整 JD 核查。可以与 `page_filters`、固定或自适应 `cross_page_priority` 同用。启用跨页分档时仍需 `--additional N`。未声明类别时自动沿用普通投递时机。
+
+执行 AI 在完整 JD 里逐项核对所有条件。满足条件的 `APPROVE` 决策附以下字段，`priority`、分项证据和跨页计划要求的 `tier` 照常填写。
+
+```json
+{
+  "immediate_match": {
+    "category": "<已声明的本轮类别名>",
+    "evidence": ["<该岗位 JD 连续原文>", "<已核实岗位字段的完整值>"]
+  }
+}
+```
+
+`evidence` 是非空数组，引用应能覆盖类别条件。可引用的岗位字段包括名称、公司、工作地、薪资、行业、发展阶段和规模。其余岗位省略 `immediate_match`。在核查时的 `decide` 后，匹配岗位会保留原索引，按 `next` 再次执行 `read` 和 `decide`。程序在原岗位复核正文、审批条件、账号和历史记录，登记发送意图后沟通。仅一次点击不足以确认即时投递，回执不明时保留为待核对。已登记的操作不会因续跑或统一排序而再次发送。
 
 ## 查看进度、续跑与汇报
 
-| 目的 | WorkBuddy 指令示例 | 对应步骤 |
-| --- | --- | --- |
-| 开始新会话，重置当轮页面、队列与换词进度 | 使用 boss-submit 开始今天的任务 | `--step init` |
-| 本轮新增确认送达 N 个岗位 | 使用 boss-submit，再投 N 个 | `--step init --additional N` |
-| 查看今日、会话及累计数量 | 查看 boss-submit 进度 | `--step status` |
-| 接着上一次的岗位处理 | 使用 boss-submit 从断点继续 | `--step resume` |
-| 结束并生成 HTML | 结束本次 boss-submit 投递并生成汇报 | `--step finish` |
+| 意图 | 串行步骤 |
+| --- | --- |
+| 开始新任务 | `init`，仅当用户授权的范围可确认时继续处理批准项 |
+| 新增 N 个确认送达 | `init --additional N`，保留同一数据目录的历史台账 |
+| 查看运行进度、当前判断规则或缓存 | `status`、`rules`、`rule-stats`、`plan-status` 或 `cache` |
+| 继续已保存的任务 | `resume`，根据 `next` 处理 |
+| 只看报告或重建报告 | 打开本地 `投递汇总.html`，或运行 `scripts/report_builder.py` |
+| 结束本次任务并汇报 | `finish`，需要记录原因时加 `--reason` |
 
-定量追加任务使用原画像，从本轮 0 个开始计数，沿用全部历史去重。送达提示、沟通按钮在本次操作后变为已沟通，或人工核实成功可计入。单独点击发送和普通弹窗保留在待核对列表。若这些发送占满剩余名额，先核对回执；核实失败后腾出名额继续。同名岗位按各自 ID 处理，无法确认身份的单条会跳过。`status`、`resume` 可查看或继续这轮任务。
+累计任务将画像的 `daily_target` 与历史去重成功数比较。新增目标以当轮 `round_confirmed` 和 `remaining` 为准。平台送达提示、当次操作后转为已沟通、本人核实成功的不同岗位计数。仅点击发送、普通浮层和不明回执留待核对。如果待核对发送已占满剩余名额，先核账，再决定是否继续。报告给出北京时间今日、本会话和累计统计及证据。
 
-上表的步骤参数均接在 `py -3 .\scripts\serial_loop.py` 后。每条命令只负责一个步骤，完整执行由 WorkBuddy 根据返回的 `next` 调度。登录验证、验证码、平台安全限制和明确的沟通限额会暂停流程并保留状态。请在原 Chrome 标签处理，看过停机原因后再让 WorkBuddy 继续。若投递过程中断，应核对原页面或沟通记录，由 `reconcile` 处理已登记的操作；待确认岗位会阻止重复联系。
+### 原页复核和人工恢复
 
-从旧浏览器切换时，在 Chrome 登录原来的 BOSS 直聘账号，沿用原数据目录。先用 `status` 查看断点，再用 `resume` 继续。浏览器标签编号只对原浏览器有效，恢复任务时需要重新定位 Chrome 中的目标列表和岗位。若上次已有沟通待核对，先查看该账号的沟通记录，再用 `reconcile` 登记结果。
-
-旧版本可能把「页面未显示画像的目标城市」记作 `account_mismatch`。继续任务时用 `resume --profile 本轮画像路径`，开始新任务时用 `init --profile 本轮画像路径`；独立采集工具可带同一画像重新运行。程序读取本轮规则后，在已核验的账号和页面上重新检查，城市条件通过即可解除原城市停机。真正的账号不符、登录验证和平台限制仍需本人处理，待确认的送达仍先核对。保留停机文件和台账供程序恢复。
+- 页面筛选未通过或出现旧城市错误时，在本轮原标签按要求核对筛选，给 `resume` 指定正确画像，依据 `profile_binding` 复核生效配置。旧记录中带有「页面未显示画像的目标城市」的信息也按当前配置重新核验。保留停机文件与断点。
+- 遇到登录、验证码、平台安全限制或沟通限额时，向本人说明停机原因与需要处理的页面。本人处理后依 `next` 复核，提示需要确认时使用 `init --ack-risk`。当日硬上限等下一自然日。
+- 发送中断、断点仍有 `inflight` 时，先用 `reconcile` 查明原岗位。本人核对后可传 `--outcome success|failed|unknown` 和 `--reason`。若台账已经记作 `unknown`，用 `reconcile --job-id 岗位ID --operation-id 原操作号` 选择原记录，查明结果后传 `--outcome success` 或 `failed` 并说明依据。分档流程中，既有沟通须取得本人确认送达的依据才能计为成功；尚未查清时保留原记录。
+- 恢复旧浏览器断点时，确认 Chrome 登录原 BOSS 账号，沿用数据目录。先查看 `status`，再按 `resume` 对原列表和岗位重新核验，保留已有沟通记录和去重索引。
 
 ### 归档失败记录与查看占用
 
-已明确未送达的定位或连接错误在下轮仍可进入候选。成功、已沟通和职位已下线等结果继续参与去重。曾经点击沟通而送达情况不明的岗位保留待核对状态。用 `status` 查看进度和占用信息；空闲时 status 刷新统一统计；有写入步骤正在执行时读取已提交的快照。
+已明确未送达的定位或连接错误在下轮仍可进入候选。成功、已沟通和职位已下线等结果继续参与去重。曾经点击沟通而送达情况不明的岗位保留待核对状态。用 `status` 查看进度和占用信息。空闲时 status 刷新统一统计。有写入步骤正在执行时读取已提交的快照。
 
 - `py -3 .\scripts\serial_loop.py --step reset-failed` 将可重试的失败事件先归档到数据目录，再从活动记录中移除。保存归档失败时，中止清理。只有主动指定 `--include-terminal` 才一并清理终止类失败。成功记录和未核实的发送有独立保护。
 - `py -3 .\scripts\run_lock.py --info` 显示持有者、步骤和开始时间。进程退出后 Windows 自动释放互斥锁。可用 `--clear` 清理残留的占用说明。
@@ -110,7 +126,7 @@ py -3 scripts/serial_loop.py --step evolve
 
 ## 独立工具
 
-在安装目录运行以下入口，或让 WorkBuddy 调用相应脚本。各工具的 `--help` 列出完整参数。画像模板中的城市、方向和词表示例供首次填写时参考。
+在安装目录运行以下入口，或让 WorkBuddy 调用相应脚本。各工具的 `--help` 列出完整参数。
 
 | 用途 | PowerShell 调用 |
 | --- | --- |
@@ -119,14 +135,14 @@ py -3 scripts/serial_loop.py --step evolve
 | 按导出卡片的来源列表读取岗位详情 | `py -3 scripts/jd_reader.py JOB_ID --cards-file cards.json --output jd.json` |
 | 导出当前列表卡片及薪资摘要 | `py -3 scripts/surface_cache.py --output cards.json` |
 | 在本地初筛一个岗位或岗位数组 | `py -3 scripts/job_filter.py --input cards.json --profile user_profile.json --json` |
-| 限定串行队列的长度 | `py -3 scripts/serial_loop.py --step build-queue --index 10` |
+| 卡片初筛模式限定队列长度 | `py -3 scripts/serial_loop.py --step build-queue --index N` |
 | 查看选词依据、下一个词或重置换词状态 | `py -3 scripts/keyword_evolver.py --action evaluate`，可换成 `next-keyword` 或 `reset` |
 | 合并指定目录的旧版双台账，可重复执行 | `py -3 scripts/serial_loop.py --step import-history --source-dir .\old-data` |
-| 查看统一统计、选择进度源并生成报告 | `py -3 scripts/stats_core.py`；`py -3 scripts/report_builder.py --progress stream_progress.json --output report.html` |
-| 诊断规则、环境与当前职位页 | `py -3 scripts/selfcheck.py`；`py -3 scripts/env_check.py --snapshot page.json --screenshot page.png` |
-| 发送已审批的岗位批次，限制本次处理数并保存进度 | `py -3 scripts/deliver_engine.py approved.json --max 3 --progress batch.json` |
+| 查看统一统计、选择进度源并生成报告 | `py -3 scripts/stats_core.py`。`py -3 scripts/report_builder.py --progress stream_progress.json --output report.html` |
+| 诊断规则、环境与当前职位页 | `py -3 scripts/selfcheck.py`。`py -3 scripts/env_check.py --snapshot page.json --screenshot page.png` |
+| 发送已审批的岗位批次，限制本次处理数并保存进度 | `py -3 scripts/deliver_engine.py approved.json --max N --progress batch.json` |
 
-最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。审批时保留读岗返回的完整 `jd`，其中的 `source_url` 和 `source_tab_id` 用于重新绑定当时的列表。同一批的岗位可以来自不同列表。旧审批仅记录地址时，Chrome 中须有唯一匹配的来源页；连地址也没有时，仅能使用已绑定的串行断点或唯一打开的 BOSS 职位列表。若原标签已关闭、改了筛选条件，或有多个可能的来源，请重新读取并审批。岗位确实已离开绑定列表时仍跳过，已沟通的岗位继续参与去重。
+最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。审批时保留读岗返回的完整 `jd`，其中的 `source_url` 和 `source_tab_id` 用于重新绑定当时的列表。同一批的岗位可以来自不同列表。旧审批仅记录地址时，Chrome 中须有唯一匹配的来源页。连地址也没有时，仅能使用已绑定的串行断点或唯一打开的 BOSS 职位列表。若原标签已关闭、改了筛选条件，或有多个可能的来源，请重新读取并审批。岗位确实已离开绑定列表时仍跳过，已沟通的岗位继续参与去重。
 
 ## 在 Dot 中连接 Chrome
 
@@ -136,13 +152,13 @@ py -3 scripts/serial_loop.py --step evolve
 
 ## 配置与数据
 
-显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录；其余情况使用 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
+显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录。其余情况使用 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
 
 ```powershell
 $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
 ```
 
-同一份历史台账可以配合不同轮次的画像。从首次诊断起，可用 `--profile` 指定本轮画像，也可设置 `BOSS_SUBMIT_PROFILE`。`--profile` 优先于环境变量。若两者均未指定，从批次目录或它的子目录运行时，技能会在台账目录范围内寻找最近的 `profile.json`。进入另一个含画像的批次目录会选用新批次的文件。在同一批次继续时，技能可以沿用该轮已绑定的画像。以下例子假定本轮文件是 `round\profile.json`，两条命令均只核对环境和配置。
+同一份历史台账可以配合不同轮次的画像。从首次诊断起，可用 `--profile` 指定本轮画像，也可设置 `BOSS_SUBMIT_PROFILE`。`--profile` 优先于环境变量。若两者均未指定，从批次目录或它的子目录运行时，技能会在台账目录范围内寻找最近的 `profile.json`。进入另一个含画像的批次目录会选用新批次的文件。在同一批次继续时，技能可以沿用该轮已绑定的画像。以下例子假定本轮文件是 `round\profile.json`，两条命令均用于诊断环境和配置。
 
 ```powershell
 $records = Join-Path $env:USERPROFILE '.boss-submit'
@@ -155,7 +171,7 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 | 文件 | 内容 |
 | --- | --- |
-| `user_profile.json` | 默认画像。每轮可通过 `--profile` 指向其他文件；随包的 `user_profile.example.json` 是初始模板。 |
+| `user_profile.json` | 默认画像。每轮可通过 `--profile` 指向其他文件。随包的 `user_profile.example.json` 是初始模板。 |
 | `serial_progress.json` | 运行断点、会话、画像绑定、待核对操作与停止原因。 |
 | `standalone_profile_binding.json`、`batch_delivery_stop.json` | 独立工具的画像绑定和需要复核的停机记录。 |
 | `page_state.json`、`batch_state.json`、`page_window.json`、`jd_to_read.json` | 关键词、批次、卡片索引及本批队列。 |
@@ -171,8 +187,10 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
+串行 `read` 返回当前决策规则和证据要求。`sub` 包含 `location`、`function`、`salary` 和 `direction`，每项使用 `verdict` 和连续原文 `evidence`。四项最低规范化引文长度依次为 4、10、5、10 个字符。本轮不限工作地时地点项免引文。默认 `shadow` 记录证据审核意见。可设环境变量 `BOSS_DECISION_GATE=enforce` 强制执行批准项的证据校验。完整 JD 模式始终核实主要职责引文。程序自动登记提示版本、规则版本及决策时间。
+
 薪资筛选取月薪区间的上限。日薪卡片未说明用工性质时，技能读取正文，发送前复核同一岗位的 JD。JD 首行是独立的实习岗位名，或正文明确写有本岗位的实习性质或实习补贴及金额时，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。明确兼职或读完仍无法确认性质的岗位沿用非月薪排除及兼职审核规则。
 
-常规累计模式中，平台回执、已沟通按钮、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
+普通累计模式中，非即时项的页面回执、沟通按钮变化、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
 
 多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。

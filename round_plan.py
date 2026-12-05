@@ -50,8 +50,20 @@ def _filter_list(items, reserved):
 
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
-    _fields(value, ("page_filters", "cross_page_priority"), "本轮计划")
+    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories"), "本轮计划")
     result = {}
+    if "immediate_categories" in value:
+        categories = value["immediate_categories"]
+        if not isinstance(categories, dict):
+            raise ValueError("immediate_categories 应为类别名到本轮匹配条件的 JSON 对象。")
+        declared = {}
+        for label, criteria in categories.items():
+            name = _text(label, "即时投递类别")
+            if name in declared or not isinstance(criteria, str) or not criteria.strip():
+                raise ValueError("即时投递类别名须唯一，每类须提供明确的本轮条件。")
+            declared[name] = criteria.strip()
+        if declared:
+            result["immediate_categories"] = declared
     if "page_filters" in value:
         by_page = value["page_filters"]
         _fields(by_page, ("recommend", "search"), "page_filters")
@@ -113,7 +125,8 @@ def configure_round(args):
         goal = getattr(args, "additional", None)
         if type(goal) is not int or goal <= 0:
             raise ValueError("跨页分档执行需要 --additional 指定本轮新增确认送达目标。")
+    if plan.get("cross_page_priority") or plan.get("immediate_categories"):
         if getattr(args, "screening_mode", None) == "card_first":
-            raise ValueError("跨页分档执行需要逐个读取完整 JD，请使用 full_jd_first。")
+            raise ValueError("跨页分档或即时投递需要逐个读取完整 JD，请使用 full_jd_first。")
         args.screening_mode = "full_jd_first"
     return plan

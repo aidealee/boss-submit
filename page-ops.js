@@ -534,23 +534,35 @@
     if (more) more.click();
     return {expanded:!!more};
   }
+  const verifiedFields = () => {
+    const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
+    return {job_title:panelTitle, company:panelCompany || target.info.company,
+      salary:rawSalary, salary_decrypted:decode(rawSalary), city:text(first(s.panel_city,panel)) || target.info.city,
+      location:target.info.location, industry:target.info.industry, stage:target.info.stage, scale:target.info.scale};
+  };
   if (op==="detail") {
     const fields = values(s.panel_tags,panel);
     const boss = first(s.panel_boss,panel);
-    const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
+    const details = verifiedFields();
     const completeness = {};
     if (job.fullJdFirst) {
       completeness.jd_section_found = Boolean(jd);
       completeness.jd_clipped = clippedDescription();
     }
     return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(panelText),account_name:account,...completeness,
-      salary:rawSalary,salary_decrypted:decode(rawSalary),city:text(first(s.panel_city,panel)) || target.info.city,
-      company:panelCompany || target.info.company,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
+      salary:details.salary,salary_decrypted:details.salary_decrypted,city:details.city,company:details.company,
+      ...(job.immediateReview ? details : {}),experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
       degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
       boss_name:boss ? text(first(s.panel_boss_name,boss)) || text(boss).split("\n")[0] : "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""};
   }
   if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
+  if ((op==="begin" || op==="send") && job.immediateFields) {
+    const current = verifiedFields();
+    if (!Object.entries(job.immediateFields).every(([key,value]) => compact(current[key])===compact(value))) {
+      return failure("stale_job","即时类别所引用的岗位字段已变化，需重新核查");
+    }
+  }
   if (op==="begin") {
     if (job.fullJdFirst && (expandControl() || clippedDescription())) {
       return failure("incomplete_jd","沟通前岗位描述已折叠或正文不能读全");

@@ -479,3 +479,59 @@ class RoundWorkflow(unittest.TestCase):
         self.assertEqual("tier_hold", self.state["phase"])
         self.assertIn("Synthetic scroll budget", str(self.state["cross_page"]["blockers"]))
         self.assertEqual([], self.contacts())
+
+    def test_releases_only_finished_idle_search_after_new_binding_is_durable(self):
+        # Capture closure at the bridge boundary, after reloading the actual checkpoint.
+        self.site.pages.update({QUERY: ["rejected-card"], "second": ["rejected-card", "late-card"], "third": ["low-card"]})
+        self.site.closed = []
+        original_open = OfflineDriver.open
+
+        def open_owned(driver, *args, **kwargs):
+            on_pending = driver.on_filter_pending
+            if on_pending:
+                driver.on_filter_pending = lambda marker: on_pending(dict(marker, created=True))
+            result = original_open(driver, *args, **kwargs)
+            driver.created_tab_id = result["tabId"]
+            return result
+
+        def close_unused(driver, source, account):
+            persisted = self.state
+            self.assertIn(source["keyword"], persisted["cross_page"]["finished_pages"])
+            self.assertEqual(driver.tab_id, persisted["target_page"]["tab_id"])
+            self.assertNotIn("pending_page", persisted)
+            self.assertEqual("fixture-user", account)
+            self.site.closed.append(source["tab_id"])
+            return True
+
+        with patch.object(OfflineDriver, "open", open_owned), patch.object(
+                OfflineDriver, "close_idle_source", close_unused, create=True):
+            self.start_discovery([QUERY, "second", "third"], recommend=False)
+            first = self.state["tab_id"]
+            self.step("next-batch")
+            self.step("build-queue")
+            self.step("read")
+            decision = dict(self.approval("rejected-card"), decision="REJECT")
+            path = self.root / "decline.json"
+            write_json(path, decision)
+            self.step("write-decision", "--decision-file", str(path))
+            self.step("decide")
+            self.step("next-batch")
+            self.site.manual_filter.add("second")
+            self.assertEqual("page_filter_unverified", self.step("evolve")["code"])
+            self.assertEqual([], self.site.closed)
+            self.site.manual_filter.clear()
+            self.step("resume")
+            self.assertEqual([first], self.site.closed)
+            self.assertTrue(self.state["source_tabs"][str(first)]["released"])
+            second = self.state["tab_id"]
+            self.review(["late-card"])  # The original rejection still deduplicates.
+            self.step("evolve")
+            self.assertEqual([first], self.site.closed)  # A ready candidate still needs this tab.
+            self.review(["low-card"])
+            self.step("seal-discovery")
+            self.assertEqual("late-card", self.step("read")["job"]["jobId"])
+            self.assertIn(("return", second, "second"), self.site.events)
+            self.assertEqual([], self.contacts())
+            self.step("decide")  # Synthetic delivery notice for the sole candidate on 'second'.
+            self.assertEqual("low-card", self.step("read")["job"]["jobId"])
+            self.assertEqual([first, second], self.site.closed)

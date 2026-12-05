@@ -583,6 +583,33 @@ def decision_metadata(data):
     return enriched
 
 
+def validate_immediate_match(decision, jd, categories):
+    """Check the agent's declared category and citations against the verified vacancy."""
+    if "immediate_match" not in decision:
+        return
+    match = decision["immediate_match"]
+    if (decision.get("decision") != "APPROVE" or not isinstance(match, dict)
+            or set(match) != {"category", "evidence"} or not isinstance(match["category"], str)
+            or match["category"] not in categories):
+        raise ValueError("即时投递须为通过的岗位，并提供本轮已声明的类别和依据。")
+    quotes = match["evidence"]
+    if not isinstance(quotes, list) or not quotes or not complete_review_detail(jd):
+        raise ValueError("即时投递需要完整 JD 和非空的证据引文数组。")
+    body = _normal(jd["jd_text"])
+    fields = {key: str(jd[key]) for key in ("job_title", "company", "city", "location",
+              "salary_decrypted", "salary", "industry", "stage", "scale") if jd.get(key)}
+    cited_fields = {}
+    for quote in quotes:
+        citation = _normal(quote) if isinstance(quote, str) else ""
+        if citation and citation in body:
+            continue
+        field = next((key for key, value in fields.items() if citation and _normal(value) == citation), None)
+        if field is None:
+            raise ValueError("即时类别的每项依据须能在该岗位完整 JD 或已核实的岗位字段中找到。")
+        cited_fields[field] = fields[field]
+    return cited_fields
+
+
 def validate_decision(decision, jd_text, mode=None, *, profile=None, job=None):
     config = rules()["evidence"]
     environment = os.environ.get("BOSS_DECISION_GATE", "").strip().lower()

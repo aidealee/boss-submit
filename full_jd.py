@@ -1,9 +1,9 @@
-"""Two-pass batch review. Only the delivery pass may enter the ordinary contact workflow."""
+"""Full-JD review, ranked delivery, and explicitly matched immediate deliveries."""
 from collections import Counter
 import tiers
 
 from browser import BrowserError, approved_detail_matches
-from policy import approval_reject_reason, validate_decision, validate_full_jd_decision
+from policy import approval_reject_reason, validate_decision, validate_full_jd_decision, validate_immediate_match
 
 
 def enabled(state):
@@ -18,6 +18,17 @@ def page_number(state):
 def reviewing(state):
     return (enabled(state) and state.get("phase") in {"batch", "build", "queue", "judgment", "decide"}
             and state.get("jd_batch_stage") in {"collect_more", "verify_window", "review"})
+
+
+def delivering(state):
+    return state.get("jd_batch_stage") in {"delivery", "immediate"}
+
+
+def advance_after_attempt(flow):
+    if flow.s.get("jd_batch_stage") == "immediate":
+        # The original review queue and index stayed in place throughout contact.
+        flow.s["jd_batch_stage"] = "review"
+    flow.advance()
 
 
 def summary(state):
@@ -111,7 +122,7 @@ def skip(flow, job, status, code, detail):
     if state["next_index"] not in state["processed"]:
         state["processed"].append(state["next_index"])
     state.update(inflight=None, decision=None, current_jd=None)
-    advance(flow)
+    advance_after_attempt(flow)
     flow.save()
     return {"status":status, "label":"未完成核查" if status == "incomplete" else "重复岗位", "jobId":key, "code_detail":code,
             "detail":str(detail), "next":flow.next_step()}
@@ -125,7 +136,7 @@ def read(flow):
     state, job = flow.s, flow.job()
     if state["phase"] != "queue" and not flow.args.reread:
         return flow.read_output()
-    delivery = state["jd_batch_stage"] == "delivery"
+    delivery = delivering(state)
     if delivery:
         previous = flow.ledger.get_operation(flow.operation_id())
         if previous:
@@ -136,7 +147,8 @@ def read(flow):
             source = plan["candidates"][job["jobId"]] if delivery else plan.get("retry")
             if source:
                 flow.restore_candidate_source(source)
-        jd = flow.browser().read_complete(job)
+        lookup = dict(job, immediateReview=True) if state.get("round_plan", {}).get("immediate_categories") else job
+        jd = flow.browser().read_complete(lookup)
     except BrowserError as exc:
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
             return incomplete(flow, job, exc.code, exc)
@@ -153,6 +165,11 @@ def read(flow):
                 or any(prior.get(k) != current.get(k) for k in ("salary", "city", "location", "stage", "scale"))):
             return incomplete(flow, job, "changed_jd", "发送前核对发现岗位、来源、正文或审核条件已变更，原审批已失效。")
         decision = review["decision"]
+        if state["jd_batch_stage"] == "immediate":
+            try:
+                validate_immediate_match(decision, current, state["round_plan"]["immediate_categories"])
+            except ValueError:
+                return incomplete(flow, job, "changed_jd", "复核时即时类别的原文依据已变化，需重新审核。")
     else:
         decision = None
     state.update(current_jd=current, current_index=state["next_index"], decision=decision,
@@ -164,6 +181,7 @@ def read(flow):
 def review_decision(flow, job, jd, decision):
     state = flow.s
     validate_full_jd_decision(decision, jd)
+    validate_immediate_match(decision, jd, state.get("round_plan", {}).get("immediate_categories", {}))
     tiers.validate_decision(state, decision)
     gate = validate_decision(decision, jd["jd_text"], profile=flow.profile, job=jd)
     flow.audit(decision, gate)
@@ -194,6 +212,10 @@ def review_decision(flow, job, jd, decision):
            duties=decision["sub"]["function"]["evidence"])
     state["jd_batch_reviews"][job["jobId"]] = review
     state.update(current_jd=None, decision=None)
-    advance(flow)
+    if status == "approved" and decision.get("immediate_match") and not state.get("cross_page", {}).get("retry"):
+        review["status"] = "immediate"
+        state.update(jd_batch_stage="immediate", phase="queue")
+    else:
+        advance(flow)
     flow.save()
     return {"status":status, "stage":state["jd_batch_stage"], "next":flow.next_step(), **flow.target_progress()}

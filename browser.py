@@ -178,6 +178,7 @@ def _chrome_peer(port):
 class Browser:
     def __init__(self, tab_id=None, session="boss-submit", daemon_url=None, expected_url=None):
         self.tab_id = tab_id
+        self.created_tab_id = None
         self.borrowed_tab = None
         self.expected_user = ""
         self.include_unidentified = False
@@ -506,6 +507,63 @@ class Browser:
                 time.sleep(self.timing["landing_poll_seconds"])
         raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
 
+    def close_idle_source(self, source, account):
+        """Close only the registered, inactive task tab after the next source is bound."""
+        tid = source["tab_id"]
+        url = self._page_key(source["url"])
+        if (not self.tab_id or type(tid) is not int or tid == self.tab_id or not url
+                or not account or self.expected_user != account or self.session != source["session"]):
+            return False
+
+        def disposable(tab):
+            return (tab.get("tabId") == tid and tab.get("borrowed") is False and tab.get("active") is False
+                    and (self.known_keep_metadata or "keep" in tab) and not tab.get("keep")
+                    and self._page_key(tab.get("url")) == url)
+
+        def still_idle():
+            return any(disposable(tab) for tab in self._command("list_tabs").get("tabs", []))
+
+        if not still_idle():
+            return False
+        current = (self.tab_id, self.borrowed_tab, self.expected_url, self.page_filters)
+        try:
+            attached = self._command("attach_tab", {"tabId": tid})
+            if (attached.get("tabId") != tid or attached.get("borrowed") is not False or
+                    self._page_key(attached.get("url")) != url):
+                return False
+            self.tab_id, self.borrowed_tab, self.expected_url = tid, None, url
+            self.page_filters = source.get("applied_filters") or []
+            try:
+                page = self._op("inspect")
+            except BrowserError as exc:
+                if exc.code in {"wrong_landing", "page_filter_unverified"}:
+                    return False  # The old list has changed since its original review.
+                raise
+            self._check_bound_account(page.get("user"))
+            if self._page_key(page.get("target_url")) != url or not still_idle():
+                return False
+            # attach_tab selects the legacy cursor; the ID also targets newer daemons.
+            closed = self._command("close_tab", {"tabId": tid})
+            return (closed.get("success") is True and closed.get("closed") is True
+                    and all(tab.get("tabId") != tid for tab in self._command("list_tabs").get("tabs", [])))
+        except BrowserError as exc:
+            if exc.code != "bridge_error":
+                raise
+            # A user can close the idle tab between enumeration and attach.
+            # Ignore only confirmed disappearance; extension/transport errors
+            # or a tab transferred out of this session still need attention.
+            for command in ("list_tabs", "list_browser_tabs"):
+                rows = self._command(command).get("tabs")
+                if (not isinstance(rows, list) or not any(row.get("tabId") == current[0] for row in rows)
+                        or any(row.get("tabId") == tid for row in rows)):
+                    raise
+            return False
+        finally:
+            self.tab_id, self.borrowed_tab, self.expected_url, self.page_filters = current
+            selected = self._command("attach_tab", {"tabId": self.tab_id})
+            if selected.get("tabId") != self.tab_id or self._page_key(selected.get("url")) != self.expected_url:
+                raise BrowserError("stale_page", "收起旧搜索页后无法核实当前来源标签和地址。")
+
     def resume(self):
         page = self._verified_page()
         self.expected_url = page["target_url"]
@@ -586,6 +644,8 @@ class Browser:
     def _filter_checkpoint(self, base, filters, city_transition=None):
         marker = {"tabId": self.tab_id, "borrowed": self.borrowed_tab == self.tab_id, "base_url": base,
                   "applied_filters": [dict(item) for item in filters]}
+        if self.created_tab_id == self.tab_id:
+            marker["created"] = True
         if self.expected_user:
             marker["account_name"] = self.expected_user
         if city_transition:
@@ -847,6 +907,7 @@ class Browser:
         self.page_filters = []
         if args.get("newTab"):
             self.borrowed_tab = None
+            self.created_tab_id = self.tab_id
         if page_filters:
             return self.restore_filters(profile, keyword, page_filters, source_url=url)
         # Use the previous binding up to navigation, and the requested new one
@@ -1223,6 +1284,8 @@ class Browser:
         arg = dict(job,expectedJD=jd["jd_text"],expectedUser=jd.get("account_name",""))
         if "jd_section_found" in jd:
             arg["fullJdFirst"] = True
+        if jd.get("immediate_fields"):
+            arg["immediateFields"] = jd["immediate_fields"]
         latest = self._op("detail", arg)
         if arg.get("fullJdFirst") and latest.get("ready"):
             self._check_bound_account(latest.get("account_name"))
