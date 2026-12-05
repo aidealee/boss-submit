@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 import full_jd
+import parallel_coordinator as parallel
 import tiers
 
 from browser import Browser, BrowserError, search_url
@@ -184,9 +185,11 @@ class Workflow:
                         row["borrowed_tab"] = borrowed
                 for item in row.values():
                     remap(item)
-        for key in ("queue", "window", "jd_batch_reviews", "jd_reviews", "card_exclusions", "cross_page"):
+        for key in ("queue", "window", "jd_batch_reviews", "jd_reviews", "card_exclusions", "cross_page", "parallel"):
             remap(s.get(key))
         binding = dict(source, tab_id=new_id)
+        if s.get("parallel"):
+            binding["borrowed"] = bool(borrowed)
         binding.pop("released", None)
         if borrowed:
             binding.pop("created_in_round", None)
@@ -196,6 +199,10 @@ class Workflow:
         if str(old_id) in sources:
             del sources[str(old_id)]
             sources[str(new_id)] = dict(binding)
+        for lane in s.get("parallel", {}).get("lanes", {}).values():
+            target = lane.get("target") or {}
+            if target.get("tab_id") == old_id and target.get("url") == url:
+                lane["target"] = dict(binding)
         for parked in s.get("cross_page", {}).get("parked_sources", {}).values():
             if parked["target"].get("tab_id") == old_id and parked["target"].get("url") == url:
                 parked["target"] = dict(binding)
@@ -241,6 +248,9 @@ class Workflow:
                 self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
+            if self.s.get("parallel"):
+                driver = self.driver
+                driver.before_contact = lambda: self.check_parallel_contact_context(driver)
             self.driver.retain_source_tabs = tiers.enabled(self.s)
             self.driver.allow_unloaded_search = self.args.step in {
                 "init", "resume", "evolve", "revisit-source", "next-batch", "confirm", "navigate-search"}
@@ -249,6 +259,23 @@ class Workflow:
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
                 self.driver.borrowed_tab = self.driver.tab_id
         return self.driver
+
+    def check_parallel_contact_context(self, driver):
+        import parallel_lanes
+        pool = self.s["parallel"]
+        key = (self.s.get("target_page") or {}).get("keyword") or ""
+        lane = pool["lanes"].get(key)
+        if not lane or (lane.get("target") or {}).get("tab_id") != driver.tab_id:
+            raise BrowserError("wrong_landing", "发送前无法确认协调入口绑定的原来源。")
+        driver.on_challenge_tab = lambda tid: lane.update(incident_tab=tid)
+        try:
+            parallel_lanes.check_visible_gates(driver)
+        except BrowserError as exc:
+            pool.update(safety_source=key, safety_error={"code": exc.code, "detail": str(exc)})
+            self.cp.save(refresh_views=False)
+            raise
+        finally:
+            driver.on_challenge_tab = None
 
     def has_legacy_tab(self):
         return bool(self.s.get("tab_id") and self.s.get("browser_kind") != "chrome")
@@ -299,7 +326,15 @@ class Workflow:
         self.log("stop", code=code, detail=str(detail), config=dict(self.binding))
         result = {"code": code, "detail": str(detail), "report": self.report(), "next": self.next_step(),
                   **self.target_progress()}
-        if (handoff_driver or s.get("tab_id")) and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}:
+        if code == "target_reached" and parallel.enabled(s):
+            cleanup = parallel.finish_cleanup(self)
+            if cleanup.get("stop"):
+                result = self.halt(cleanup["stop"], cleanup["errors"][-1]["detail"])
+            result["cleanup"] = cleanup
+        pool = s.get("parallel", {})
+        incident = pool.get("lanes", {}).get(pool.get("safety_source"), {}).get("incident_tab")
+        if ((handoff_driver or s.get("tab_id")) and (incident is None or incident == s.get("tab_id"))
+                and code in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}):
             try:
                 driver = handoff_driver or self.browser()
                 result["handoff"] = driver.finish(driver.work_id or s.get("work_id"), handoff=True)
@@ -314,6 +349,10 @@ class Workflow:
 
     def next_step(self):
         phase = self.s.get("phase")
+        if parallel.enabled(self.s):
+            step = parallel.next_step(self.s)
+            if step:
+                return step
         if self.s.get("pending_page") and phase != "halted":
             return "resume"
         if phase == "tier_next_page":
@@ -370,6 +409,8 @@ class Workflow:
             summary["pending_page"] = s.get("pending_page")
         if tiers.enabled(s):
             summary["cross_page_priority"] = tiers.summary(s)
+        if parallel.enabled(s):
+            summary["parallel"] = parallel.summary(s)
         summary["session_config"] = s.get("profile_binding")
         summary["stop_config"] = s.get("stop_config")
         summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
@@ -408,7 +449,7 @@ class Workflow:
     def release_idle_searches(self):
         """Release an owned search after its replacement binding and recovery state are saved."""
         s = self.s
-        if (not tiers.enabled(s) or not s.get("round_id") or s.get("pending_page") or s.get("inflight")
+        if (s.get("parallel") or not tiers.enabled(s) or not s.get("round_id") or s.get("pending_page") or s.get("inflight")
                 or s.get("reopening_sources") or not s.get("account_name")):
             return
         plan = s["cross_page"]
@@ -512,7 +553,21 @@ class Workflow:
             return {"page": info, "next": self.next_step(), **self.target_progress()}
         driver = self.browser()
         filters = self.page_filters(keyword)
-        if planned and filters:
+        if parallel.enabled(self.s) and self.s.get("parallel_bootstrap_deferred") and not self.s.get("parallel"):
+            # A previous source is still waiting for a local repair. Open an
+            # independently owned page without selecting or navigating that tab.
+            import parallel_lanes
+            lane = pending.setdefault("lane", {"keyword": keyword or ""})
+            target = parallel_lanes.prepare_lane(lane, profile=self.profile, plan=planned, filters=filters,
+                    account=self.s["account_name"], session=self.s["bridge_session"], round_id=self.s["round_id"],
+                    daemon_url=self.args.daemon_url, checkpoint=lambda _: self.cp.save(refresh_views=False))
+            driver.tab_id = target["tab_id"]
+            driver.borrowed_tab = driver.tab_id if target.get("borrowed") else None
+            driver.created_tab_id = driver.tab_id if target.get("created_in_round") == self.s["round_id"] else None
+            driver.expected_url, driver.page_filters = target["url"], target["applied_filters"]
+            info = dict(tabId=driver.tab_id, target_url=target["url"], user=self.s["account_name"],
+                        borrowed=bool(driver.borrowed_tab), applied_filters=driver.page_filters)
+        elif planned and filters:
             def save_pending(page):
                 pending["filter_page"] = dict(page)
                 if page.get("account_name") and not self.s.get("account_name"):
@@ -571,7 +626,7 @@ class Workflow:
             direction = next((g for g, words in groups.items() if keyword in words), "")
             p["keyword_runs"].append(dict(keyword=keyword, direction=direction, exhausted=False, delivered=0))
         self.save()
-        if info.get("list_unloaded"):
+        if info.get("list_unloaded") and not parallel.enabled(self.s):
             self.defer_unloaded_search(UNLOADED_SEARCH)
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
         self.release_idle_searches()
@@ -587,9 +642,30 @@ class Workflow:
     def open_first_source(self):
         if not tiers.enabled(self.s):
             return self.open_page()
-        source = tiers.next_source(self.s)
-        if source is not None:
-            return self.open_page(source or None)
+        pending = self.s.get("pending_page")
+        source = (pending.get("keyword") or "") if pending else tiers.next_source(self.s)
+        while source is not None:
+            try:
+                return self.open_page(source or None)
+            except BrowserError as exc:
+                # Once the account is established, a local first-page failure
+                # must not prevent confirmation on another verified source.
+                if (not parallel.enabled(self.s) or exc.code not in {"page_filter_unverified", "empty_list", "selector_broken"}
+                        or not self.s.get("account_name")):
+                    raise
+                other = tiers.next_source(self.s, exclude=source)
+                if other is None:
+                    raise
+                pending = self.s.pop("pending_page")
+                lane = pending.get("lane") or {}
+                if pending.get("filter_page"):
+                    lane["pending_filter"] = pending["filter_page"]
+                lane.update(code=exc.code, reason=str(exc))
+                self.s.setdefault("parallel_bootstrap_deferred", {})[source] = lane
+                self.s["cross_page"].setdefault("deferred_keywords", {})[source] = dict(keyword=source, reason=str(exc))
+                self.cp.save(refresh_views=False)
+                self.log("parallel_open_deferred", keyword=source, code=exc.code)
+                source = other
         self.s["phase"] = "tier_discovery"
         self.save()
         return {"phase": "tier_discovery", "cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
@@ -724,9 +800,13 @@ class Workflow:
                                           and len(self.s["page"]["direction_groups"]) >= 2)
         self.s["phase"] = "batch"
         self.s.pop("source_confirmation_pending", None)
-        self.save()
+        if parallel.enabled(self.s):
+            result = parallel.begin(self)
+        else:
+            self.save()
+            result = {"next": self.next_step()}
         self.log("profile_confirmed", digest=self.s["profile_hash"], direction_makeup=self.s["direction_makeup"])
-        return {"next": self.next_step()}
+        return result
 
     @staticmethod
     def valid_groups(groups):
@@ -851,6 +931,8 @@ class Workflow:
         s = self.s
         if tiers.enabled(s) and full_jd.delivering(s):
             return tiers.operation_id(s, self.job()["jobId"])
+        if parallel.enabled(s) and s.get("parallel") and s.get("jd_batch_stage") == "review":
+            return f'{s["session_id"]}/parallel-review/{self.job()["jobId"]}'
         if tiers.enabled(s) and s["cross_page"].get("retry"):
             return f'{s["session_id"]}/cross-page-review/{self.job()["jobId"]}'
         return f'{s["session_id"]}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/{s["next_index"]}'
@@ -919,6 +1001,10 @@ class Workflow:
         if data["decision"].upper() == "REJECT" and not str(data.get("reason") or "").strip():
             raise ValueError("REJECT 须说明排除理由。")
         data.update(decision=data["decision"].upper(), jobId=job["jobId"], reason=str(data.get("reason") or ""))
+        if parallel.enabled(self.s) and data["decision"] == "APPROVE" and "tier" not in data:
+            order = self.s["cross_page"]["tiers"]
+            if len(order) == 1:
+                data["tier"] = order[0]
         data = decision_metadata(data)
         validate_full_jd_decision(data, self.s["current_jd"])
         validate_immediate_match(data, self.s["current_jd"], self.s.get("round_plan", {}).get("immediate_categories", {}))
@@ -1387,6 +1473,9 @@ class Workflow:
             phase = s["halted_from"]
         if digest(self.profile) != s["profile_hash"]:
             return self.halt("profile_changed", "本轮画像已变更，原计划审批无法沿用。请恢复原配置继续或结束本轮。")
+        safety_page = None
+        if s.get("parallel", {}).get("safety_source") is not None:
+            safety_page = parallel.recheck_safety(self)
         limit = self.target_state()
         if limit in {"target_reached", "daily_limit"}:
             return self.halt(limit, "本轮确认送达目标或平台当日限额已达到。")
@@ -1394,10 +1483,27 @@ class Workflow:
             return self.halt("wrong_landing", "本轮计划绑定的 Chrome 标签页无法核实。")
         if self.args.ack_risk:
             self.browser().check()
-        if s.get("pending_page"):
+        if s.get("pending_page") and parallel.enabled(s) and not s.get("parallel"):
+            result = self.open_first_source()
+        elif s.get("pending_page"):
             result = self.open_page(s["pending_page"]["keyword"])
         elif phase == "opening":
             result = self.open_first_source()
+        elif s.get("parallel") and (phase in {"parallel_discovery", "parallel_wait", "tier_done"} or
+                (phase in {"judgment", "decide"} and s.get("jd_batch_stage") == "review") or
+                (phase == "queue" and full_jd.delivering(s))):
+            # Discovery owns one binding per lane. Each interaction rechecks its
+            # own source; an offline review only needs its committed full JD.
+            s["phase"] = phase
+            result = {}
+            if safety_page:
+                result["page"] = safety_page
+            elif self.args.ack_risk or self.city_marker:
+                result["page"] = self.check_current_page()
+        elif s.get("parallel") and phase == "tier_hold":
+            s["phase"] = phase
+            tiers.resume(self)
+            result = {}
         elif phase in {"tier_discovery", "tier_next_page"} and not s.get("tab_id"):
             s["phase"] = phase
             result = {}
@@ -1496,7 +1602,11 @@ class Workflow:
         if s.get("round_plan") and s.get("stop_reason") == "profile_changed":
             blocked = False
         cleanup = {}
-        if s.get("tab_id") and not blocked and not self.has_legacy_tab():
+        if parallel.enabled(s) and not blocked:
+            cleanup = parallel.finish_cleanup(self)
+            if cleanup.get("stop"):
+                return dict(self.halt(cleanup["stop"], cleanup["errors"][-1]["detail"]), cleanup=cleanup)
+        elif s.get("tab_id") and not blocked and not self.has_legacy_tab():
             try:
                 cleanup = self.browser().finish(s.get("work_id"))
             except BrowserError as exc:
@@ -1514,7 +1624,14 @@ class Workflow:
         a, s = self.args, self.s
         batch_stop_path = self.root / "batch_delivery_stop.json"
         acknowledged_marker = None
-        browser_steps = {"init", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}
+        # A worker may have recorded a platform stop just before its process
+        # ended. Restore the same stop even if a different command runs next.
+        pool = s.get("parallel", {})
+        if ("safety_source" in pool and s.get("phase") != "halted" and
+                a.step not in {"status", "rules", "rule-stats", "plan-status", "cache", "reconcile"}):
+            incident = pool["safety_error"]
+            return self.halt(incident["code"], incident["detail"])
+        browser_steps = {"init", "parallel-discover", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}
         if tiers.enabled(s):
             browser_steps.update(("evolve", "revisit-source"))
         if a.step in browser_steps and not (s.get("inflight") and a.step == "resume"):
@@ -1621,18 +1738,24 @@ class Workflow:
                 and s.get("phase") in {"queue", "batch"}):
             self.save()
             return {"next": self.next_step(), "detail": "已保留原轮进度，当前岗位按完整 JD 重新核查。"}
-        action = getattr(self, a.step.replace("-","_"))
         try:
             if s.get("pending_page") and a.step not in {"init", "resume"}:
                 raise ValueError("本轮页面筛选尚未完成，请执行 resume。")
             if ((self.city_marker or (s.get("target_page") or {}).get("applied_filters"))
-                    and a.step in {"read", "decide", "confirm", "next-batch"}):
+                    and a.step in {"read", "decide", "confirm", "next-batch"}
+                    and not (s.get("parallel") and (
+                        (a.step in {"read", "decide"} and s.get("jd_batch_stage") == "review") or
+                        (a.step == "read" and full_jd.delivering(s))))):
                 info = self.check_current_page()
-                if info.get("list_unloaded"):
+                if info.get("list_unloaded") and not (parallel.enabled(s) and a.step == "confirm"):
                     if self.defer_unloaded_search(UNLOADED_SEARCH):
                         return {"phase": s["phase"], "next": self.next_step()}
                     raise BrowserError("empty_list", UNLOADED_SEARCH)
-            result = action()
+            result = parallel.dispatch(self) if parallel.enabled(s) else None
+            if result is None:
+                if a.step == "parallel-discover":
+                    raise ValueError("parallel-discover 需要已确认的并行轮次。")
+                result = getattr(self, a.step.replace("-", "_"))()
             if tiers.enabled(self.s) and self.s.get("phase") in {"tier_hold", "tier_done"}:
                 progress = tiers.summary(self.s)
                 result["cross_page_priority"] = progress

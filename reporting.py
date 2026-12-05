@@ -190,8 +190,12 @@ def _cross_page(state):
     scope.extend((word, word) for word in progress["planned_keywords"])
     paused = {s["keyword"]: s for s in progress.get("unfinished_sources", [])}
     rows = []
+    lanes = state.get("parallel", {}).get("lanes", {})
     for key, label in scope:
-        if key in progress["finished_pages"]:
+        lane = lanes.get(key)
+        if lane and lane.get("status") == "parked":
+            phase = "未查完，已保存断点。" + str(lane.get("reason") or "")
+        elif key in progress["finished_pages"]:
             phase = "已核实页尾"
         elif key in paused:
             phase = f'已保存断点，当前窗口待处理 {len(paused[key]["pending_job_ids"])} 个岗位，来源尚未核完'
@@ -199,8 +203,12 @@ def _cross_page(state):
             phase = "尚未打开"
         else:
             phase = "尚未核完"
-        rows.append((_text(label), phase))
-    pages = _table(("本轮页面", "核查进度"), rows)
+        row = [_text(label), _text(phase)]
+        if lanes:
+            row.extend((str(len((lane or {}).get("seen_ids", []))), str(len((lane or {}).get("pending", [])))))
+        rows.append(row)
+    columns = ("本轮页面", "核查进度", "本页已发现岗位", "本页待处理名片") if lanes else ("本轮页面", "核查进度")
+    pages = _table(columns, rows)
     events = progress.get("condition_events", [])
     transitions = ""
     if events:

@@ -347,6 +347,9 @@ class Browser:
             self.check()
         attempts = self.timing["read_attempts"] if read_only or action in {"list_tabs","list_browser_tabs","snapshot"} else 1
         for attempt in range(attempts):
+            cancel = getattr(self, "discovery_stop", None)
+            if cancel is not None and cancel.is_set():
+                raise BrowserError("lane_cancelled", "协调器已暂停本轮页面采集")
             try:
                 status = self._request("/status", timeout=3)
                 self._check_extension(status)
@@ -366,7 +369,9 @@ class Browser:
                 time.sleep(self.timing["panel_poll_seconds"])
         if not response.get("ok"):
             issue = response.get("error") or {}
-            raise BrowserError("bridge_error", f"{action}：{issue.get('message', issue)}")
+            exc = BrowserError("bridge_error", f"{action}：{issue.get('message', issue)}")
+            exc.bridge_action, exc.bridge_code = action, issue.get("code")
+            raise exc
         result = response["data"]
         if result.get("workId"):
             self.work_id = result["workId"]
@@ -400,6 +405,10 @@ class Browser:
         return result
 
     def _op(self, name, arg=None):
+        if name in {"scroll", "restore_list", "select", "filter_choose"}:
+            before_page_action = getattr(self, "before_discovery_action", None)
+            if before_page_action:
+                before_page_action()
         result = self._observe(name,arg)
         if not (result.get("weak") or result.get("quota_notice")):
             return result
@@ -573,7 +582,7 @@ class Browser:
         self.expected_url = page["target_url"]
         return page
 
-    def recover_list_tab(self, tab_id, source_url, *, pending_filters=None, keyword=None):
+    def recover_list_tab(self, tab_id, source_url, *, pending_filters=None, keyword=None, create_tab=None):
         """Recover a lost session binding without navigating any surviving tab."""
         url = self._page_key(source_url)
         if type(tab_id) is not int or tab_id <= 0 or not url:
@@ -622,7 +631,8 @@ class Browser:
             self.tab_id = self.borrowed_tab = tab_id
             self.created_tab_id = None
         else:
-            tab = self._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
+            tab = (create_tab(url) if create_tab else
+                   self._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"}))
             tid = tab.get("tabId")
             if type(tid) is not int or tid <= 0 or tid in {t.get("tabId") for t in owned + visible} or tid == tab_id:
                 raise BrowserError("stale_page", "重开登记来源时未获得可确认的新标签")
@@ -1024,9 +1034,15 @@ class Browser:
             parts = urlsplit(tab.get("url") or "")
             path = parts.path.lower()
             if any(p in path for p in self.plan["urls"]["verification_paths"]):
-                raise BrowserError("risk_control", "当前 BOSS 页面要求平台验证，请先人工处理")
-            if parts.hostname in ("login.zhipin.com", "passport.zhipin.com") or any(p in path for p in self.plan["urls"]["login_paths"]):
-                raise BrowserError("auth_fail", "当前 BOSS 页面需要登录，请先人工处理")
+                exc = BrowserError("risk_control", "当前 BOSS 页面要求平台验证，请先人工处理")
+            elif parts.hostname in ("login.zhipin.com", "passport.zhipin.com") or any(p in path for p in self.plan["urls"]["login_paths"]):
+                exc = BrowserError("auth_fail", "当前 BOSS 页面需要登录，请先人工处理")
+            else:
+                continue
+            exc.incident_tab = tab.get("tabId")
+            if type(exc.incident_tab) is int and (callback := getattr(self, "on_challenge_tab", None)):
+                callback(exc.incident_tab)
+            raise exc
 
     def _navigation_tabs(self, *, all_boss=False):
         """Observe foreground BOSS verification/login before selecting a working list."""
@@ -1331,6 +1347,9 @@ class Browser:
                 raise BrowserError("job_identity_unverified","关闭提示后无法确认原岗位详情")
         if start.get("proof"):
             raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
+        before_contact = getattr(self, "before_contact", None)
+        if before_contact:
+            before_contact()
         self.attempted = True
         try:
             action = self._op("begin",arg)
@@ -1382,6 +1401,8 @@ class Browser:
                     return receipt
                 weak_receipt = dict(receipt, status="unknown")
             if outcome["draft"] and not sent and weak_receipt is None:
+                if before_contact:
+                    before_contact()
                 submit = self._op("send",arg)
                 sent = bool(submit.get("clicked"))
                 clicked_send = sent and bool(submit.get("explicit_send"))

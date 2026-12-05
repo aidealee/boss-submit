@@ -1,0 +1,534 @@
+"""Round-wide discovery, review and delivery coordination under the normal run lock."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
+from copy import deepcopy
+from threading import Event
+
+from browser import BrowserError
+import full_jd
+import parallel_lanes
+import tiers
+from storage import check_stop_requested
+
+
+LOCAL_STOPS = parallel_lanes.LOCAL_STOPS | {"incomplete_jd", "stale_job", "job_identity_unverified", "page_timeout"}
+
+
+def enabled(state):
+    return state.get("round_plan", {}).get("parallel_pages", 1) > 1
+
+
+def next_step(state):
+    phase = state.get("phase")
+    if phase == "parallel_discovery":
+        return "parallel-discover"
+    if phase == "parallel_wait":
+        if state["cross_page"].get("deferred_keywords"):
+            return "revisit-source / set-keywords" if tiers.adaptive(state) else "revisit-source"
+        return "set-keywords / seal-discovery"
+    return None
+
+
+def summary(state):
+    pool = state.get("parallel", {})
+    return {"parallel_pages": state["round_plan"]["parallel_pages"],
+            "safety_incidents": list(_incidents(pool)),
+            "pending_review_ids": list(pool.get("pending_reviews", {})),
+            "sources": [{"keyword": kw, "status": lane["status"], "reason": lane.get("reason"),
+                         "tab_id": (lane.get("target") or {}).get("tab_id"),
+                         "seen": len(lane.get("seen_ids", [])), "pending_cards": len(lane.get("pending", []))}
+                        for kw, lane in pool.get("lanes", {}).items()]}
+
+
+def _result(flow):
+    result = {"next": flow.next_step(), "phase": flow.s["phase"], "parallel": summary(flow.s),
+              **flow.target_progress()}
+    if flow.s["phase"] == "judgment":
+        result.update(flow.read_output())
+    return result
+
+
+def begin(flow):
+    s = flow.s
+    target = dict(s["target_page"])
+    keyword = target.get("keyword") or ""
+    target["borrowed"] = s.get("borrowed_tab") == target["tab_id"]
+    s["parallel"] = {"lanes": {keyword: {"keyword": keyword, "target": target, "status": "active",
+                                          "number": full_jd.page_number(s)}},
+                     "pending_reviews": {}}
+    for other, saved in s.pop("parallel_bootstrap_deferred", {}).items():
+        if other == keyword:
+            continue
+        s["page"]["pages_processed"] += 1
+        lane = dict(saved, keyword=other, number=s["page"]["pages_processed"])
+        s["parallel"]["lanes"][other] = lane
+        _park(flow, lane, saved["code"], saved["reason"])
+    s.update(phase="parallel_discovery", jd_batch_stage=None)
+    flow.save()
+    return _result(flow)
+
+
+def _params(flow, lane):
+    s = flow.s
+    return dict(profile=flow.profile, plan=s["round_plan"], filters=flow.page_filters(lane["keyword"]),
+                account=s["account_name"], daemon_url=flow.args.daemon_url,
+                session=s["bridge_session"], round_id=s["round_id"])
+
+
+def _sources(state):
+    plan = state["cross_page"]
+    sources = list(plan["keywords"])
+    if plan.get("include_recommendation", True):
+        if tiers.adaptive(state):
+            sources.append("")
+        else:
+            sources.insert(0, "")
+    return sources
+
+
+def _work(state):
+    lanes = state["parallel"]["lanes"]
+    # Continue bound sources before opening another, keeping the live readers bounded by N.
+    return ([k for k in _sources(state) if k in lanes and lanes[k]["status"] == "active"]
+            + [k for k in _sources(state) if k not in lanes])
+
+
+def _select(flow, lane):
+    """Restore the coordinator's cursor to the exact source of the observation."""
+    s, target = flow.s, lane.get("target")
+    kw = lane["keyword"]
+    s["page"].update(page_type="search" if kw else "recommend", current_keyword=kw, source_number=lane["number"])
+    s["batch"] = {"batch_num": 0, **lane.get("batch", {})}
+    s["seen_ids"] = list(lane.get("seen_ids", []))
+    if not target:
+        return
+    s.update(target_page=dict(target), tab_id=target["tab_id"],
+             borrowed_tab=target["tab_id"] if target.get("borrowed") else None)
+    flow.driver = None
+
+
+def _binding(flow, lane, old_target):
+    s = flow.s
+    target = lane["target"]
+    tid, url, kw = target["tab_id"], target["url"], lane["keyword"]
+    if (target["session"] != s["bridge_session"] or (target.get("keyword") or "") != kw or
+            any(key != kw and (other.get("target") or {}).get("tab_id") == tid
+                for key, other in s["parallel"]["lanes"].items())):
+        raise BrowserError("account_mismatch", "多个来源的标签或会话登记发生冲突，已停止并行核查。")
+    if old_target and old_target["tab_id"] != tid:
+        if old_target["url"] != url:
+            raise BrowserError("wrong_landing", "恢复的来源地址与原绑定不符。")
+        old_id = old_target["tab_id"]
+        def remap(row):
+            if isinstance(row, dict):
+                if row.get("source_tab_id") == old_id and row.get("source_url") == url:
+                    row.setdefault("original_source_tab_id", old_id)
+                    row["source_tab_id"] = tid
+                    if "borrowed_tab" in row:
+                        row["borrowed_tab"] = tid if target.get("borrowed") else None
+                for value in row.values():
+                    remap(value)
+            elif isinstance(row, list):
+                for value in row:
+                    remap(value)
+        for key in ("cross_page", "jd_reviews", "queue", "card_exclusions"):
+            remap(s.get(key))
+        remap(s["parallel"]["pending_reviews"])
+        s["source_tabs"].pop(str(old_id), None)
+    s.setdefault("source_tabs", {})[str(tid)] = dict(target)
+
+
+def _park(flow, lane, code, reason):
+    s = flow.s
+    event = dict(action="switch" if code in {"switch_condition", "switch_threshold"} else "defer_coverage",
+                 keyword=lane["keyword"], code=code, reason=str(reason),
+                 counts=dict(s["cross_page"].get("condition_counts", {}).get(lane["keyword"], {})))
+    lane.update(status="parked", reason=str(reason), code=code)
+    s["cross_page"].setdefault("deferred_keywords", {})[lane["keyword"]] = event
+    s["cross_page"].setdefault("condition_events", []).append(event)
+    flow.log("parallel_source_parked", **event)
+
+
+def _unavailable(flow, lane, code, reason):
+    # Rebinding a stale tab or resampling a temporarily empty list may recover
+    # after another lane's read. Keep one durable retry, including across restart.
+    if code in {"empty_list", "stale_page", "page_timeout"} and not lane.get("recheck"):
+        lane.update(recheck=True, code=code, reason=str(reason))
+        flow.log("parallel_source_recheck", keyword=lane["keyword"], code=code, reason=str(reason))
+        return
+    _park(flow, lane, code, reason)
+
+
+def _check_switch(flow, lane):
+    kw, plan = lane["keyword"], flow.s["cross_page"]
+    rule = plan.get("discovery_policy", {}).get("switch_after_no_new_top")
+    if (kw and rule and lane["status"] == "active" and
+            plan.get("condition_counts", {}).get(kw, {}).get("no_new_top", 0) >= rule):
+        _park(flow, lane, "switch_threshold", "本轮指定的连续核查换词条件已达到。")
+
+
+def _merge(flow, lane, event):
+    s, kind = flow.s, event["kind"]
+    kw, plan, pool = lane["keyword"], s["cross_page"], s["parallel"]
+    _select(flow, lane)
+    for observation in event.get("unidentified", []):
+        # Preserve unidentifiable cards as individual incomplete observations,
+        # without assigning a synthetic job ID that could ever be contacted.
+        key = f'unidentified:{lane["number"]}:{observation["observation_key"]}'
+        if key not in s.get("jd_reviews", {}):
+            full_jd.record(flow, key, dict(observation, source_url=lane["target"]["url"]),
+                           "incomplete", observation["reason"], code="job_identity_unverified")
+    if kind == "exhausted":
+        lane["status"] = "exhausted"
+        if kw not in plan["finished_pages"]:
+            plan["finished_pages"].append(kw)
+        for run in s["page"]["keyword_runs"]:
+            if run["keyword"] == kw:
+                run["exhausted"] = True
+        return
+    if kind == "parked":
+        _unavailable(flow, lane, event["code"], event["detail"])
+        return
+    if kind in {"window", "stopped"}:
+        return
+    job = event["job"]
+    lane.pop("recheck", None)
+    lane.pop("reason", None)
+    lane.pop("code", None)
+    key = job["jobId"]
+    source = tiers.review_source(s, job)
+    prior = (pool["pending_reviews"].get(key) or s.get("jd_reviews", {}).get(key)
+             or s.get("card_exclusions", {}).get(key))
+    if tiers.conflicting_card(s, prior, job):
+        pool["pending_reviews"].pop(key, None)
+        full_jd.record(flow, key, job, "incomplete", "不同来源的相同 ID 对应冲突的岗位名称或雇主。",
+                       code="job_identity_unverified")
+        s["jd_reviews"][key]["review_source"] = plan["conflicts"][key][0]
+        return
+    if prior and (key in pool["pending_reviews"] or prior.get("status") in {"approved", "rejected", "duplicate"}):
+        return
+    if kind == "card_excluded":
+        if key in plan["unread"]:
+            return
+        old = s.get("card_exclusions", {}).get(key)
+        if old and any(old.get(field) != event["match"].get(field) for field in ("rule", "evidence")):
+            del s["card_exclusions"][key]
+            lane.setdefault("force_full_ids", []).append(key)
+            lane.setdefault("pending", []).insert(0, job)
+            return
+        row = {k: job.get(k) for k in ("jobId", "title", "company", "source_url", "source_tab_id")}
+        row.update(event["match"], keyword=kw, page=lane["number"], batch=s["batch"]["batch_num"], review_source=source)
+        s.setdefault("card_exclusions", {})[key] = row
+        tiers.note_screened(s, key, card=True)
+        _check_switch(flow, lane)
+        flow.log("card_excluded", jobId=key, keyword=kw, **event["match"])
+    elif kind == "incomplete":
+        plan["unread"][key] = {**source, "reason": event["detail"]}
+        full_jd.record(flow, key, job, "incomplete", event["detail"], code=event["code"])
+        s["jd_reviews"][key]["review_source"] = source
+    elif kind == "jd":
+        s.get("card_exclusions", {}).pop(key, None)
+        jd = {**job, **event["jd"], "surface_info": job, "index": 1}
+        jd["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
+        pool["pending_reviews"][key] = {"jd": jd, "review_source": source}
+    else:
+        raise ValueError("无效的并行页面读取结果：" + kind)
+
+
+def _schedule(flow):
+    s, pool = flow.s, flow.s["parallel"]
+    pending = pool["pending_reviews"]
+    if pending:
+        item = next(iter(pending.values()))
+        source = item["review_source"]
+        _select(flow, pool["lanes"][source["keyword"]])
+        s.update(phase="judgment", jd_batch_stage="review", queue=[source["job"]], next_index=1, current_index=1,
+                 jd_batch_reviews={}, processed=[], current_jd=item["jd"], decision=None)
+        return
+    s.update(phase="parallel_discovery", jd_batch_stage=None, current_index=0, next_index=0,
+             queue=[], current_jd=None, decision=None)
+    plan = s["cross_page"]
+    # Even an explicitly authorized immediate category is released only after
+    # every semantic decision in this group has been merged by the one writer.
+    immediate = [c for key, c in plan["candidates"].items() if c["status"] == "ready"
+                 and c["decision"].get("immediate_match") and key not in plan["conflicts"]]
+    if immediate:
+        c = min(immediate, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]))
+        s.update(phase="queue", jd_batch_stage="immediate", queue=[c["job"]], next_index=1,
+                 jd_batch_reviews={c["job"]["jobId"]: c}, processed=[], jd_delivery_order=[1])
+        return
+    if plan.get("discovery_policy") and tiers.trigger(flow, "deliver"):
+        return
+    if _work(s):
+        return
+    if not plan.get("deferred_keywords") and (not tiers.adaptive(s) or plan.get("discovery_sealed")):
+        tiers.advance(flow)
+    else:
+        s["phase"] = "parallel_wait"
+
+
+def after_review(flow):
+    """Remove exactly the decision committed by the locked coordinator, then expose the next snapshot."""
+    s = flow.s
+    job = s["queue"][s["next_index"] - 1]
+    s["parallel"]["pending_reviews"].pop(job["jobId"], None)
+    _check_switch(flow, s["parallel"]["lanes"][s["page"]["current_keyword"]])
+    _schedule(flow)
+
+
+def _incidents(pool):
+    if "safety_incidents" in pool:
+        return pool["safety_incidents"]
+    if "safety_source" not in pool:
+        return []
+    kw = pool["safety_source"]
+    old = pool.get("safety_error") or {}
+    return [{"keyword": kw, "tab_id": pool["lanes"][kw].get("incident_tab"),
+             "code": old.get("code", "risk_control"), "detail": old.get("detail", "原标签待核验。")}]
+
+
+def _record_incident(pool, lane, exc, incident_tab=None):
+    incidents = _incidents(pool)
+    kw = lane["keyword"]
+    tid = getattr(exc, "incident_tab", None) or incident_tab or lane.get("incident_tab")
+    if tid is None:
+        marker = lane.get("opening") or lane.get("pending_filter") or lane.get("target") or {}
+        tid = marker.get("tab_id") or marker.get("tabId")
+    incident = {"keyword": kw, "tab_id": tid, "code": exc.code, "detail": str(exc)}
+    if not any((i["keyword"], i["tab_id"], i["code"]) == (kw, tid, exc.code) for i in incidents):
+        incidents.append(incident)
+    pool["safety_incidents"] = incidents
+    pool.setdefault("safety_source", kw)
+    pool.setdefault("safety_error", {"code": exc.code, "detail": str(exc)})
+    if tid is not None:
+        lane["incident_tab"] = tid
+
+
+def _mark_incident(flow, lane, exc):
+    _record_incident(flow.s["parallel"], lane, exc)
+    _select(flow, lane)
+    incident_tab = getattr(exc, "incident_tab", None) or lane.get("incident_tab")
+    if incident_tab:
+        lane["incident_tab"] = incident_tab
+    if (not lane.get("target") or lane.get("opening") or lane.get("pending_filter")
+            or (incident_tab is not None and incident_tab != lane["target"]["tab_id"])):
+        # The prior coordinator cursor may still refer to another worker. The
+        # partial opening record remains available to inspect the incident tab.
+        flow.s.update(tab_id=None, target_page=None, borrowed_tab=None, work_id=None)
+        flow.driver = None
+    flow.save()
+
+
+def _remember_stop(flow, lane, exc):
+    _mark_incident(flow, lane, exc)
+    raise exc
+
+
+def recheck_safety(flow):
+    pool = flow.s.get("parallel") or {}
+    incidents = _incidents(pool)
+    page = None
+    # Never partially clear a wave. A later acknowledgment must recheck even
+    # the sites previously clear, as their account or challenge may have changed.
+    for incident in incidents:
+        lane = pool["lanes"][incident["keyword"]]
+        original = dict(lane)
+        if incident["tab_id"] is not None:
+            original["incident_tab"] = incident["tab_id"]
+        else:
+            original.pop("incident_tab", None)
+        try:
+            observed = parallel_lanes.recheck_lane_safety(original, **_params(flow, lane),
+                                                         incident_code=incident["code"])
+        except BrowserError:
+            pool.update(safety_source=incident["keyword"],
+                        safety_error={"code": incident["code"], "detail": incident["detail"]})
+            flow.cp.save(refresh_views=False)
+            raise
+        page = observed or page
+    if incidents:
+        for incident in incidents:
+            pool["lanes"][incident["keyword"]].pop("incident_tab", None)
+        pool.pop("safety_source", None)
+        pool.pop("safety_error", None)
+        pool.pop("safety_incidents", None)
+        return page
+
+
+def discover(flow):
+    s = flow.s
+    flow.require("parallel_discovery")
+    if "safety_source" in s["parallel"]:
+        incident = s["parallel"].get("safety_error", {})
+        raise BrowserError(incident.get("code", "risk_control"), incident.get("detail", "原标签待核验。"))
+    if s.get("inflight") or s["cross_page"].get("early_delivery"):
+        raise ValueError("先完成已读取岗位的审核、投递或回执核验。")
+    limit = flow.target_state()
+    if limit in {"target_reached", "daily_limit"}:
+        return flow.halt(limit, "已达到本轮目标或平台当日限额。")
+    if s["parallel"]["pending_reviews"]:
+        # A previous process persisted worker events before it could expose the
+        # first semantic review. Drain them without advancing any source.
+        _schedule(flow)
+        flow.save()
+        return _result(flow)
+    lanes = s["parallel"]["lanes"]
+    ready = []
+    for kw in _work(s)[:s["round_plan"]["parallel_pages"]]:
+        check_stop_requested()
+        if kw not in lanes:
+            s["page"]["pages_processed"] += 1
+            lanes[kw] = dict(keyword=kw, status="active", number=s["page"]["pages_processed"])
+            if kw:
+                s["page"]["tried_keywords"].append(kw)
+                s["page"]["keyword_runs"].append(dict(keyword=kw, exhausted=False, delivered=0,
+                        direction=next((g for g, words in s["page"]["direction_groups"].items() if kw in words), "")))
+        lane = lanes[kw]
+        old = deepcopy(lane.get("target"))
+        try:
+            parallel_lanes.prepare_lane(lane, **_params(flow, lane), scan_foreground=not ready,
+                                        checkpoint=lambda _: flow.cp.save(refresh_views=False))
+            _binding(flow, lane, old)
+        except BrowserError as exc:
+            if exc.code not in LOCAL_STOPS:
+                _remember_stop(flow, lane, exc)
+            _unavailable(flow, lane, exc.code, str(exc))
+        else:
+            ready.append(kw)
+        flow.cp.save(refresh_views=False)
+    # A worker can mutate only its private lane copy. The coordinator commits the
+    # returned cursor and observation together; a crash can replay a read, never a click.
+    stop = Event()
+    failure = None
+    if ready:
+        finish_cleanup(flow, retired_only=True)
+        with ThreadPoolExecutor(max_workers=len(ready)) as workers:
+            futures = {}
+            for kw in ready:
+                cursor = deepcopy(lanes[kw])
+                future = workers.submit(copy_context().run, parallel_lanes.advance_lane, cursor,
+                                        **_params(flow, cursor), stop_event=stop)
+                futures[future] = kw, cursor
+            for future in as_completed(futures):
+                kw, cursor = futures[future]
+                try:
+                    observation = future.result()
+                except BrowserError as exc:
+                    if exc.code not in LOCAL_STOPS:
+                        stop.set()
+                        _record_incident(s["parallel"], lanes[kw], exc, cursor.get("incident_tab"))
+                        if failure is None:
+                            failure = (lanes[kw], exc)
+                    else:
+                        _unavailable(flow, lanes[kw], exc.code, str(exc))
+                else:
+                    old = lanes[kw]
+                    old_batch, new_batch = old.get("batch", {}), cursor.get("batch", {})
+                    s["total_scrolls_all"] += max(0, new_batch.get("total_scrolls", 0) - old_batch.get("total_scrolls", 0))
+                    s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
+                    new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
+                    s["total_new_all"] += len(new_ids)
+                    cards = [j for j in cursor.get("pending", []) if j["jobId"] in new_ids]
+                    if observation.get("job"):
+                        cards.append(observation["job"])
+                    if cards:
+                        flow.ledger.cache_surface(cards)
+                    lanes[kw] = cursor
+                    _merge(flow, cursor, observation)
+                flow.cp.save(refresh_views=False)
+    if failure is not None:
+        _remember_stop(flow, *failure)
+    _schedule(flow)
+    flow.save()
+    return _result(flow)
+
+
+def finish_cleanup(flow, *, retired_only=False):
+    s = flow.s
+    pool = s.get("parallel") or {}
+    if s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
+        return {"closed": []}
+    protected = {row.get("source_url") for row in flow.ledger.unresolved_round_attempts(s["round_id"])}
+    protected.update(src.get("source_url") for sources in s["cross_page"]["conflicts"].values() for src in sources)
+    for key, candidate in s["cross_page"]["candidates"].items():
+        if candidate["status"] == "unconfirmed" and flow.ledger.reviewable_contacts(key):
+            protected.add(candidate["source_url"])
+    if None in protected:
+        return {"closed": []}
+    closed, errors = [], []
+    for kw, lane in pool.get("lanes", {}).items():
+        target = lane.get("target") or {}
+        if (target.get("released") or target.get("created_in_round") != s["round_id"] or
+                target.get("url") in protected or (retired_only and lane["status"] == "active")):
+            continue
+        try:
+            released = parallel_lanes.close_lane(lane, account=s["account_name"], daemon_url=flow.args.daemon_url,
+                                                 session=s["bridge_session"], round_id=s["round_id"])
+        except BrowserError as exc:
+            if exc.code not in LOCAL_STOPS:
+                if retired_only:
+                    _remember_stop(flow, lane, exc)
+                _mark_incident(flow, lane, exc)
+                errors.append({"keyword": kw, "code": exc.code, "detail": str(exc)})
+                return {"closed": closed, "errors": errors, "stop": exc.code}
+            errors.append({"keyword": kw, "code": exc.code})
+            continue
+        if released:
+            target["released"] = True
+            s["source_tabs"][str(target["tab_id"])]["released"] = True
+            closed.append(target["tab_id"])
+            flow.cp.save(refresh_views=False)
+    return {"closed": closed, "errors": errors}
+
+
+def dispatch(flow):
+    s, args = flow.s, flow.args
+    if not enabled(s) or "parallel" not in s:
+        return None
+    step, phase = args.step, s["phase"]
+    if step == "parallel-discover":
+        return discover(flow)
+    if step == "seal-discovery" and phase == "parallel_wait":
+        s["phase"] = "tier_discovery"
+        try:
+            return flow.seal_discovery()
+        except ValueError:
+            s["phase"] = phase
+            raise
+    if step == "revisit-source" and phase in {"parallel_wait", "parallel_discovery"}:
+        kw = args.keyword.strip()
+        lane = s["parallel"]["lanes"].get(kw)
+        if not lane or lane["status"] != "parked" or not args.reason.strip():
+            raise ValueError("需指明尚未查完的来源及值得续查的新依据。")
+        s["cross_page"]["deferred_keywords"].pop(kw, None)
+        lane.update(status="active", reason="", code="")
+        lane.pop("recheck", None)
+        lane.get("batch", {}).update(stable=0, exhausted=False, exhaust_verified=False, exhaust_reason="")
+        lane.get("batch", {})["scroll_budget_start"] = lane.get("batch", {}).get("total_scrolls", 0)
+        stats = s["cross_page"].get("condition_counts", {}).get(kw)
+        if stats:
+            stats["no_new_top"] = 0
+        s["cross_page"].setdefault("condition_events", []).append(dict(action="revisit", keyword=kw, reason=args.reason))
+        s["phase"] = "parallel_discovery"
+        flow.save()
+        return _result(flow)
+    if step == "start-delivery" and phase in {"parallel_wait", "parallel_discovery"}:
+        rule = s["cross_page"].get("discovery_policy", {}).get("start_delivery_when", {})
+        if not args.reason.strip() or "condition" not in rule or not tiers.trigger(flow, "deliver", args.reason):
+            raise ValueError("需声明自定义转投条件，待整组读完并审核后，说明已满足的依据。")
+        flow.save()
+        return _result(flow)
+    if step == "evolve" and phase == "parallel_discovery":
+        kw = args.keyword.strip()
+        lane = s["parallel"]["lanes"].get(kw)
+        if (not kw or not lane or lane["status"] != "active" or not args.reason.strip()
+                or not s["cross_page"].get("discovery_policy", {}).get("switch_when")
+                or not lane.get("seen_ids")):
+            raise ValueError("需指明在核查的关键词，并给出本轮自定义换词条件已满足的依据。")
+        _park(flow, lane, "switch_condition", args.reason.strip())
+        _schedule(flow)
+        flow.save()
+        return _result(flow)
+    if step in {"build-queue", "next-batch", "navigate-search", "add-keyword"}:
+        raise ValueError("并行搜索来源由协调入口统一调度，请按 status.next 继续。")
+    return None

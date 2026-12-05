@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.10.2** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 1.11.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -27,6 +27,7 @@ For a first run, ask “Use boss-submit to set up my profile and read one full j
 | --- | --- |
 | Default review | Read each distinct loaded job in the batch, assess the main duties, then process approved jobs in priority order. |
 | Search across sources by priority tier | Start with search terms for the highest tier, revise unopened terms using the jobs reviewed, and optionally inspect recommendations. By default, rank candidates when the planned sources are complete. A round can instead define when to switch search terms and when its pool of reviewed jobs is sufficient to start contacting recruiters. The checkpoint retains the unfinished scope. |
+| Search several pages in parallel | Specify the number of pages and the sources for this round. Pages read independently and keep separate checkpoints. One coordinator deduplicates candidates by job ID, ranks them, sends one at a time and verifies receipts. The default is one page. [Configuration (Chinese)](INSTALL.md#并行页面) |
 | Optional card exclusions | Skip a description only when verified card fields satisfy an explicit exclusion for this round. Record the evidence separately. Review all other jobs by their actual employer and full duties, including matches expressed in different terms or languages. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
@@ -38,7 +39,7 @@ A site acknowledgement and an observed send click are recorded separately. A tar
 
 | Files | Purpose |
 | --- | --- |
-| [SKILL.md](SKILL.md) · [serial entry point](scripts/serial_loop.py) | Instructions for the executing agent and available steps |
+| [SKILL.md](SKILL.md) · [coordinator entry point](scripts/serial_loop.py) | Instructions for the executing agent and available steps |
 | [round_plan.py](round_plan.py) · [full_jd.py](full_jd.py) · [tiers.py](tiers.py) | Round configuration, full-JD review and cross-source ranking |
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | Local selectors, page actions and Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | Screening, salary parsing and decision evidence |

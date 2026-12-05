@@ -1,0 +1,415 @@
+"""A source owns its checkpoint and tab. Only the coordinator binds or closes tabs."""
+from urllib.parse import parse_qs, urlsplit
+
+from browser import Browser, BrowserError, MissingCardError, display_name_key, search_url
+from full_jd import card_match
+from policy import parse_salary_max_k
+
+
+GLOBAL_STOPS = {"auth_fail", "account_mismatch", "risk_control", "comm_limit", "daily_limit"}
+LOCAL_STOPS = {"empty_list", "stale_page", "wrong_landing", "page_filter_unverified",
+               "city_mismatch", "selector_broken"}
+
+
+def _driver(lane, account, session, round_id, daemon_url):
+    if not session or not round_id or not account:
+        raise BrowserError("auth_fail", "并行采集需要先核实本轮会话和登录账号")
+    target = lane.get("target") or {}
+    keyword = lane["keyword"] or ""
+    if target and (target.get("session") != session or (target.get("keyword") or "") != keyword
+                   or type(target.get("tab_id")) is not int):
+        raise BrowserError("wrong_landing", "页面绑定的会话、标签或关键词与本来源不一致")
+    if lane.get("account_name", account) != account:
+        raise BrowserError("account_mismatch", "来源断点与本轮账号不一致")
+    driver = Browser(tab_id=target.get("tab_id"), session=session, daemon_url=daemon_url,
+                     expected_url=target.get("url"))
+    driver.expected_user = account
+    driver.page_filters = target.get("applied_filters") or []
+    driver.borrowed_tab = driver.tab_id if target.get("borrowed") else None
+    driver.allow_unloaded_search = True
+    driver.retain_source_tabs = True
+    return driver
+
+
+def _route(driver, url, keyword, *, stored=False):
+    canonical = driver._page_key(url)
+    recommendation = urlsplit(driver.plan["urls"]["recommend"])
+    # Filtered recommendation addresses may carry a city that the canonical
+    # BOSS list address normalizes to the search-path alias. The initial URL
+    # can also carry a local facet that the current round explicitly changes.
+    # restore_filters validates that change, including the selected DOM option.
+    configured = parse_qs(recommendation.query)
+    actual = parse_qs(urlsplit(canonical).query)
+    recommendation_path = urlsplit(url).path.rstrip("/") == recommendation.path.rstrip("/")
+    if stored and actual.get("city") and urlsplit(canonical).path == driver.plan["urls"]["search_alias_path"]:
+        recommendation_path = True
+    if not canonical or (keyword and parse_qs(urlsplit(canonical).query).get("query") != [keyword]
+                         or not keyword and (not recommendation_path or actual.get("query") != configured.get("query"))):
+        raise BrowserError("wrong_landing", "来源实际页面类型或关键词与登记任务不一致")
+    return canonical
+
+
+def _snapshot_tabs(driver):
+    owned = driver._command("list_tabs").get("tabs")
+    visible = driver._command("list_browser_tabs").get("tabs")
+    if not isinstance(owned, list) or not isinstance(visible, list):
+        raise BrowserError("bridge_error", "WebBridge 未返回可核实的标签列表")
+    active = [t for t in visible if t.get("active") and
+              (urlsplit(t.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+    driver._check_challenge_urls(owned + active)
+    return owned, visible
+
+
+def check_visible_gates(driver):
+    """Observe foreground and session-owned pages immediately before a coordinated contact."""
+    _snapshot_tabs(driver)
+
+
+def _page_error(driver, lane, exc):
+    """Localize only a proved lost tab or a target command timeout with a healthy guarded page."""
+    if exc.code != "bridge_error":
+        return exc
+    marker = lane.get("opening") or lane.get("pending_filter") or lane.get("target") or {}
+    tid = marker.get("tab_id") or marker.get("tabId")
+    if type(tid) is not int:
+        return exc
+    try:
+        driver.check()
+        owned, visible = _snapshot_tabs(driver)
+        if not any(t.get("tabId") == tid for t in owned + visible):
+            return BrowserError("stale_page", f"WebBridge 已核实原标签关闭。{exc}")
+        if (getattr(exc, "bridge_code", None) in {"timeout", "command_timeout"}
+                and getattr(exc, "bridge_action", None) == "evaluate" and driver.tab_id == tid
+                and driver.expected_url and any(t.get("tabId") == tid for t in owned)):
+            page = driver._op("inspect")
+            driver._check_bound_account(page.get("user"))
+            if driver._page_key(page.get("target_url")) == driver.expected_url:
+                return BrowserError("page_timeout", f"WebBridge 与原账号页面正常，单页命令限次重试后仍超时。{exc}")
+    except BrowserError as probe:
+        if probe.code in GLOBAL_STOPS:
+            return probe
+    return exc
+
+
+def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None,
+                 checkpoint=None, scan_foreground=True):
+    """Called serially. Persist the creation intent, returned ID and filter transitions before collection."""
+    driver = _driver(lane, account, session, round_id, daemon_url)
+    def remember_challenge(tid):
+        lane["incident_tab"] = tid
+        if checkpoint:
+            checkpoint(lane)
+    driver.on_challenge_tab = remember_challenge
+    driver.before_discovery_action = lambda: _snapshot_tabs(driver)
+    try:
+        if scan_foreground:
+            _snapshot_tabs(driver)
+        return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint)
+    except BrowserError as exc:
+        localized = _page_error(driver, lane, exc)
+        if localized is exc:
+            raise
+        raise localized from exc
+
+
+def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint):
+    keyword = lane["keyword"] or None
+    prior = lane.get("target") or {}
+    base = prior.get("url") or (search_url(driver.plan, profile, keyword) if keyword else driver.plan["urls"]["recommend"])
+    pending = lane.get("pending_filter") or {}
+    if pending and not prior and not lane.get("opening"):
+        if pending.get("account_name", account) != account:
+            raise BrowserError("account_mismatch", "未完成的页面筛选与本轮账号不符")
+        if type(pending.get("tabId")) is not int or pending["tabId"] <= 0:
+            raise BrowserError("stale_page", "未完成的页面筛选缺少原标签编号")
+        base = pending["base_url"]
+    base = _route(driver, base, keyword, stored=bool(prior or pending))
+    saved_filters = prior.get("applied_filters") or filters or []
+    requirements = (pending.get("applied_filters") if pending else None) or saved_filters
+    if (len(requirements) != len(filters or []) or any(
+            any(saved.get(k) != v for k, v in spec.items()) for spec, saved in zip(filters or [], requirements))):
+        raise BrowserError("page_filter_unverified", "来源断点保存的筛选与本轮筛选要求不一致")
+    lane["account_name"] = account
+
+    def persist():
+        if checkpoint:
+            checkpoint(lane)
+
+    def new_page(url):
+        owned, visible = _snapshot_tabs(driver)
+        existing = {t["tabId"] for t in owned + visible}
+        marker = lane.get("opening")
+        if marker and marker.get("tab_id") is None:
+            if marker["url"] != url or marker["session"] != session or marker["round_id"] != round_id:
+                raise BrowserError("stale_page", "未完成的开页操作与本轮来源不符")
+            # A navigate reply can be lost after Chrome creates the tab. Adopt only
+            # one provably new, owned tab with exactly this source route.
+            new = [t for t in owned if t.get("borrowed") is False and t.get("tabId") not in marker["before"]]
+            if new:
+                if len(new) != 1 or driver._page_key(new[0].get("url")) != url or new[0].get("keep"):
+                    raise BrowserError("stale_page", "上次开页回执缺失，现有标签无法唯一归属于本来源")
+                marker["tab_id"] = new[0]["tabId"]
+                persist()
+                return new[0]
+        marker = dict(url=url, before=sorted(existing), session=session, round_id=round_id)
+        lane["opening"] = marker
+        persist()
+        reply = driver._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
+        tid = reply.get("tabId")
+        if type(tid) is not int or tid <= 0 or tid in existing:
+            raise BrowserError("stale_page", "WebBridge 未返回可确认的新建标签")
+        marker["tab_id"] = tid
+        persist()
+        return reply
+
+    def remember_filters(marker):
+        lane["pending_filter"] = dict(marker)
+        persist()
+
+    driver.on_filter_pending = remember_filters
+    driver.pending_filter_page = pending or None
+    if prior and not lane.get("opening"):
+        if not prior.get("released") and not pending and not lane.get("binding_retry"):
+            # A stable binding needs no session-cursor changes or sequential DOM
+            # waits. Every worker's DOM call checks the URL, account and actual UI filters.
+            try:
+                tab = driver._owned_tab()
+            except BrowserError as exc:
+                if exc.code != "stale_page":
+                    raise
+            else:
+                if driver._page_key(tab.get("url")) == base and _route(driver, tab["url"], keyword) == base:
+                    return prior
+        try:
+            info = driver.return_to_source(profile, keyword, base, prior["tab_id"], page_filters=saved_filters)
+        except BrowserError as exc:
+            if exc.code != "stale_page":
+                raise
+            driver.recover_list_tab(prior["tab_id"], base, create_tab=new_page)
+            info = None
+    elif pending and not lane.get("opening"):
+        # The first source can be a pre-existing user page whose filters were
+        # interrupted before init established its final URL.
+        tid = pending["tabId"]
+        driver.tab_id = tid
+        driver.borrowed_tab = tid if pending.get("borrowed") else None
+        driver.created_tab_id = tid if pending.get("created") and driver.borrowed_tab is None else None
+        try:
+            driver._owned_tab()
+        except BrowserError as exc:
+            if exc.code != "stale_page":
+                raise
+            driver.recover_list_tab(tid, base, pending_filters=requirements, keyword=keyword, create_tab=new_page)
+        info = None
+    else:
+        marker = lane.get("opening") or {}
+        if marker and (marker.get("session") != session or marker.get("round_id") != round_id or marker.get("url") != base):
+            raise BrowserError("wrong_landing", "开页断点不属于当前来源")
+        tid = marker.get("tab_id")
+        if tid is None:
+            tid = new_page(base)["tabId"]
+        driver.tab_id = driver.created_tab_id = tid
+        driver.borrowed_tab = None
+        try:
+            driver._owned_tab()
+        except BrowserError as exc:
+            if exc.code != "stale_page":
+                raise
+            driver.recover_list_tab(tid, base, pending_filters=saved_filters, keyword=keyword, create_tab=new_page)
+        info = None
+    if info is None:
+        driver.expected_url = base
+        pending = lane.get("pending_filter") or {}
+        if pending.get("tabId") == driver.tab_id and pending.get("base_url") == base:
+            driver.pending_filter_page = pending
+            saved_filters = pending["applied_filters"]
+        if saved_filters:
+            info = driver.restore_filters(profile, keyword, saved_filters, source_url=base)
+        else:
+            driver.page_filters = []
+            info = driver._verified_page(require_cards=True, allow_empty=True, search_shell=bool(keyword))
+            driver.check_profile(info, profile, search=bool(keyword))
+    driver._check_bound_account(info.get("user"))
+    url = _route(driver, info.get("url") or info.get("target_url"), keyword)
+    if info.get("tabId") != driver.tab_id or (prior or not saved_filters) and url != base:
+        raise BrowserError("wrong_landing", "重新绑定时无法确认原列表、筛选或标签编号")
+    target = dict(session=session, tab_id=driver.tab_id, url=url, keyword=keyword,
+                  applied_filters=info.get("applied_filters") or saved_filters,
+                  borrowed=driver.borrowed_tab == driver.tab_id)
+    if not target["borrowed"] and (driver.created_tab_id == driver.tab_id or
+            prior.get("created_in_round") == round_id and prior.get("tab_id") == driver.tab_id):
+        target["created_in_round"] = round_id
+    if prior and prior["tab_id"] != target["tab_id"]:
+        for job in lane.get("pending", []):
+            if job.get("source_tab_id") == prior["tab_id"] and job.get("source_url") == url:
+                job.setdefault("original_source_tab_id", prior["tab_id"])
+                job["source_tab_id"] = target["tab_id"]
+    lane["target"] = target
+    lane.pop("opening", None)
+    lane.pop("pending_filter", None)
+    if lane.get("binding_retry"):
+        lane["binding_retry"] = "verified"
+    return target
+
+
+def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, incident_code=None):
+    """Observe the original incident tab only. Never navigate away from a challenge."""
+    driver = _driver(lane, account, session, round_id, daemon_url)
+    marker = lane.get("opening") or lane.get("pending_filter") or lane.get("target") or {}
+    intended = marker.get("tab_id") or marker.get("tabId")
+    tid = lane.get("incident_tab", intended)
+    if type(tid) is not int:
+        if incident_code == "bridge_error":
+            driver.check()
+            _snapshot_tabs(driver)
+            return
+        raise BrowserError("stale_page", "原异常来源尚无可核实的标签编号")
+    owned, visible = _snapshot_tabs(driver)
+    matches = [t for t in owned if t.get("tabId") == tid]
+    live = [t for t in visible if t.get("tabId") == tid]
+    if len(live) != 1 or len(matches) != 1 and tid == intended:
+        raise BrowserError("stale_page", "原异常标签已关闭或失去会话绑定，无法确认限制已解除")
+    driver._check_challenge_urls(live)
+    keyword = lane["keyword"] or None
+    if tid != intended:
+        # This was an already-visible BOSS challenge blocking a new source.
+        # Observe exactly that tab without navigating or borrowing its page for discovery.
+        selected = driver._command("attach_tab", {"tabId": tid})
+        address = driver._page_key(live[0]["url"])
+        if not address or selected.get("tabId") != tid or driver._page_key(selected.get("url")) != address:
+            raise BrowserError("stale_page", "原平台验证标签尚未恢复到可核验账号的职位列表")
+    else:
+        address = _route(driver, live[0]["url"], keyword)
+    driver.tab_id, driver.expected_url = tid, address
+    driver.page_filters = []
+    page = driver._op("inspect")
+    driver._check_bound_account(page.get("user"))
+    if driver._page_key(page.get("target_url")) != driver.expected_url:
+        raise BrowserError("wrong_landing", "检查平台限制期间来源标签地址发生变化")
+    lane.pop("incident_tab", None)
+    return page
+
+
+def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None):
+    """One concurrent, non-sending step on a single explicit tab. The caller atomically merges its event."""
+    if stop_event is not None and stop_event.is_set():
+        return {"kind": "stopped"}
+    driver = _driver(lane, account, session, round_id, daemon_url)
+    if driver.tab_id is None:
+        raise BrowserError("stale_page", "并行来源尚未完成绑定")
+    _route(driver, driver.expected_url, lane["keyword"], stored=True)
+    driver.discovery_stop = stop_event
+    driver.before_discovery_action = lambda: _snapshot_tabs(driver)
+    rules = plan.get("card_exclusions") or []
+    driver.card_screening = bool(rules)
+    driver.card_exclusions = lane.setdefault("card_exclusions", {})
+    queue = lane.setdefault("pending", [])
+    seen = lane.setdefault("seen_ids", [])
+    forced = lane.get("force_full_ids", [])
+    unidentified = []
+    try:
+        if not queue:
+            previous = lane.get("batch", {})
+            result = driver.collect(seen, previous)
+            new = result["new_jobs"]
+            jobs = [*new, *result.get("changed_cards", [])]
+            for job in jobs:
+                if not job.get("jobId"):
+                    raise BrowserError("selector_broken", "来源窗口含未能确定岗位 ID 的卡片")
+                if job.get("source_url") and driver._page_key(job["source_url"]) != driver.expected_url:
+                    raise BrowserError("wrong_landing", "卡片来源与本路绑定不符")
+                job.update(jobId=str(job["jobId"]), source_url=driver.expected_url,
+                           salary_max_k=parse_salary_max_k(job.get("salary", "")))
+            seen.extend(job["jobId"] for job in new)
+            batch = lane["batch"] = dict(result["state"], batch_num=previous.get("batch_num", 0) + 1,
+                                         total_cards=len(jobs), total_extracted=len(seen))
+            queue.extend(jobs)
+            unidentified = result.get("unidentified", [])
+            if not queue:
+                detail = batch.get("exhaust_reason") or "仍无明确结束证据"
+                if batch.get("exhaust_verified"):
+                    return dict(kind="exhausted", detail=detail, unidentified=unidentified)
+                if batch.get("exhausted"):
+                    # Revisiting a parked source receives a fresh bounded scroll budget.
+                    batch.update(exhausted=False, stable=0, scroll_budget_start=batch.get("total_scrolls", 0))
+                    return dict(kind="parked", code="coverage_unverified", detail=detail, unidentified=unidentified)
+                return dict(kind="window", unidentified=unidentified)
+        # A foreground verification may appear while another source is collecting
+        # its list. Observe it before this worker goes on to inspect a job.
+        _snapshot_tabs(driver)
+        job = queue[0]
+        job_id = job["jobId"]
+        old = driver.card_exclusions.get(job_id)
+        if old and any(display_name_key(old.get(k)) != display_name_key(job.get(k)) for k in ("title", "company")):
+            driver.card_exclusions.pop(job_id)
+            raise BrowserError("job_identity_unverified", "同一岗位的来源名片与先前登记的名称或公司冲突")
+        match = card_match(job, rules) if rules and job_id not in forced else None
+        if match and (not old or (old["rule"], old["evidence"]) == (match["rule"], match["evidence"])):
+            try:
+                current = driver.align_card(job)
+            except MissingCardError:
+                current = {}
+            if card_match(current, rules) == match:
+                driver.card_exclusions[job_id] = {**job, **match}
+                queue.pop(0)
+                lane.pop("binding_retry", None)
+                return dict(kind="card_excluded", job=job, match=match, unidentified=unidentified)
+        driver.card_exclusions.pop(job_id, None)
+        detail = driver.read_complete(job)
+        current = {**job, **detail, "surface_info": dict(job)}
+        current["salary"] = detail.get("salary_decrypted") or detail.get("salary") or job.get("salary")
+        queue.pop(0)
+        if job_id in forced:
+            forced.remove(job_id)
+        lane.pop("binding_retry", None)
+        return dict(kind="jd", job=job, jd=current, unidentified=unidentified)
+    except BrowserError as exc:
+        exc = _page_error(driver, lane, exc)
+        if exc.code == "lane_cancelled":
+            return dict(kind="stopped", unidentified=unidentified)
+        if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"} and queue:
+            job = queue.pop(0)
+            if job["jobId"] in forced:
+                forced.remove(job["jobId"])
+            return dict(kind="incomplete", job=job, code=exc.code, detail=exc.detail, unidentified=unidentified)
+        if exc.code in {"stale_page", "page_filter_unverified", "page_timeout"} and not lane.get("binding_retry"):
+            lane["binding_retry"] = "requested"
+            return dict(kind="window", unidentified=unidentified)
+        if exc.code in LOCAL_STOPS or exc.code == "page_timeout":
+            return dict(kind="parked", code=exc.code, detail=exc.detail, unidentified=unidentified)
+        if stop_event is not None and exc.code in GLOBAL_STOPS:
+            stop_event.set()
+        raise exc
+
+
+def close_lane(lane, *, account, session, round_id, daemon_url=None):
+    """Called after workers settle and the coordinator releases all receipt/identity holds."""
+    target = lane.get("target") or {}
+    if (target.get("created_in_round") != round_id or target.get("borrowed") or
+            lane.get("opening") or lane.get("pending_filter")):
+        return False
+    driver = _driver(lane, account, session, round_id, daemon_url)
+    tid, url = driver.tab_id, driver.expected_url
+
+    def disposable():
+        tabs = driver._command("list_tabs").get("tabs", [])
+        return any(row.get("tabId") == tid and row.get("borrowed") is False and row.get("active") is False
+                   and (driver.known_keep_metadata or "keep" in row) and not row.get("keep")
+                   and driver._page_key(row.get("url")) == url for row in tabs)
+
+    if not disposable():
+        return False
+    page = driver._op("inspect")
+    driver._check_bound_account(page.get("user"))
+    if driver._page_key(page.get("target_url")) != url or not disposable():
+        return False
+    # At this barrier no worker changes the session cursor. Select exactly the
+    # registered tab for older implementations and explicitly target the ID too.
+    selected = driver._command("attach_tab", {"tabId": tid})
+    if (selected.get("tabId") != tid or selected.get("borrowed") is not False or
+            driver._page_key(selected.get("url")) != url or not disposable()):
+        return False
+    reply = driver._command("close_tab", {"tabId": tid})
+    rows = driver._command("list_browser_tabs").get("tabs")
+    return bool(reply.get("success") and reply.get("closed") and isinstance(rows, list)
+                and all(t.get("tabId") != tid for t in rows))

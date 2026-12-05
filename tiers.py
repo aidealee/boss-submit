@@ -35,6 +35,7 @@ def _sources(plan):
 def _opened_sources(state):
     plan = state["cross_page"]
     opened = set(plan["finished_pages"]) | set(plan.get("parked_sources", {}))
+    opened.update(state.get("parallel", {}).get("lanes", {}))
     opened.update(source.get("keyword") or "" for source in state.get("source_tabs", {}).values())
     page = state.get("page") or {}
     if page.get("page_type") == "search":
@@ -71,13 +72,16 @@ def set_pending_keywords(state, ordered):
     plan = state.get("cross_page") or {}
     if (not adaptive(state) or plan.get("discovery_sealed") or plan.get("retry") or state.get("inflight")
             or plan.get("early_delivery") or state.get("pending_page") or state.get("phase") not in {
-                "opening", "confirm", "batch", "build", "queue", "judgment", "decide", "tier_next_page", "tier_discovery"}):
+                "opening", "confirm", "batch", "build", "queue", "judgment", "decide", "tier_next_page", "tier_discovery",
+                "parallel_discovery", "parallel_wait"}):
         raise ValueError("当前阶段无法调整待搜索关键词，请先完成页面核验或恢复原断点。")
     new_keywords = ordered_names(ordered, "待搜索关键词")
     opened = _opened_sources(state)
     if any(keyword in opened for keyword in new_keywords):
         raise ValueError("新队列只填写尚未打开的关键词；已打开、挂起和已查完的来源将保留。")
     plan["keywords"] = [kw for kw in plan["keywords"] if kw in opened] + new_keywords
+    if state.get("parallel") and state["phase"] == "parallel_wait" and new_keywords:
+        state["phase"] = "parallel_discovery"
     if state["phase"] in {"tier_next_page", "tier_discovery"}:
         state["phase"] = "tier_discovery" if next_source(state) is None else "tier_next_page"
 
@@ -392,7 +396,8 @@ def advance(flow):
             continue
         plan["current_tier"] = tier
         ready = sorted((c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"]),
-                       key=lambda c: c["priority"])
+                       key=(lambda c: (c["priority"], c["job"]["jobId"])) if state.get("parallel") else
+                           (lambda c: c["priority"]))
         if ready:
             # The operation ID is keyed by job, independent of this transient queue index.
             candidate = ready[0]
@@ -409,6 +414,9 @@ def advance(flow):
         plan["current_tier"] = None
         state.update(phase="tier_next_page" if next_source(state) is not None else "tier_discovery",
                      jd_batch_stage="done", next_index=0, current_index=0, current_jd=None, decision=None)
+        if state.get("parallel"):
+            from parallel_coordinator import _work
+            state["phase"] = "parallel_discovery" if _work(state) else "parallel_wait"
         return
     state.update(phase="tier_done", jd_batch_stage="done", next_index=0, current_index=0, decision=None, current_jd=None)
 

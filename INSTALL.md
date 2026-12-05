@@ -1,6 +1,6 @@
 # Windows 安装与使用
 
-适用于 boss-submit 1.10.2。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
+适用于 boss-submit 1.11.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
 
 ## 安装
 
@@ -58,6 +58,19 @@ py -3 .\scripts\serial_loop.py --step probe-read
 | `keywords` | 按本轮最高档职责选定的起始词。执行 AI 可采用用户指定的词，或根据本轮条件拟词。 |
 | `include_recommendation` | 默认 `true`，将推荐页作为补充来源。`false` 表示只查关键词页。 |
 | `source_strategy` | 新计划默认 `adaptive`，先开首个搜索词。显式 `fixed` 沿用固定词表和来源顺序。包含推荐页时先查推荐。 |
+
+### 并行页面
+
+在计划顶层填写 `"parallel_pages": N`，其中 N 是用户要求的正整数。N=1 或省略该字段时，现有串行任务和历史断点沿用原流程。N 大于 1 时，用同一个数据目录启动一个协调入口。N 限定同时采集的来源数，实际数量取决于还有多少不同的搜索词和推荐页可查。每页由本机 Python 工作线程通过 Chrome 的 Kimi WebBridge 读取。执行 AI 可由 Dot 或 WorkBuddy 提供，页面并发不依赖 Codex 或 ChatGPT Work。
+
+沿用上方计划格式，在 `cross_page_priority.keywords` 中放入起始搜索词，按本轮需要设置 `tiers`、`include_recommendation` 和发送条件。未指定档位时，程序用一个队列按每岗批准的 `priority` 排序。用 `init --round-plan 文件 --additional 数量` 开始，确认后按 `next` 调用 `parallel-discover`、核查决策及后续步骤。页面数和目标送达数分别设置。
+
+每个来源保存独立页签、筛选和读取进度。同一时间只有协调入口更新跨页审核、排序和投递台账。按岗位 ID 合并各页的候选；发送前仍回到对应来源，复核完整 JD、账号和岗位。按 `status` 查看局部受阻的来源，从同一轮断点继续。所有浏览器操作都经 Kimi WebBridge，遇到平台验证时暂停。清理时保留用户页面和仍要核账的页面。
+
+在 `status.parallel.sources` 中，`active` 表示可继续采集，`parked` 会附上暂停原因，`exhausted` 表示已核实页尾。达标时再查看 `round_confirmed` 和 `remaining`。并行轮次也支持这些按需操作。
+
+- 更新尚未开启的词用 `set-keywords --keywords-file 文件`。满足自定义换词条件时，用 `evolve --keyword 原词 --reason 依据` 指明对应页面；有新依据可用 `revisit-source --keyword 原词 --reason 依据` 恢复。
+- 没有提前发送条件时，所有来源核清后统一排序，自适应计划还要用 `seal-discovery` 确认检索范围。若当轮明确指定了即时类别或提前转投条件，协调入口会先汇总并审核本组已经读到的 JD，再处理符合条件的候选。遇到缺少页尾证据、未核实身份或回执时，按 `next` 续查或核账。
 
 ### 调整搜索词与切页
 

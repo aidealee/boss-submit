@@ -64,6 +64,10 @@ def delivering(state):
 
 def advance_after_attempt(flow):
     if flow.s.get("jd_batch_stage") == "immediate":
+        if flow.s.get("parallel"):
+            from parallel_coordinator import _schedule
+            _schedule(flow)
+            return
         # The original review queue and index stayed in place throughout contact.
         flow.s["jd_batch_stage"] = "review"
     flow.advance()
@@ -190,6 +194,11 @@ def build_queue(flow):
 def advance(flow, *, observed_window=False):
     # A transition can replace the active queue only after the previous review
     # has been staged and the next resumable position has been established.
+    if (flow.s.get("parallel") and flow.s.get("jd_batch_stage") == "review"
+            and not flow.s["cross_page"].get("retry")):
+        from parallel_coordinator import after_review
+        after_review(flow)
+        return
     evaluating = (flow.s.get("jd_batch_stage") == "review" and tiers.enabled(flow.s)
                   and not flow.s["cross_page"].get("retry"))
     _advance(flow, observed_window=observed_window)
@@ -360,10 +369,14 @@ def review_decision(flow, job, jd, decision):
            duties=decision["sub"]["function"]["evidence"])
     state["jd_batch_reviews"][job["jobId"]] = review
     state.update(current_jd=None, decision=None)
-    if status == "approved" and decision.get("immediate_match") and not state.get("cross_page", {}).get("retry"):
+    if (status == "approved" and decision.get("immediate_match") and not state.get("parallel")
+            and not state.get("cross_page", {}).get("retry")):
         review["status"] = "immediate"
         state.update(jd_batch_stage="immediate", phase="queue")
     else:
         advance(flow)
     flow.save()
-    return {"status":status, "stage":state["jd_batch_stage"], "next":flow.next_step(), **flow.target_progress()}
+    result = {"status":status, "stage":state["jd_batch_stage"], "next":flow.next_step(), **flow.target_progress()}
+    if state.get("parallel") and state["phase"] == "judgment":
+        result.update(flow.read_output())
+    return result

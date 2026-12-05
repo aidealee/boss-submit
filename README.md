@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.10.2** 是在 WorkBuddy 或 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
+**boss-submit 1.11.0** 是在 WorkBuddy 或 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
 
 ## 安装与首次使用
 
@@ -27,6 +27,7 @@
 | --- | --- |
 | 默认逐岗读完整 JD | 阅读当前批次已加载的不同岗位，按主要职责判断。整批核查后按优先级处理。 |
 | 跨页先搜最高档 | 从本轮高优先级词搜索起步，根据实际 JD 调整未开词，可补查推荐页。默认各来源结束后统一排序。也可按本轮连续核查结果切词，或在已审首档达到本轮门槛时转投，并保留未查范围。 |
+| 指定页面并行找岗 | 告知本轮页面数和搜索范围。各页同时读取、分别保存进度，执行 AI 审核完整 JD 后，协调入口按岗位 ID 去重、统一排序并逐个发送和核账。默认单页。[并行页面配置](INSTALL.md#并行页面) |
 | 可选名片快筛 | 只按本人明确授权的名片事实排除，依据单列。其余岗位与所有拟投项仍读完整 JD，按实际雇主和职责审核。 |
 | 本轮指定类别立即投递 | 执行 AI 按本人指定的条件核查完整 JD，匹配项复核身份、证据和历史后先行联系，并核验回执。其他岗位照常排序。 |
 
@@ -38,7 +39,7 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| [SKILL.md](SKILL.md) · [串行入口](scripts/serial_loop.py) | 执行 AI 的调用流程和可用步骤 |
+| [SKILL.md](SKILL.md) · [协调入口](scripts/serial_loop.py) | 执行 AI 的调用流程和可用步骤 |
 | [round_plan.py](round_plan.py) · [full_jd.py](full_jd.py) · [tiers.py](tiers.py) | 当轮计划、完整 JD 核查、跨页排序 |
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | 本地选择器、页面操作和 Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | 筛选、薪资解析和决策取证 |
