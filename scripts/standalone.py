@@ -91,6 +91,10 @@ def profile(args, root):
 
 def check_stop(root):
     state = Checkpoint(root).state
+    if state.get("pending_revision"):
+        raise PriorStop("revision_pending", "同一任务的要求已更新，请先完成断点中的修订。")
+    if state.get("subagent_wave"):
+        raise PriorStop("subagents_active", "本轮页面由宿主分身独占。请先完成或撤回这批工单。")
     if state.get("inflight"):
         raise PriorStop("interrupted_delivery","串行任务有待核对的沟通，请先执行 reconcile")
     stopped = str(state.get("stop_at") or state.get("date") or "")[:10]

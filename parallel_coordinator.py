@@ -15,11 +15,19 @@ LOCAL_STOPS = parallel_lanes.LOCAL_STOPS | {"incomplete_jd", "stale_job", "job_i
 
 
 def enabled(state):
-    return state.get("round_plan", {}).get("parallel_pages", 1) > 1
+    plan = state.get("round_plan", {})
+    return "subagent_count" in plan or plan.get("parallel_pages", 1) > 1
 
 
 def next_step(state):
     phase = state.get("phase")
+    if state.get("subagent_wave"):
+        if phase == "halted":
+            return "subagent-cancel"
+        return "subagent-inbox" if state["parallel"].get("registered_agents") else "subagent-join"
+    if state.get("round_plan", {}).get("subagent_count") and phase not in {"halted", "finished"}:
+        if phase == "parallel_discovery" or (phase == "queue" and state["cross_page"].get("retry")):
+            return "subagent-dispatch"
     if phase == "parallel_discovery":
         return "parallel-discover"
     if phase == "parallel_wait":
@@ -31,7 +39,13 @@ def next_step(state):
 
 def summary(state):
     pool = state.get("parallel", {})
-    return {"parallel_pages": state["round_plan"]["parallel_pages"],
+    native = {}
+    if state["round_plan"].get("subagent_count"):
+        wave = state.get("subagent_wave") or {}
+        native = {"subagent_count": state["round_plan"]["subagent_count"],
+                  "agents": dict(pool.get("registered_agents") or pool.get("agents", {})), "wave_id": wave.get("id"),
+                  "assigned_slots": [t["slot"] for t in wave.get("tickets", [])]}
+    return {**native, "parallel_pages": state["round_plan"]["parallel_pages"],
             "safety_incidents": list(_incidents(pool)),
             "pending_review_ids": list(pool.get("pending_reviews", {})),
             "sources": [{"keyword": kw, "status": lane["status"], "reason": lane.get("reason"),
@@ -355,26 +369,11 @@ def recheck_safety(flow):
         return page
 
 
-def discover(flow):
+def prepare_sources(flow, keywords):
     s = flow.s
-    flow.require("parallel_discovery")
-    if "safety_source" in s["parallel"]:
-        incident = s["parallel"].get("safety_error", {})
-        raise BrowserError(incident.get("code", "risk_control"), incident.get("detail", "原标签待核验。"))
-    if s.get("inflight") or s["cross_page"].get("early_delivery"):
-        raise ValueError("先完成已读取岗位的审核、投递或回执核验。")
-    limit = flow.target_state()
-    if limit in {"target_reached", "daily_limit"}:
-        return flow.halt(limit, "已达到本轮目标或平台当日限额。")
-    if s["parallel"]["pending_reviews"]:
-        # A previous process persisted worker events before it could expose the
-        # first semantic review. Drain them without advancing any source.
-        _schedule(flow)
-        flow.save()
-        return _result(flow)
     lanes = s["parallel"]["lanes"]
     ready = []
-    for kw in _work(s)[:s["round_plan"]["parallel_pages"]]:
+    for kw in keywords:
         check_stop_requested()
         if kw not in lanes:
             s["page"]["pages_processed"] += 1
@@ -396,6 +395,46 @@ def discover(flow):
         else:
             ready.append(kw)
         flow.cp.save(refresh_views=False)
+    return ready
+
+
+def accept_observation(flow, keyword, cursor, observation):
+    s = flow.s
+    lanes = s["parallel"]["lanes"]
+    old = lanes[keyword]
+    old_batch, new_batch = old.get("batch", {}), cursor.get("batch", {})
+    s["total_scrolls_all"] += max(0, new_batch.get("total_scrolls", 0) - old_batch.get("total_scrolls", 0))
+    s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
+    new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
+    s["total_new_all"] += len(new_ids)
+    cards = [j for j in cursor.get("pending", []) if j["jobId"] in new_ids]
+    if observation.get("job"):
+        cards.append(observation["job"])
+    if cards:
+        flow.ledger.cache_surface(cards)
+    lanes[keyword] = cursor
+    _merge(flow, cursor, observation)
+
+
+def discover(flow):
+    s = flow.s
+    flow.require("parallel_discovery")
+    if "safety_source" in s["parallel"]:
+        incident = s["parallel"].get("safety_error", {})
+        raise BrowserError(incident.get("code", "risk_control"), incident.get("detail", "原标签待核验。"))
+    if s.get("inflight") or s["cross_page"].get("early_delivery"):
+        raise ValueError("先完成已读取岗位的审核、投递或回执核验。")
+    limit = flow.target_state()
+    if limit in {"target_reached", "daily_limit"}:
+        return flow.halt(limit, "已达到本轮目标或平台当日限额。")
+    if s["parallel"]["pending_reviews"]:
+        # A previous process persisted worker events before it could expose the
+        # first semantic review. Drain them without advancing any source.
+        _schedule(flow)
+        flow.save()
+        return _result(flow)
+    lanes = s["parallel"]["lanes"]
+    ready = prepare_sources(flow, _work(s)[:s["round_plan"]["parallel_pages"]])
     # A worker can mutate only its private lane copy. The coordinator commits the
     # returned cursor and observation together; a crash can replay a read, never a click.
     stop = Event()
@@ -422,19 +461,7 @@ def discover(flow):
                     else:
                         _unavailable(flow, lanes[kw], exc.code, str(exc))
                 else:
-                    old = lanes[kw]
-                    old_batch, new_batch = old.get("batch", {}), cursor.get("batch", {})
-                    s["total_scrolls_all"] += max(0, new_batch.get("total_scrolls", 0) - old_batch.get("total_scrolls", 0))
-                    s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
-                    new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
-                    s["total_new_all"] += len(new_ids)
-                    cards = [j for j in cursor.get("pending", []) if j["jobId"] in new_ids]
-                    if observation.get("job"):
-                        cards.append(observation["job"])
-                    if cards:
-                        flow.ledger.cache_surface(cards)
-                    lanes[kw] = cursor
-                    _merge(flow, cursor, observation)
+                    accept_observation(flow, kw, cursor, observation)
                 flow.cp.save(refresh_views=False)
     if failure is not None:
         _remember_stop(flow, *failure)
@@ -446,7 +473,7 @@ def discover(flow):
 def finish_cleanup(flow, *, retired_only=False):
     s = flow.s
     pool = s.get("parallel") or {}
-    if s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
+    if s.get("subagent_wave") or s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
         return {"closed": []}
     protected = {row.get("source_url") for row in flow.ledger.unresolved_round_attempts(s["round_id"])}
     protected.update(src.get("source_url") for sources in s["cross_page"]["conflicts"].values() for src in sources)
@@ -486,6 +513,12 @@ def dispatch(flow):
     if not enabled(s) or "parallel" not in s:
         return None
     step, phase = args.step, s["phase"]
+    if s["round_plan"].get("subagent_count"):
+        import subagent_coordinator
+        if step in {"subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox"}:
+            return subagent_coordinator.run(flow)
+        if step == "parallel-discover" or (s["cross_page"].get("retry") and step in {"read", "write-decision", "decide"}):
+            raise ValueError("本轮须由绑定来源的真实分身审核。请按 subagent-dispatch 的工单继续。")
     if step == "parallel-discover":
         return discover(flow)
     if step == "seal-discovery" and phase == "parallel_wait":

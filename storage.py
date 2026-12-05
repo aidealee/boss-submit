@@ -81,7 +81,15 @@ def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True,
                  and str(local) != bound.get("profile_path"))
     bound_origin = ("stop_config" if bound is halted else
                     "checkpoint" if bound is serial else "standalone_binding")
-    if explicit is not None:
+    revised = state.get("revision_profile_path")
+    active_revision = revised and (state.get("phase") != "finished" or use_checkpoint and not independent)
+    if active_revision and (use_checkpoint or state.get("phase") not in (None, "finished")):
+        if explicit is not None and Path(explicit).expanduser().resolve() != Path(revised):
+            raise ValueError("本轮已绑定修订画像；请以 revise-round 修改当前画像或省略 --profile 继续。")
+        if location_mode is not None:
+            raise ValueError("本轮地点范围已绑定；请用 revise-round 修改 profile.location_mode。")
+        path, origin = Path(revised), "round_revision"
+    elif explicit is not None:
         path, origin = Path(explicit), "--profile"
     elif env_path:
         path, origin = Path(env_path), "BOSS_SUBMIT_PROFILE"

@@ -1,21 +1,21 @@
-# Windows 安装与使用
+# Dot 安装与使用（Windows）
 
-适用于 boss-submit 1.11.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
+适用于 boss-submit 1.12.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
 
 ## 安装
 
-1. 在 Windows 11 安装 WorkBuddy，确认可用的 Python 为 3.9 或更高版本。技能运行只需要标准库。
+1. 将 Windows 11 电脑连接到 Dot，确认 Dot 能调用同一台电脑上的 Python 3.9 或以上版本。技能运行只需要标准库。
 2. 下载并解压完整仓库。在含 `SKILL.md` 和 `install.ps1` 的目录打开 PowerShell，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`。该执行策略仅适用于本次子进程。
-3. 安装位置为 `%USERPROFILE%\.workbuddy\skills\boss-submit`。打开新的 WorkBuddy 对话。如未发现该技能，重启 WorkBuddy 后再打开新对话。
+3. 首次安装的默认目录是 `%USERPROFILE%\.boss-submit\dot\runner`。检测到唯一既有 Dot 安装时，安装器使用原位置。存在多个位置时，指定要升级的一份。在安装器输出的目录找到 `SKILL.md`，将该目录作为 Dot 的本地技能入口。已有指定安装位置时使用 `-Destination "原有技能目录"` 原位升级。
 
-升级已有安装时，先等待当前步骤结束，再从新解压的包执行同一命令。安装器按清单更新，并通过安装回执识别本地修改。如果提示受管文件有改动，先对照新旧文件处理冲突。画像、台账和断点使用[数据目录](#配置与数据)。
+升级已有安装时，先等待当前步骤结束，再从新解压的包执行同一命令。本机定制的 `plan.json` 继续原样使用。安装器按清单更新，并通过安装回执识别本地修改。如果提示受管文件有改动，先对照新旧文件处理冲突。画像、台账和断点使用[数据目录](#配置与数据)。
 
 ## 连接 Chrome 并首次读岗
 
 在求职使用的 Chrome 配置文件中登录 BOSS 直聘，启用 Kimi 浏览器扩展，按官方 Windows「搭配 Local Agent」说明连接本机服务。已有连接可继续使用。技能通过扩展普通接口操作。底层浏览器操作由扩展管理。[Chrome 应用商店](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi 配置指南](https://www.kimi.com/help/kimi-browser-extension/kimi-browser-extension-introduction)
 
 ```powershell
-Set-Location (Join-Path $env:USERPROFILE '.workbuddy\skills\boss-submit')
+# 在安装器输出的 Dot 技能目录中执行
 py -3 .\scripts\serial_loop.py --step setup
 py -3 .\scripts\serial_loop.py --step doctor
 py -3 .\scripts\serial_loop.py --step probe-read
@@ -30,6 +30,24 @@ py -3 .\scripts\serial_loop.py --step probe-read
 限定工作地时，在本轮画像填写 `target_city`，需要允许的其他实际工作地写入 `location_allow`。兼职的雇主和方向要求可用本轮画像中的 `part_time_policy` 指定：`require_core` 核对专门方向，`min_company_years` 核对雇主成立年限，`require_background` 核对企业性质、融资或上市证据，`min_employees` 核对人数下限。只填写本人要求的条件；旧画像已保存的兼职要求继续生效。
 
 用 `init --additional N` 指定本轮新增送达目标，或在本轮画像中填写本人指定的累计目标 `daily_target`。新模板将累计目标留空。默认情况下，执行 AI 逐个打开本批已加载的不同岗位，读完整个 JD 后，再按主要职责、地点、薪资和方向审核。身份或详情无法核实的条目单列为「未完成核查」。普通批次核查完毕后按 `priority` 从小到大复核批准项。已有画像可以继续使用；升级时保留本地台账和发送中的操作，尚未完成核实的旧审批需要重读。
+
+## 修改进行中任务的要求
+
+用户修改要求时，Dot 先停止旧条件下的派工和发送，读取同一数据目录的 `status`。以最新指示替换发生冲突的部分，保留其他约束和已确认的授权。如果一句新要求会影响旧的分档、关键词或筛选组合，Dot 将相应变化一并整理成修订，并向用户说明生效范围。
+
+在本轮本地数据目录创建修订文件。例如，用户只修改职责要求时，用 `status` 返回的 `revision_round_id` 和 `latest_requirement_revision` 填写下列字段。`requirement_revision` 是已生效的版本，`latest_requirement_revision` 还包括因等待回执等原因暂未生效的更新。
+
+```json
+{
+  "round_id": "<当前任务 ID>",
+  "base_revision": 0,
+  "plan": {"review_criteria": "<保留仍有效的条件并纳入用户最新要求的完整审核说明>"}
+}
+```
+
+运行 `py -3 scripts/serial_loop.py --work-dir "<本轮数据目录>" --step revise-round --revision-file "<修订文件>"`。仅提供实际变更的字段。嵌套对象按字段合并，数组整体替换，所以新数组要包含用户仍然要求保留的项目。文本字段也应写出合并后的完整文本。可通过 `profile` 修改本轮有效画像，通过 `round_target` 修改本轮总确认送达目标。用户说“在当前基础上再投 N 个”时，把当前已确认数与 N 相加；用户说“本轮总共 N 个”时，直接用 N。用户要求本轮停止新增投递时可把目标改为 0，已经确认的送达照实保留。
+
+有效修订遇上仍在处理的分身、未决回执或平台停机时，会保存在本轮断点。查看 `status.pending_revision` 和 `next`，先撤回旧工单、核对原操作号或等待人工解除限制。用户在等待期间继续修改时，把新更动叠加到最新已登记版本。恢复后按顺序合并并应用，过期修订不能回滚当前任务。账号和平台限制沿用原处理流程。已经确认送达的不同岗位继续占用本轮目标，同一个岗位只记一次。修订成功后按新的 `next` 继续。如修订撤回了活动工单，主 Agent 先确认旧分身退出，再按新工单派发给 Dot 分身，遵守最新并行度。同一时间只运行当前工单对应的审核分身。当前有效画像与修订前的断点证据保存在本轮数据目录的 `round_revisions/`。个人画像原件、历史台账和已有送达回执继续保留。
 
 ## 本轮页面筛选和跨页分档
 
@@ -61,7 +79,7 @@ py -3 .\scripts\serial_loop.py --step probe-read
 
 ### 并行页面
 
-在计划顶层填写 `"parallel_pages": N`，其中 N 是用户要求的正整数。N=1 或省略该字段时，现有串行任务和历史断点沿用原流程。N 大于 1 时，用同一个数据目录启动一个协调入口。N 限定同时采集的来源数，实际数量取决于还有多少不同的搜索词和推荐页可查。每页由本机 Python 工作线程通过 Chrome 的 Kimi WebBridge 读取。执行 AI 可由 Dot 或 WorkBuddy 提供，页面并发不依赖 Codex 或 ChatGPT Work。
+在计划顶层填写 `"parallel_pages": N`，其中 N 是用户要求的正整数。N=1 或省略该字段时，现有串行任务和历史断点沿用原流程。N 大于 1 时，用同一个数据目录启动一个协调入口。N 限定同时采集的来源数，实际数量取决于还有多少不同的搜索词和推荐页可查。每页由本机 Python 工作线程通过 Chrome 的 Kimi WebBridge 读取。由 Dot 的执行 AI 审核；需要每个页面各有一个审核分身时使用下方的 `subagent_count`。
 
 沿用上方计划格式，在 `cross_page_priority.keywords` 中放入起始搜索词，按本轮需要设置 `tiers`、`include_recommendation` 和发送条件。未指定档位时，程序用一个队列按每岗批准的 `priority` 排序。用 `init --round-plan 文件 --additional 数量` 开始，确认后按 `next` 调用 `parallel-discover`、核查决策及后续步骤。页面数和目标送达数分别设置。
 
@@ -71,6 +89,38 @@ py -3 .\scripts\serial_loop.py --step probe-read
 
 - 更新尚未开启的词用 `set-keywords --keywords-file 文件`。满足自定义换词条件时，用 `evolve --keyword 原词 --reason 依据` 指明对应页面；有新依据可用 `revisit-source --keyword 原词 --reason 依据` 恢复。
 - 没有提前发送条件时，所有来源核清后统一排序，自适应计划还要用 `seal-discovery` 确认检索范围。若当轮明确指定了即时类别或提前转投条件，协调入口会先汇总并审核本组已经读到的 JD，再处理符合条件的候选。遇到缺少页尾证据、未核实身份或回执时，按 `next` 续查或核账。
+
+### 宿主分身与工单
+
+直接告诉主 Agent「本轮用 N 个真实分身，每人一页，按这些条件读岗和审核」。它会把 `subagent_count` 写入本轮计划顶层。N 须为正整数，省略时保留原审核方式。同时提供 `parallel_pages` 时两者必须相等。固定清单需要至少 N 个不同来源，自适应计划可以先用 `set-keywords` 补充起始词。
+
+此模式面向 Dot。主 Agent 使用当轮 Dot 实际提供的原生分身工具，核对已启动分身的真实句柄。每个分身须能访问同一台已连接电脑上的技能和本轮数据目录。保持电脑在线、ChatGPT 桌面客户端登录，并保持 Chrome 的 Kimi WebBridge 已连接。无需打开 Work 或 Codex。[Dot 连接本机技能](https://learn.chatgpt.com/docs/dots/computers-and-apps) · [本地任务的连接条件](https://learn.chatgpt.com/docs/enterprise/cloud-local-access)
+
+**首批派工**。主 Agent 执行 `subagent-dispatch`，按 `tickets` 为每个槽并发启动一个 Dot 原生分身。每个分身只拿自己的工单路径、令牌、技能目录和本轮判据。等待结果前，先完成全部启动。主 Agent 能从 Dot 取得运行中分身句柄时，立即把本批 `wave_id` 和每个槽的 `slot`、真实 `agent_id` 写为 `{"wave_id":"…","agents":[…]}`，用 `subagent-register --agents-file 文件` 登记；若有主 Agent 的身份也填写 `parent_id`。
+
+**分身审核与续领**。从安装目录用同一台电脑上的 Python 执行以下步骤。已登记模式中，先用 `identity` 等待登记，拿到自己的 ID 再读页。每次等待支持 0 至 60 秒。
+
+```powershell
+py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽令牌>" --step identity --wait-seconds 15
+py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽令牌>" --agent-id "<返回的 ID>" --step read
+```
+
+返回 `review` 时读完 `job` 或 `jd_file`，按返回的规则判断，将决策 JSON 写入 `decision_file`，用同一组身份参数执行 `--step submit`。也可用 `--decision-file -` 从标准输入提交。若读页已经给出完成回执，直接进入续领。读到账号或平台异常并返回异常工单回执时，将原因报告给主 Agent，立即停止页面操作。审核工单的 `receipt` 与求职平台的送达回执分别核验。
+
+分身保持运行，用原工单及身份执行 `--step next --wait-seconds 15`。返回 `assigned` 时使用下发的 `ticket`、`lease` 和 `next`。通常 `next=read`。若同批已触发限制，`reason=record_wave_stop` 与 `next=submit` 要求执行不带决策文件的 `submit`，在本地登记本槽受阻回执；`wait` 时保留原工单，结合 `reason` 等待；等待人工解除平台限制期间仅轮询本地工单，浏览器操作保持暂停。收到 `done` 或 `halted` 时退出并告知主 Agent 原因。若 Dot 仅在分身完成后返回句柄，且支持恢复同一分身，可在首批读岗时省略未知的 ID，向主 Agent 交回工单回执，由主 Agent 汇总时绑定；后续新工单均派给原 ID 并携带 `--agent-id`。无法取得实际句柄或维持、恢复对应分身时报告宿主限制和断点。
+
+**主 Agent 收齐再汇总**。已预登记时执行 `subagent-inbox --wave-id 本批标识`。按 `waiting_for_slots` 等待，收齐后将返回的 `join_manifest` 原样保存到本轮数据目录的 `subagent-replies.json`，执行 `subagent-join --agents-file 文件`。本批汇总后按 `next` 继续派发或处理投递队列。若使用分身结束后交回的宿主记录，按真实身份和回执生成同格式文件。例如一条成功回复的格式如下，按实际槽位补全 `agents` 数组。能从宿主取得主 Agent 的 ID 时也填写 `parent_id`。
+
+```json
+{
+  "wave_id": "<本批标识>",
+  "agents": [
+    {"slot": 1, "agent_id": "<宿主返回的分身 ID>", "receipt": "<该分身实际回传的工单回执>"}
+  ]
+}
+```
+
+有工单未完成时继续等待原分身；实际失败或取消时记录槽位、真实 ID、`status`（`failed` 或 `cancelled`）和 `reason`。不得编造身份或回执。未获得全部必需的宿主句柄时保留活动批次，必要时停止已启动的分身，再用 `subagent-cancel --reason 原因` 撤回。重复执行 `resume` 可以找回活动工单。旧工单撤回后不能继续操作页面。已汇总的审核和历史台账保留。
 
 ### 调整搜索词与切页
 
@@ -175,7 +225,7 @@ py -3 scripts/serial_loop.py --step evolve
 
 ## 独立工具
 
-在安装目录运行以下入口，或让 WorkBuddy 调用相应脚本。各工具的 `--help` 列出完整参数。
+让 Dot 从安装目录调用以下入口。各工具的 `--help` 列出完整参数。
 
 | 用途 | PowerShell 调用 |
 | --- | --- |
@@ -192,13 +242,13 @@ py -3 scripts/serial_loop.py --step evolve
 
 ## 在 Dot 中连接 Chrome
 
-使用 Dot 已连通的 Kimi WebBridge 回环端点。在技能目录运行 `python3 scripts/serial_loop.py --step doctor`。如端口不同，将 `KIMI_WEBBRIDGE_URL` 设置为 Dot 内可达的 `http://127.0.0.1:端口`。在 Dot 与 WorkBuddy 中继续同一任务时，应指向同一份可访问的数据目录及画像。
+使用 Dot 已连通的 Kimi WebBridge 回环端点。在技能目录运行 `python3 scripts/serial_loop.py --step doctor`。如端口不同，将 `KIMI_WEBBRIDGE_URL` 设置为 Dot 内可达的 `http://127.0.0.1:端口`。在 Dot 中继续同一任务时，沿用该任务的数据目录和画像。
 
 诊断结果 `bridge.chrome_identity` 为 `webbridge_page` 时，程序已通过扩展读取实际浏览器的 Google Chrome 品牌。它优先借用已开的 BOSS 职位页，只读取浏览器标记。如当前没有可核实的页面，可在连接扩展的 Chrome 打开一个 HTTPS 职位页后重试。`windows_peer` 表示使用了本机 Windows 的 Chrome 连接证据。程序分别核对登录账号、目标页、搜索条件、岗位 ID 和详情，工作地条件按本轮画像执行。
 
 ## 配置与数据
 
-显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录。其余情况使用 `~\.boss-submit`。需要改位置时，在启动 WorkBuddy 前设置 `BOSS_WORK_DIR` 并重启 WorkBuddy。若只通过当前 PowerShell 调用，可设置当前进程的环境变量。
+显式 `--work-dir` 优先，其次为环境变量 `BOSS_WORK_DIR` 或 `BOSS_SUBMIT_DATA_DIR`。在能识别旧画像或旧台账的工作目录运行时可直接复用该目录。其余情况使用 `~\.boss-submit`。需要切换数据位置时，给本轮协调入口传入 `--work-dir`，或在 Dot 调用脚本的环境中设置 `BOSS_WORK_DIR`。
 
 ```powershell
 $env:BOSS_WORK_DIR = Join-Path $env:LOCALAPPDATA 'boss-submit\data'
@@ -227,9 +277,11 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 | `delivery_unified.json`、`投递汇总.html` | 按岗位 ID 汇总的同源统计、明细和可离线打开的中文网页。 |
 | `stream_progress.json` | 从同一次统计快照导出的兼容视图，成功和失败列表沿用原版的 `delivered`、`failed` 字段。跳过、排除及待确认结果各列一组。 |
 
-迁移时先结束当前步骤，再将整个数据目录复制到新位置并让 WorkBuddy 指向该目录。只迁移 HTML 或单个进度文件会丢失去重与恢复所需的信息。更换 `BOSS_WORK_DIR` 会切换正在使用的历史记录。画像目标使用工作目录内累计去重成功数。北京时间的自然日用于今日统计和平台限额。报告分别展示今日、当前会话与跨会话累计数。设有多个方向时，报告还会列出各方向当天已搜、完整搜毕和仍需补足的关键词数量，以及这些搜索带来的成功投递数。
+迁移时先结束当前步骤，再将整个数据目录复制到新位置并让 Dot 指向该目录。只迁移 HTML 或单个进度文件会丢失去重与恢复所需的信息。更换 `BOSS_WORK_DIR` 会切换正在使用的历史记录。画像目标使用工作目录内累计去重成功数。北京时间的自然日用于今日统计和平台限额。报告分别展示今日、当前会话与跨会话累计数。设有多个方向时，报告还会列出各方向当天已搜、完整搜毕和仍需补足的关键词数量，以及这些搜索带来的成功投递数。
 
 ## 规则来源与维护
+
+Dot 是本项目唯一维护的执行宿主。发行包、安装器和离线回归均按 Dot 配置核对。
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
@@ -239,4 +291,4 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 所有新发送均须取得当前岗位的独立送达提示、沟通状态变化或本人核实的送达证据。只有点击或普通浮层时，台账保留为待确认。原有历史统计与回执原样保留。
 
-多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。
+多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，Dot 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。

@@ -5,21 +5,23 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.11.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 1.12.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
-1. Install WorkBuddy on Windows 11. Use its bundled Python 3.9+ or a Python 3.9+ interpreter available on your PATH. The skill uses the standard library. [WorkBuddy](https://www.workbuddy.cn/) · [Python for Windows](https://www.python.org/downloads/windows/)
+1. Connect your Windows 11 computer to Dot. Make Python 3.9 or later available on that computer. The skill uses the standard library. [Connect a computer to Dot](https://learn.chatgpt.com/docs/dots/computers-and-apps) · [Python for Windows](https://www.python.org/downloads/windows/)
 2. Enable the Kimi extension in the Chrome profile where you are signed in to BOSS Zhipin. Follow Kimi’s “Pair with Local Agents” instructions to connect the local WebBridge service, or use your existing connection. [Chrome Web Store](https://chromewebstore.google.com/detail/kimi/fldmhceldgbpfpkbgopacenieobmligc) · [Kimi setup guide](https://www.kimi.ai/help/kimi-browser-extension/kimi-browser-extension-introduction)
-3. Choose **Code → Download ZIP** in this repository and extract it. Open PowerShell in the directory containing `install.ps1`, run the command below, then open a new WorkBuddy conversation.
+3. Choose **Code → Download ZIP** in this repository and extract it. Open PowerShell in the directory containing `install.ps1`, run the command below and note the installation directory it prints.
 
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-WorkBuddy installs the skill in `%USERPROFILE%\.workbuddy\skills\boss-submit`. In Dot, run `python3 scripts/serial_loop.py --step doctor` from the skill directory to check the bridge connection. [Windows installation and upgrades](INSTALL.md#安装) · [Dot setup](INSTALL.md#在-dot-中连接-chrome)
+Point Dot to `SKILL.md` in the installation directory. Run `py -3 scripts/serial_loop.py --step doctor` there to check the Chrome connection. [Windows installation and upgrades](INSTALL.md#安装) · [Dot setup](INSTALL.md#在-dot-中连接-chrome)
 
 For a first run, ask “Use boss-submit to set up my profile and read one full job description without contacting anyone.” When ready to apply, give the agent the scope and the number of additional confirmed contacts you want. To check or continue an existing run, ask for its status or ask it to resume from the checkpoint. [Profile template](user_profile.example.json)
+
+You can change requirements mid-task. Tell Dot what changed. Earlier instructions still apply wherever they agree with the update. Confirmed contacts stay in the ledger. Dot reconciles uncertain deliveries and applies the latest criteria to pending jobs.
 
 ## Choose how to review jobs
 
@@ -28,6 +30,7 @@ For a first run, ask “Use boss-submit to set up my profile and read one full j
 | Default review | Read each distinct loaded job in the batch, assess the main duties, then process approved jobs in priority order. |
 | Search across sources by priority tier | Start with search terms for the highest tier, revise unopened terms using the jobs reviewed, and optionally inspect recommendations. By default, rank candidates when the planned sources are complete. A round can instead define when to switch search terms and when its pool of reviewed jobs is sufficient to start contacting recruiters. The checkpoint retains the unfinished scope. |
 | Search several pages in parallel | Specify the number of pages and the sources for this round. Pages read independently and keep separate checkpoints. One coordinator deduplicates candidates by job ID, ranks them, sends one at a time and verifies receipts. The default is one page. [Configuration (Chinese)](INSTALL.md#并行页面) |
+| Delegate reviews to Dot subagents | Ask for N real subagents, one per page. Each reads complete job descriptions, assesses them against the round criteria and returns its own review. The parent merges results, deduplicates jobs, ranks candidates and verifies each contact. Omitting the subagent count preserves the current mode. [Host and worker configuration](INSTALL.md#宿主分身与工单) |
 | Optional card exclusions | Skip a description only when verified card fields satisfy an explicit exclusion for this round. Record the evidence separately. Review all other jobs by their actual employer and full duties, including matches expressed in different terms or languages. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
@@ -40,7 +43,7 @@ A site acknowledgement and an observed send click are recorded separately. A tar
 | Files | Purpose |
 | --- | --- |
 | [SKILL.md](SKILL.md) · [coordinator entry point](scripts/serial_loop.py) | Instructions for the executing agent and available steps |
-| [round_plan.py](round_plan.py) · [full_jd.py](full_jd.py) · [tiers.py](tiers.py) | Round configuration, full-JD review and cross-source ranking |
+| [round_plan.py](round_plan.py) · [round_revision.py](round_revision.py) · [full_jd.py](full_jd.py) · [tiers.py](tiers.py) | Round configuration and revisions, full-JD review and cross-source ranking |
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | Local selectors, page actions and Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | Screening, salary parsing and decision evidence |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | Scheduling, deduplication, delivery records and reports |

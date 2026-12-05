@@ -1,0 +1,384 @@
+"""Dispatch page-scoped work to host agents and commit their joined reviews under the run lock."""
+from contextlib import ExitStack
+from copy import deepcopy
+from pathlib import Path
+from secrets import compare_digest
+from uuid import uuid4
+
+from browser import BrowserError
+import full_jd
+import parallel_coordinator as pages
+import subagent_worker as workers
+from storage import exclusive, read_json
+
+
+def _offer(flow):
+    wave = flow.s["subagent_wave"]
+    registered = flow.s["parallel"].get("registered_agents")
+    next_step = "subagent-join"
+    if registered:
+        next_step = ("subagent-inbox" if all(str(t["slot"]) in registered for t in wave["tickets"])
+                     else "subagent-register")
+    return {"wave_id": wave["id"], "tickets": wave["tickets"], "next": next_step,
+            "subagent_count": flow.s["round_plan"]["subagent_count"], **flow.target_progress()}
+
+
+def guard(flow):
+    """An outstanding lease fences every other coordinator action, including finish and restart."""
+    wave = flow.s.get("subagent_wave")
+    if not wave:
+        return None
+    step = flow.args.step
+    if step == "subagent-cancel":
+        return cancel(flow)
+    if step == "subagent-inbox":
+        return inbox(flow)
+    if step == "subagent-register" and flow.s.get("phase") != "halted":
+        return None
+    if step in {"status", "rule-stats", "plan-status", "cache", "rules", "subagent-join"}:
+        return None
+    if step in {"resume", "subagent-dispatch"} and flow.s.get("phase") != "halted":
+        return _offer(flow)
+    raise ValueError("仍有已发给宿主分身的页面工单。先等待并 subagent-join，或结束原分身后 subagent-cancel。")
+
+
+def _assignments(flow, keys, count):
+    """Keep an existing source with its original agent. Later sources can take an idle slot."""
+    lanes = flow.s["parallel"]["lanes"]
+    selected = {}
+    unassigned = []
+    for key in keys:
+        slot = lanes.get(key, {}).get("agent_slot")
+        if slot is None:
+            unassigned.append(key)
+        elif slot not in selected:
+            selected[slot] = key
+    free = (i for i in range(1, count + 1) if i not in selected)
+    selected.update(zip(free, unassigned))
+    return dict(sorted(selected.items()))
+
+
+def dispatch(flow):
+    s = flow.s
+    pool, plan = s["parallel"], s["cross_page"]
+    retry = plan.get("retry")
+    if retry:
+        flow.require("queue")
+    else:
+        flow.require("parallel_discovery")
+    if s.get("inflight") or pool.get("pending_reviews") or ("safety_source" in pool):
+        raise ValueError("本轮尚有待核验状态，不能发出新的分身工单。")
+    keys = [retry["keyword"]] if retry else pages._work(s)
+    count = s["round_plan"]["subagent_count"]
+    assignments = _assignments(flow, keys, count)
+    starting = not pool.get("agents") and not pool.get("replacing_agents")
+    if not assignments or (starting and len(assignments) != count):
+        if starting and not retry:
+            return {"next": "set-keywords / revisit-source", "required_sources": count,
+                    "available_sources": len(assignments), "detail": "开局需要足够的不同来源，为每个宿主分身绑定一个页面。"}
+        pages._schedule(flow)
+        flow.save()
+        return pages._result(flow)
+    ready = pages.prepare_sources(flow, assignments.values())
+    if starting and len(ready) < count:
+        return {"next": "subagent-dispatch / set-keywords / revisit-source", "required_sources": count,
+                "available_sources": len(ready), "detail": "部分来源尚未核实。请按各路原因恢复或补充本轮允许的来源。",
+                "parallel": pages.summary(s)}
+    if not ready:
+        if retry:
+            return {"next": "subagent-dispatch", "detail": "指定重核岗位的原来源尚未核实。",
+                    "parallel": pages.summary(s)}
+        pages._schedule(flow)
+        flow.save()
+        return pages._result(flow)
+    if not retry:
+        pages.finish_cleanup(flow, retired_only=True)
+    wave = uuid4().hex
+    tickets = []
+    for slot, key in assignments.items():
+        if key not in ready:
+            continue
+        lane = pool["lanes"][key]
+        lane["agent_slot"] = slot
+        cursor = deepcopy(lane)
+        if retry:
+            cursor["pending"] = [deepcopy(retry["job"])]
+            cursor["force_full_ids"] = [retry["job"]["jobId"]]
+        identities = {**pool.get("agents", {}), **pool.get("registered_agents", {})}
+        ticket = workers.create_ticket(flow, wave=wave, slot=slot, agent_id=identities.get(str(slot)), lane=cursor)
+        tickets.append(ticket)
+    # Files created before this checkpoint are inert; only the committed set authorizes reads.
+    s["subagent_wave"] = {"id": wave, "tickets": tickets}
+    flow.save()
+    flow.log("subagent_dispatch", wave_id=wave, slots=[t["slot"] for t in tickets])
+    return _offer(flow)
+
+
+def _manifest(flow, wave, *, register=False):
+    path = getattr(flow.args, "agents_file", None)
+    if not path:
+        raise ValueError("请用 --agents-file 提交本波宿主实际返回的分身句柄。")
+    receipt = read_json(Path(path))
+    if not isinstance(receipt, dict) or receipt.get("wave_id") != wave["id"] or not isinstance(receipt.get("agents"), list):
+        raise ValueError("宿主回传清单须包括本批 wave_id 和 agents 数组。")
+    pool = flow.s["parallel"]
+    roster = {**pool.get("agents", {}), **pool.get("registered_agents", {})}
+    parent = receipt.get("parent_id")
+    if parent is not None and (not isinstance(parent, str) or not parent.strip()
+                               or parent != parent.strip() or not parent.isprintable()):
+        raise ValueError("parent_id 须为 Dot 提供的实际主会话标识，有值时才填写。")
+    if pool.get("registered_parent") and parent is not None and parent != pool["registered_parent"]:
+        raise ValueError("本轮分身已由其他主会话登记。")
+    parent = parent or pool.get("registered_parent")
+    ids, rows = set(), {}
+    allowed = {t["slot"] for t in wave["tickets"]}
+    for row in receipt["agents"]:
+        if not isinstance(row, dict):
+            raise ValueError("分身回传项须包含 slot 和 agent_id。")
+        slot, identity = row.get("slot"), row.get("agent_id")
+        if (type(slot) is not int or slot not in allowed or slot in rows or not isinstance(identity, str)
+                or not identity.strip() or identity != identity.strip() or not identity.isprintable()
+                or identity == parent or identity in ids
+                or identity in {v for k, v in roster.items() if k != str(slot)}
+                or (str(slot) in roster and roster[str(slot)] != identity)):
+            raise ValueError("宿主分身句柄缺失、重复或与本轮登记的页面分身不一致。")
+        ids.add(identity)
+        rows[slot] = row
+        if register:
+            if set(row) != {"slot", "agent_id"}:
+                raise ValueError("提前登记只填写 slot 和 Dot 实际返回的 agent_id。")
+            continue
+        status = row.get("status", "completed")
+        if status == "completed" and (not isinstance(row.get("receipt"), str) or not row["receipt"]):
+            raise ValueError("每个已完成项须附该宿主分身实际回传的 receipt。")
+        if status not in {"completed", "failed", "cancelled"} or (status != "completed" and not str(row.get("reason") or "").strip()):
+            raise ValueError("失败或取消的工单须记录宿主返回的状态和原因。")
+    if set(rows) != allowed:
+        raise ValueError("请逐项等待宿主完成并为本波每个工单返回一次真实分身句柄。")
+    return rows, parent
+
+
+def register_agents(flow):
+    wave = flow.s.get("subagent_wave")
+    if not wave:
+        raise ValueError("需要先签发本轮首批页面工单。")
+    pool = flow.s["parallel"]
+    rows, parent = _manifest(flow, wave, register=True)
+    mapping = {str(slot): row["agent_id"] for slot, row in rows.items()}
+    existing = pool.get("registered_agents")
+    if not existing and not pool.get("replacing_agents") and len(mapping) != flow.s["round_plan"]["subagent_count"]:
+        raise ValueError("首次提前登记需要全部分身和对应的独立页面。")
+    if existing and any(existing[k] != v for k, v in mapping.items() if k in existing):
+        raise ValueError("分身提前登记已锁定本轮页面归属。")
+    if parent and parent in (existing or mapping).values():
+        raise ValueError("主会话不能登记为自身的审核分身。")
+    if not existing or any(k not in existing for k in mapping):
+        # The first receipt-free registration must precede work, even if a
+        # worker tries to read while Dot is reporting the new handles.
+        with ExitStack() as idle:
+            for ticket in wave["tickets"]:
+                directory = Path(ticket["ticket"]).parent
+                idle.enter_context(exclusive(directory, step="register"))
+                if (directory / "observation.json").exists() or workers.read_result(ticket):
+                    raise ValueError("工单已开始审核。请用 Dot 原生返回的回执完成本批，再于新工单开始前登记。")
+            pool["registered_agents"] = {**(existing or {}), **mapping}
+            if parent:
+                pool["registered_parent"] = parent
+            flow.cp.save(refresh_views=False)
+    elif parent and not pool.get("registered_parent"):
+        pool["registered_parent"] = parent
+        flow.cp.save(refresh_views=False)
+    return {"wave_id": wave["id"], "registered_agents": pool["registered_agents"],
+            "next": "subagent-inbox"}
+
+
+def inbox(flow):
+    """Inspect receipts published by this round's pre-registered, page-bound agents."""
+    s = flow.s
+    pool, wave = s["parallel"], s.get("subagent_wave")
+    if not wave or getattr(flow.args, "wave_id", None) != wave["id"]:
+        raise ValueError("收件箱只接受当前活动工单的 wave_id。")
+    registered = pool.get("registered_agents")
+    if not registered or any(str(t["slot"]) not in registered for t in wave["tickets"]):
+        raise ValueError("请先用 Dot 启动返回的实际分身句柄执行 subagent-register。")
+    completed, waiting, details = [], [], []
+    for ticket in wave["tickets"]:
+        slot = ticket["slot"]
+        identity = registered[str(slot)]
+        result = workers.read_result(ticket)
+        if result is None:
+            waiting.append(slot)
+            continue
+        if result.get("agent_id") != identity or not isinstance(result.get("receipt"), str) or not result["receipt"]:
+            raise ValueError("已落盘的回传不属于此槽提前登记的真实分身。")
+        row = {"slot": slot, "agent_id": identity, "receipt": result["receipt"]}
+        _verify(flow, ticket, result, row)
+        completed.append(row)
+        event = result["event"]
+        details.append({**row, "keyword": ticket["keyword"], "tab_id": ticket["tab_id"],
+                        "observation": event["kind"], "jobId": (event.get("job") or {}).get("jobId"),
+                        "decision": (result.get("decision") or {}).get("decision"),
+                        "code": result.get("code") or event.get("code"),
+                        "detail": result.get("detail") or event.get("detail")})
+    report = {"wave_id": wave["id"], "results": details, "waiting_for_slots": waiting,
+              "next": "subagent-inbox" if waiting else "subagent-join"}
+    if not waiting:
+        manifest = {"wave_id": wave["id"], "agents": completed}
+        if pool.get("registered_parent"):
+            manifest["parent_id"] = pool["registered_parent"]
+        report["join_manifest"] = manifest
+    if s.get("phase") == "halted" or s.get("pending_revision"):
+        report.pop("join_manifest", None)
+        report["next"] = "subagent-cancel"
+    return report
+
+
+def _verify(flow, ticket, outcome, row):
+    if outcome is None:
+        return
+    if (row.get("status", "completed") != "completed" or not isinstance(outcome.get("receipt"), str)
+            or not compare_digest(row["receipt"].encode(), outcome["receipt"].encode())):
+        raise ValueError("本批回执未能对应实际分身返回的工单，须用原句柄和 receipt 汇总。")
+    identity = row["agent_id"]
+    lane = flow.s["parallel"]["lanes"][ticket["keyword"]]
+    cursor = outcome["lane"]
+    if (outcome.get("agent_id") not in {None, "", identity} or cursor.get("keyword") != lane["keyword"]
+            or cursor.get("target") != lane["target"] or cursor.get("number") != lane["number"]):
+        raise ValueError("回传的分身、来源或页面绑定与已签发的工单不一致。")
+
+
+def _record_review(flow, snapshot, decision, identity, wave_id):
+    s = flow.s
+    source = snapshot["review_source"]
+    lane = s["parallel"]["lanes"][source["keyword"]]
+    job, jd = source["job"], snapshot["jd"]
+    pages._select(flow, lane)
+    s.update(phase="judgment", jd_batch_stage="review", queue=[job], next_index=1, current_index=1,
+             jd_batch_reviews={}, current_jd=jd, decision=None)
+    full_jd.archive_review(flow, job, jd, dict(decision))
+    s["jd_reviews"][job["jobId"]].update(agent_id=identity, agent_slot=lane["agent_slot"], wave_id=wave_id)
+    pages._check_switch(flow, lane)
+
+
+def _close_incidents(flow, incidents):
+    if not incidents:
+        return
+    for lane, error in incidents:
+        pages._record_incident(flow.s["parallel"], lane, error)
+    pages._remember_stop(flow, *incidents[0])
+
+
+def _incident(lane, outcome):
+    error = BrowserError(outcome["code"], outcome["detail"])
+    error.incident_tab = outcome.get("incident_tab") or outcome["lane"].get("incident_tab")
+    return lane, error
+
+
+def join(flow):
+    s = flow.s
+    wave = s.get("subagent_wave")
+    if not wave:
+        raise ValueError("当前没有待汇总的分身批次。")
+    rows, _ = _manifest(flow, wave)
+    tickets = wave["tickets"]
+    results = [workers.read_result(t) for t in tickets]
+    for ticket, result in zip(tickets, results):
+        _verify(flow, ticket, result, rows[ticket["slot"]])
+    missing = [t["slot"] for t, out in zip(tickets, results)
+               if out is None and rows[t["slot"]].get("status", "completed") == "completed"]
+    if missing:
+        return {"wave_id": wave["id"], "waiting_for_slots": missing, "next": "subagent-join",
+                "detail": "对应分身尚未通过只读入口提交本波结果。请恢复原分身并等待。"}
+    if not workers.revoke(tickets):
+        return {"wave_id": wave["id"], "next": "subagent-join", "detail": "等待已在执行的分身页面操作退出。"}
+    results = [workers.read_result(t) for t in tickets]
+    for ticket, result in zip(tickets, results):
+        _verify(flow, ticket, result, rows[ticket["slot"]])
+    pool = s["parallel"]
+    retry = s["cross_page"].get("retry")
+    decisions, incidents = {}, []
+    roster = pool.setdefault("agents", {})
+    for ticket, out in zip(tickets, results):
+        kw, slot = ticket["keyword"], ticket["slot"]
+        row = rows[slot]
+        roster[str(slot)] = row["agent_id"]
+        lane = pool["lanes"][kw]
+        if out is None:
+            pages._park(flow, lane, "subagent_unavailable", row["reason"])
+            continue
+        if out["kind"] == "incident":
+            if out["code"] in pages.LOCAL_STOPS:
+                pages._unavailable(flow, lane, out["code"], out["detail"])
+            else:
+                incidents.append(_incident(lane, out))
+            continue
+        event = out["event"]
+        cursor = lane if retry else out["lane"]
+        pages.accept_observation(flow, kw, cursor, event)
+        if event["kind"] == "jd":
+            decisions[(kw, event["job"]["jobId"])] = out["decision"], row["agent_id"]
+    # Resolve every conflict across the group before any staged approval can become a send.
+    pending = pool["pending_reviews"]
+    for key, snapshot in pending.items():
+        decision, identity = decisions[(snapshot["review_source"]["keyword"], key)]
+        _record_review(flow, snapshot, decision, identity, wave["id"])
+    pending.clear()
+    anchors = pool.setdefault("last_agent_tickets", {})
+    for ticket, outcome in zip(tickets, results):
+        key = str(ticket["slot"])
+        if outcome is None:
+            anchors.pop(key, None)
+        else:
+            anchors[key] = {"handle": ticket, "agent_id": roster[key], "receipt": outcome["receipt"]}
+    del s["subagent_wave"]
+    if retry:
+        s["cross_page"].pop("retry", None)
+        s.update(phase="parallel_discovery", jd_batch_stage=None, current_jd=None, decision=None)
+    # A saved join must never expose a send before every observed global stop
+    # is durable. The incident path persists the checkpoint and raises.
+    if incidents:
+        s.update(phase="parallel_discovery", jd_batch_stage=None, current_jd=None, decision=None)
+        _close_incidents(flow, incidents)
+    pages._schedule(flow)
+    flow.save()
+    flow.log("subagent_join", wave_id=wave["id"], slots=[t["slot"] for t in tickets])
+    return pages._result(flow)
+
+
+def cancel(flow):
+    s, wave = flow.s, flow.s.get("subagent_wave")
+    if not wave or not str(flow.args.reason or "").strip():
+        raise ValueError("撤回活动分身工单需要 --reason 说明宿主退出或中断的原因。")
+    if not workers.revoke(wave["tickets"], cancel=True):
+        return {"wave_id": wave["id"], "next": "subagent-cancel", "detail": "已请求停止，待正在执行的页面操作退出再收回。"}
+    incidents = []
+    for ticket in wave["tickets"]:
+        out = workers.read_result(ticket)
+        if out and out["kind"] == "incident" and out["code"] not in pages.LOCAL_STOPS:
+            incidents.append(_incident(s["parallel"]["lanes"][ticket["keyword"]], out))
+    for ticket in wave["tickets"]:
+        s["parallel"].get("last_agent_tickets", {}).pop(str(ticket["slot"]), None)
+    del s["subagent_wave"]
+    # Keep the canonical cursor and all previous reviews. Unjoined private outputs
+    # remain on disk and never authorize contact without the host's attestation.
+    flow.log("subagent_cancel", wave_id=wave["id"], reason=flow.args.reason)
+    if incidents:
+        for lane, error in incidents:
+            pages._record_incident(s["parallel"], lane, error)
+        lane, error = incidents[0]
+        pages._mark_incident(flow, lane, error)
+        return flow.halt(error.code, str(error))
+    flow.save()
+    return pages._result(flow)
+
+
+def run(flow):
+    if flow.args.step == "subagent-dispatch":
+        return dispatch(flow)
+    if flow.args.step == "subagent-join":
+        return join(flow)
+    if flow.args.step == "subagent-register":
+        return register_agents(flow)
+    if flow.args.step == "subagent-inbox":
+        return inbox(flow)
+    return cancel(flow)

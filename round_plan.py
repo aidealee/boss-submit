@@ -89,12 +89,21 @@ def _discovery_policy(spec, tiers):
 
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
-    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages"), "本轮计划")
+    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count"), "本轮计划")
     result = {}
-    pages = value.get("parallel_pages", 1)
+    native = "subagent_count" in value
+    if native:
+        count = value["subagent_count"]
+        if type(count) is not int or count < 1:
+            raise ValueError("subagent_count 须为本轮真实分身数，必须是正整数。")
+        if "parallel_pages" in value and value["parallel_pages"] != count:
+            raise ValueError("分身和页面须一一对应，请使用相同的 subagent_count 和 parallel_pages。")
+        result["subagent_count"] = count
+    pages = value.get("parallel_pages", value.get("subagent_count", 1))
     if type(pages) is not int or pages < 1:
         raise ValueError("parallel_pages 须为本轮同时使用的页面数，必须是正整数。")
-    if pages > 1:
+    coordinated = native or pages > 1
+    if coordinated:
         result["parallel_pages"] = pages
     if "review_criteria" in value:
         criteria = value["review_criteria"]
@@ -143,14 +152,14 @@ def validate_round_plan(value):
         local = json.loads(Path(__file__).with_name("plan.json").read_text(encoding="utf-8-sig"))
         reserved = {"query", "city", *(key.casefold() for key in local["urls"]["tracking_query_keys"])}
         result["page_filters"] = {page: _filter_list(items, reserved) for page, items in by_page.items()}
-    if "cross_page_priority" in value or pages > 1:
+    if "cross_page_priority" in value or coordinated:
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
                        "switch_count_basis", "switch_when", "start_delivery_when"), "cross_page_priority")
-        tiers = ordered_names(spec.get("tiers", ["默认"] if pages > 1 else None), "tiers")
+        tiers = ordered_names(spec.get("tiers", ["默认"] if coordinated else None), "tiers")
         if not tiers:
             raise ValueError("请提供本轮投递档位，按优先顺序排列。")
-        priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords", [] if pages > 1 else None), "keywords")}
+        priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords", [] if coordinated else None), "keywords")}
         priority.update(_discovery_policy(spec, tiers))
         # Leave omitted fields absent so reloading an existing round file can
         # still match its pre-upgrade checkpoint exactly.
@@ -165,6 +174,9 @@ def validate_round_plan(value):
         if (priority.get("source_strategy") == "fixed" and priority.get("include_recommendation") is False
                 and not priority["keywords"]):
             raise ValueError("固定清单至少需要一个关键词或推荐页。")
+        if native and priority.get("source_strategy") == "fixed" and (
+                len(priority["keywords"]) + int(priority.get("include_recommendation", True)) < pages):
+            raise ValueError("固定计划须提供足够的不同来源，供每个分身绑定一个页面。")
         result["cross_page_priority"] = priority
     return result
 

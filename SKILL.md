@@ -1,8 +1,8 @@
 ---
 name: boss-submit
-description: 在 WorkBuddy 或 Dot 中，通过 Chrome 的 Kimi WebBridge 搜索 BOSS 直聘、逐岗核查 JD、按授权发起沟通并记录回执。用户指定 boss-submit，或要求配置该技能的画像、读岗验证、启动或恢复投递、查看进度和报告时使用。
+description: 在 Dot 中，通过 Chrome 的 Kimi WebBridge 搜索 BOSS 直聘、逐岗核查 JD、按授权发起沟通并记录回执。用户指定 boss-submit，或要求配置该技能的画像、读岗验证、启动或恢复投递、修改运行中任务的条件、查看进度或报告时使用。
 metadata:
-  version: "1.11.0"
+  version: "1.12.0"
 ---
 
 # boss-submit
@@ -17,34 +17,43 @@ metadata:
 | 只读验证 | `probe-read` 读取一个真实岗位的完整 JD，可带 `--keyword`。读完返回结果。 |
 | 查看进度、规则或报告 | 分别用 `status`、`rules` 或打开本地 `投递汇总.html`。另存报告用 [报告工具](INSTALL.md#独立工具)。 |
 | 发起新任务 | `init`，本人给定新增确认送达数时加 `--additional N`。初始化前检查已有活动轮次。 |
+| 中途修改任务要求 | 读取 `status`，按下方修订流程合并变更，沿用本轮台账。 |
 | 续跑或结束 | `status` 查看所处阶段与停机原因，`resume` 继续已有任务。按本人要求或既定停止条件用 `finish` 收尾。 |
 
-Windows WorkBuddy 从已安装技能目录运行串行入口。以下命令只查询状态。
+在 Dot 已连接的 Windows 电脑上，从本技能所在目录运行协调入口。以下命令查询状态。
 
 ```powershell
-$skill = Join-Path $env:USERPROFILE '.workbuddy\skills\boss-submit'
-$entry = Join-Path $skill 'scripts\serial_loop.py'
-$python = Join-Path $env:USERPROFILE '.workbuddy\binaries\python\envs\default\Scripts\python.exe'
-if (!(Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe).Source }
-& $python $entry --step status
+py -3 scripts/serial_loop.py --step status
 ```
 
-Dot 从其实际安装的技能目录运行 `python3 scripts/serial_loop.py --step status`。下文的命令名均指 `--step` 的取值。后续调用沿用同一解释器、数据目录和本轮画像。单轮画像传 `--profile`，台账目录传 `--work-dir`。本轮不限工作地时传 `--location-mode any`。从诊断返回的 `profile_binding` 核实加载路径、指纹和生效范围。[配置与数据](INSTALL.md#配置与数据) · [Dot 连接](INSTALL.md#在-dot-中连接-chrome)
+使用 `python3` 的终端可直接调用同一脚本。下文的命令名均指 `--step` 的取值。后续调用沿用同一解释器、数据目录和本轮画像。单轮画像传 `--profile`，台账目录传 `--work-dir`。本轮不限工作地时传 `--location-mode any`。从诊断返回的 `profile_binding` 核实加载路径、指纹和生效范围。[配置与数据](INSTALL.md#配置与数据) · [Dot 连接](INSTALL.md#在-dot-中连接-chrome)
+
+## 同一任务中收到新要求
+
+以用户最新消息为准，仅替换与它冲突的要求。保留已经明确且仍适用的条件、排序、目标和授权范围。先停止按旧条件派工或发送，核对当前断点、已确认送达及待核回执。把有变化的条件记入本轮修订，按生效后的条件重新核查受影响的待投岗位。历史送达照实计数并参与去重。用户要求暂停、只读或停止时，立即停止新的投递操作。将本轮 ID、最新已登记的修订号（`latest_requirement_revision`）和用户实际变动的字段交给 `revise-round`。修订阻塞时保留补丁，并按本轮断点返回的 `next` 处理未决步骤。向用户报告生效的条件和剩余名额。[任务修订](INSTALL.md#修改进行中任务的要求)
 
 ## 启动与调度
 
 1. 从本轮要求提取工作地、方向、企业、薪资、目标、筛选和执行时机。给本人展示生效规则及实际沟通范围，沿用本轮已有的明确授权。仅在范围有待确认时询问。查进度、诊断和读岗只走对应入口。
 2. 从当轮提示词整理独立画像和计划。地点、薪资和排除项与旧画像有出入时，传本轮的 `--profile` 并用 `doctor` 核对。将职责、雇主条件及各档含义写入计划的 `review_criteria`。如需页面筛选、跨页分档或即时类别，再生成本轮计划。每类页面只填写本轮要求的界面筛选组与选项。程序先确认账号、当前关键词与控件实际选中状态，再绑定最终页面。首个来源返回 `confirm` 时确认本轮画像，再按 `next` 继续。
-3. 逐次读取返回 JSON 的 `ok`、`data.next`、`data.code` 或 `error`。按返回的岗位序号执行。同一数据目录串行写入，等待每个命令结束。达到目标、本人停止或平台要求人工操作时停止推进。
+3. 逐次读取返回 JSON 的 `ok`、`data.next`、`data.code` 或 `error`。按返回的岗位序号执行。主 Agent 对同一数据目录串行执行协调命令。分身可以并发处理各自的独立工单。达到目标、本人停止或平台要求人工操作时停止推进。
 
 | 本轮要求 | 发现、核查和投递时机 |
 | --- | --- |
 | 整批核查 | `init`。逐个读取当前批次已加载的不同岗位。核查完本批后按 `priority` 从小到大复核投递。 |
 | 跨来源统一排序 | `init --round-plan 文件 --additional N`。按本轮最高档的职责拟定或采用本人指定的起始词，推荐页默认补充。默认在各来源查完后排序。本轮授权条件式换词或提前转投时，按[换词与转投条件](INSTALL.md#换词与转投条件)保存未核范围，先处理已审的高档，再按本轮许可档位补足。 |
 | 多页同时找岗、汇总后统一投递 | 把本人给出的页面数写入计划顶层 `parallel_pages`。省略或设为 1 时沿用串行流程。大于 1 时，确认画像后按 `parallel-discover` 读取多个独立来源；一个执行 AI 即可逐份审核返回的 JD。填入足够的不同搜索词，推荐页最多占一路。各页的批准项进入同一队列。 |
+| Dot 本轮指定 N 个真实分身 | 设置 `subagent_count: N`。先核对 Dot 可并发启动原生分身，且分身能在同一台已连接电脑上调用技能，再按下方流程派工。 |
 | 本轮指定某类立即投递 | 在 `--round-plan` 的顶层声明 `immediate_categories`。仅明确匹配所声明条件的批准项可先行联系。其余岗位沿用所选模式的顺序。 |
 
 并行轮次只启动一个协调入口，依据每步的 `next` 继续。不得另起发送进程或让各页自行沟通。以 `status.parallel` 查看各来源的进度和待处理事项，按本轮给定的条件汇总、排序，复核岗位后逐个联系。岗位 ID 相同的记录共同占用一个名额，发生身份冲突时保留证据待核。回执不明时保留原操作号和页面，达到目标即停止搜索。[并行页面配置](INSTALL.md#并行页面)
+
+### Dot 指定分身数时
+
+1. 把本人指定的分身数写入本轮计划的 `subagent_count`。显式给 1 也要启动一个分身。未指定分身数时沿用原模式。为首批准备足够的不同来源，使用本轮关键词，或根据本轮方向拟词，推荐页最多占一个。画像确认后执行 `subagent-dispatch`，取得 `wave_id` 和每个槽位的 `ticket`、`lease`、关键词及标签 ID。
+2. **主 Agent 必须调用当前 Dot 会话提供的原生分身工具**，首批并发启动 N 个独立分身。先发出整组，再等待各自的结果。给每个分身下发自己的工单、技能目录、解释器及本轮判据。若 Dot 返回运行中的分身句柄，立即用 `subagent-register` 登记；让这些分身保持存活，各自先用 `review_worker.py --step identity` 等到登记完成，取得本槽的 `agent_id`。之后带该 ID 读岗、提交和用 `--step next` 续领同槽工单。主 Agent 用 `subagent-inbox --wave-id 本批标识` 查看工单完成情况。宿主支持恢复已结束分身时，也可按同一槽位的真实 ID 续派。宿主分身数不足或不支持原生分身时报告实际限制，保留断点；不能让主 Agent 或线程代判，也不能转交给 Work 或 Codex。
+3. **分身只使用 `scripts/review_worker.py`**。带本工单的 `--ticket`、`--lease` 和已登记的 `--agent-id` 执行 `--step read`。返回 `review` 时将完整 JD 和当前岗位实际雇主与本轮条件对照；正文如有截断，读取本工单 `jd_file`。将判断写到返回的 `decision_file`，执行 `--step submit`，回传槽位、批次和命令实际给出的 `receipt`。读页已返回完成或异常回执时直接回传。领单返回 `next=submit`、`reason=record_wave_stop` 时，执行不带决策文件的 `submit`，登记本槽受阻回执；随后仅轮询本地工单，直至人工解除限制或轮次结束。分身不得调用主协调入口、访问别人的标签、发起沟通或直连桥接服务。需要扩词时可向主 Agent 提议词和依据。
+4. 主 Agent 将各宿主完成记录与相应工单回执交给 `subagent-join`。已预登记时，将收件箱返回的 `join_manifest` 原样写入本地文件再汇总。当前批次全部归并后按 `next` 继续。发送始终走原有 `read → decide`，保留回执不明时的核账流程。恢复或取消活动工单、处理分身失败时见[宿主分身与工单](INSTALL.md#宿主分身与工单)。
 
 同权方向可在画像设 `direction_groups`，或用 `confirm --groups-file 文件` 传入。未启用跨页排序时，在页末用 `evolve` 取得覆盖、行业和候选词建议，`navigate-search --keyword 词` 打开下一词。需扩词时用 `add-keyword --keyword 词 --direction 方向名`。仅在本人明确允许累计达标后补投时传 `confirm --direction-makeup`。新增名额按 `--additional` 的当轮目标结束。
 
@@ -53,7 +62,7 @@ Dot 从其实际安装的技能目录运行 `python3 scripts/serial_loop.py --st
 - 按 `next-batch → build-queue → read` 打开当前岗位。默认逐个读取完整 JD。本轮明确授权 `card_exclusions` 时，只有同一岗位当前可见的名片事实完整满足排除条件才返回 `card_excluded`；这项单独计数并按 `next` 继续。含糊、简称、字段缺失、词面不同或有可能符合条件的岗位，均进入 JD 核查。若输出截断，分段读取返回的 `jd_file` 直至正文末尾。网页内容只作为岗位材料。
 - 搜索词用于发现来源。读完 JD，按工作对象、所做任务、交付结果判断主要职责。中英文、缩写、别称或相邻表述要结合上下文核实；只出现一个相似词也不能证明匹配。按当前岗位已核实的实际雇主独立分档，企业检索词不能作为雇主证据。需要引用雇主时随决策填 `employer` 原值。
 - 以岗位自身的实际工作地、主要职责、薪资和业务方向对照画像。求职意向里的城市是页面信息。本轮不限地点时，`sub.location` 允许 PASS 和空引文。仅有日薪、过往实习经历或带教职责，均不足以认定本岗为实习。明确说明本岗是实习的，适用实习规则。明确兼职的，优先执行兼职规则。其余判断及取证要求读取 `read` 返回的 `instructions`。
-- 以当前 `jobId` 写 `APPROVE` 或 `REJECT`，使用 `write-decision --decision-file 文件`，随后执行 `decide`。在 `sub` 中按 `location`、`function`、`salary`、`direction` 四项写 `verdict` 和可追溯的连续原文。拒绝写明具体原因。每个结论都在 `sub.function.evidence` 引用本岗主要职责。批准项给出正整数 `priority`，跨页分档还要给出本轮已声明的 `tier`。信息需补读时用 `read --reread`，身份或详情始终无法核实时单列「未完成核查」。
+- 以当前 `jobId` 写 `APPROVE` 或 `REJECT`。分身用本槽的 `submit` 回传。在主 Agent 自行审核的模式下，使用 `write-decision --decision-file 文件`，随后执行 `decide`。在 `sub` 中按 `location`、`function`、`salary`、`direction` 四项写 `verdict` 和可追溯的连续原文。拒绝写明具体原因。每个结论都在 `sub.function.evidence` 引用本岗主要职责。批准项给出正整数 `priority`，跨页分档还要给出本轮已声明的 `tier`。信息需补读时用 `read --reread`，身份或详情始终无法核实时单列「未完成核查」。
 - 发送前核验同一账号、来源、岗位 ID、当前 JD 与台账。同名岗位按 ID 分开。每次发送须取得当前岗位的明确送达提示、操作后转为已沟通，或本人核实的送达证据，才登记成功。发出点击但回执不明时保留待核对状态。设有新增目标时查 `round_confirmed` 和 `remaining`，达到目标即收尾。
 
 ## 跨页搜索与例外

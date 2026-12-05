@@ -222,6 +222,14 @@ class Browser:
         self.endpoint = f"http://127.0.0.1:{parts.port}"
 
     def _request(self, route, payload=None, timeout=44):
+        stop = getattr(self, "discovery_stop", None)
+        if getattr(self, "review_tab", None) is not None and stop is not None:
+            # Identity checks and retried commands also cross the private tab lease.
+            try:
+                if stop.is_set():
+                    raise BrowserError("lane_cancelled", "分身页面操作已暂停。")
+            except (OSError, ValueError) as exc:
+                raise BrowserError("lane_cancelled", str(exc)) from exc
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = Request(self.endpoint + route, data=data, headers={"Content-Type":"application/json"})
         with self.http.open(request, timeout=timeout) as response:
@@ -289,9 +297,16 @@ class Browser:
 
     def _confirm_browser(self):
         # Cache only the tab address. Read brand evidence again after each reconnect or new command.
+        worker_tab = getattr(self, "review_tab", None)
         cached_tab = self.identity_tab
-        brand = self._tab_brand(cached_tab) if cached_tab is not None else None
-        if brand not in ("chrome", "other"):
+        if worker_tab is not None:
+            # This reviewer may inspect only its assigned page, even for browser identity.
+            reply = self._request("/command", {"session": self.session, "action": "evaluate",
+                                  "args": {"tabId": worker_tab, "code": CHROME_KIND_JS}})
+            brand = (reply.get("data") or {}).get("value") if reply.get("ok") else None
+        else:
+            brand = self._tab_brand(cached_tab) if cached_tab is not None else None
+        if worker_tab is None and brand not in ("chrome", "other"):
             # Some HTTPS pages can hide client hints. Try another visible page
             # before relying on host evidence. A detached witness can be reattached.
             unbranded_tab = cached_tab if brand == "unbranded" else None
@@ -343,6 +358,10 @@ class Browser:
             check_stop_requested()
         if action not in COMMANDS:
             raise BrowserError("bridge_error", "未支持的 WebBridge 指令")
+        worker_tab = getattr(self, "review_tab", None)
+        if worker_tab is not None and action not in {"list_tabs", "list_browser_tabs"}:
+            if action != "evaluate" or not page_guarded or (args or {}).get("tabId") != worker_tab:
+                raise BrowserError("wrong_landing", "分身只能在其登记的标签内执行读岗指令")
         if not self.identified:
             self.check()
         attempts = self.timing["read_attempts"] if read_only or action in {"list_tabs","list_browser_tabs","snapshot"} else 1
@@ -378,6 +397,9 @@ class Browser:
         return result
 
     def _observe(self, name, arg):
+        if getattr(self, "review_tab", None) is not None and name not in {
+                "inspect", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand"}:
+            raise BrowserError("wrong_landing", "此页面操作不在分身的读岗范围内")
         if name not in self.plan["operations"] or self.tab_id is None:
             raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
         parameters = dict(arg or {})

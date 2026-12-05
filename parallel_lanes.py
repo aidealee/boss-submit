@@ -290,13 +290,18 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
     return page
 
 
-def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None):
+def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None,
+                 worker_tab=None):
     """One concurrent, non-sending step on a single explicit tab. The caller atomically merges its event."""
     if stop_event is not None and stop_event.is_set():
         return {"kind": "stopped"}
     driver = _driver(lane, account, session, round_id, daemon_url)
     if driver.tab_id is None:
         raise BrowserError("stale_page", "并行来源尚未完成绑定")
+    if worker_tab is not None:
+        if worker_tab != driver.tab_id:
+            raise BrowserError("wrong_landing", "分身工单与来源标签不一致")
+        driver.review_tab = worker_tab
     _route(driver, driver.expected_url, lane["keyword"], stored=True)
     driver.discovery_stop = stop_event
     driver.before_discovery_action = lambda: _snapshot_tabs(driver)

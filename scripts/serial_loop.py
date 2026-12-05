@@ -1,4 +1,4 @@
-"""Windows CLI for WorkBuddy and the independent boss-submit skill."""
+"""Windows CLI for Dot and the independent boss-submit skill."""
 import argparse
 import atexit
 import json
@@ -18,7 +18,8 @@ from storage import RunLocked, exclusive, work_dir
 from workflow import Workflow
 
 STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
-         "init", "confirm", "resume", "parallel-discover", "next-batch", "build-queue", "read", "write-decision",
+         "init", "revise-round", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox",
+         "next-batch", "build-queue", "read", "write-decision",
          "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
          "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "status")
 
@@ -32,6 +33,9 @@ def parser():
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
     p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
+    p.add_argument("--revision-file", type=Path, help="revise-round 的同轮增量要求 JSON。")
+    p.add_argument("--wave-id", help="subagent-inbox 查询的当前工单批次。")
+    p.add_argument("--agents-file", type=Path, help="登记 Dot 启动的分身或汇总本批回执的 JSON 文件。")
     p.add_argument("--keywords-file", type=Path, help="set-keywords 的有序 JSON 字符串数组，替换本轮尚未打开的搜索词。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
@@ -42,7 +46,7 @@ def parser():
     p.add_argument("--decision", choices=("APPROVE","REJECT"))
     p.add_argument("--priority", type=int, help="完整 JD 核查通过岗位的投递优先级，正整数，1 最先。")
     p.add_argument("--reread", action="store_true", help="在当前岗位重新读取完整 JD 以补充判断依据。")
-    p.add_argument("--decision-file", help="WorkBuddy 对当前岗位的完整 JSON 决策。")
+    p.add_argument("--decision-file", help="Dot 对当前岗位的完整 JSON 决策。")
     p.add_argument("--reason", default="", help="判定、人工核对或结束的具体理由。")
     p.add_argument("--sub-file", help="地点、职能、薪资、方向四项判定 JSON。")
     p.add_argument("--sub-json", help="四项判定 JSON 字符串。")
@@ -69,6 +73,8 @@ def main():
     flow = None
     try:
         directory = work_dir(args.work_dir)
+        if (args.step == "revise-round") != (args.revision_file is not None):
+            raise ValueError("revise-round 需要 --revision-file，其他步骤不能使用该参数。")
         if args.round_plan is not None and args.step != "init":
             raise ValueError("--round-plan 仅用于 init；后续步骤沿用本轮计划。")
         if args.screening_mode and args.step != "init":
@@ -77,6 +83,10 @@ def main():
             raise ValueError("--index 只能指定当前读岗或决策的正整数序号。")
         if args.job_id and args.step not in {"reconcile", "resume"}:
             raise ValueError("--job-id 用于核账或选择受阻的待重核岗位。")
+        if (args.step == "subagent-inbox") != bool(args.wave_id):
+            raise ValueError("subagent-inbox 需要 --wave-id，其他步骤不能指定该参数。")
+        if (args.step in {"subagent-join", "subagent-register"}) != (args.agents_file is not None):
+            raise ValueError("subagent-register 和 subagent-join 需要 --agents-file，其他步骤不能使用该参数。")
         if (args.step == "set-keywords") != (args.keywords_file is not None):
             raise ValueError("set-keywords 需要 --keywords-file，其他步骤不能使用该参数。")
         if args.priority is not None and (args.step != "write-decision" or args.priority < 1):
@@ -97,8 +107,9 @@ def main():
                     Ledger(directory).write_unified(current.s.get("session_id", ""), stream=False)
             except RunLocked:
                 pass  # Readers can still inspect the committed snapshot during an active step.
-        operational = {"init", "confirm", "resume", "parallel-discover", "next-batch", "build-queue", "read", "decide",
+        operational = {"init", "revise-round", "confirm", "resume", "parallel-discover", "next-batch", "build-queue", "read", "decide",
                        "write-decision", "evolve", "add-keyword", "navigate-search", "reconcile",
+                       "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register",
                        "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "reset-failed", "import-history", "finish"}
         if args.step in operational:
             check = startup_selfcheck()

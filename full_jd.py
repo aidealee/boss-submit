@@ -335,7 +335,8 @@ def read(flow):
     return flow.read_output()
 
 
-def review_decision(flow, job, jd, decision):
+def archive_review(flow, job, jd, decision):
+    """Apply the same evidence gates and persist a semantic result, without scheduling a send."""
     state = flow.s
     validate_full_jd_decision(decision, jd)
     validate_immediate_match(decision, jd, state.get("round_plan", {}).get("immediate_categories", {}))
@@ -369,6 +370,13 @@ def review_decision(flow, job, jd, decision):
            duties=decision["sub"]["function"]["evidence"])
     state["jd_batch_reviews"][job["jobId"]] = review
     state.update(current_jd=None, decision=None)
+    return status
+
+
+def review_decision(flow, job, jd, decision):
+    state = flow.s
+    status = archive_review(flow, job, jd, decision)
+    review = state["jd_batch_reviews"][job["jobId"]]
     if (status == "approved" and decision.get("immediate_match") and not state.get("parallel")
             and not state.get("cross_page", {}).get("retry")):
         review["status"] = "immediate"

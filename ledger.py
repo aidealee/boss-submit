@@ -477,6 +477,14 @@ class Ledger:
         saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
         return _confirmed_round_count((json.loads(row[0]) for row in saved), round_id)
 
+    def confirmed_legacy_session(self, session_id):
+        # Group the original session under a temporary key for counting only.
+        saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
+        rows = (json.loads(raw) for (raw,) in saved)
+        return _confirmed_round_count((dict(row, round_id=session_id)
+                if row.get("session_id") == session_id and not row.get("round_id") else row
+                for row in rows), session_id)
+
     def confirmed_job_ids(self):
         """Jobs with a positive site receipt or a documented manual confirmation, across runs."""
         saved = self._read("SELECT payload FROM records WHERE outcome='success'")
@@ -623,7 +631,8 @@ class Ledger:
         state = Checkpoint(self.directory).state
         round_id = state.get("round_id")
         result = self.stats(session_id, include_audit=True, round_id=round_id)
-        if round_id and state.get("round_target"):
+        if round_id and state.get("round_target") is not None:
+            result["round_confirmed"] += state.get("legacy_round_confirmed", 0)
             result["round_progress"] = dict(round_id=round_id, target=state["round_target"],
                                             confirmed=result["round_confirmed"],
                                             remaining=max(0, state["round_target"] - result["round_confirmed"]),

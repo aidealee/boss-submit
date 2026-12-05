@@ -1,4 +1,4 @@
-"""Local screening and WorkBuddy decision contract. Browser and storage are owned by the runner."""
+"""Local screening and Dot decision contract. Browser and storage are owned by the runner."""
 
 import ast
 import json
@@ -796,7 +796,7 @@ def _coverage(profile, state, pool):
 
 
 def keyword_evaluation(profile, page_state, success_rows, total_delivered=None):
-    """Evaluate current-page yield and return the next term or an explicit WorkBuddy evolution request."""
+    """Evaluate current-page yield and return the next term or ask Dot to propose one."""
     rows = list(success_rows)
     total = int(total_delivered) if total_delivered is not None else len(rows)
     start = int(page_state.get("page_start_delivered") or 0)

@@ -1,5 +1,9 @@
 # Personal configuration and generated job records
 .boss-submit/
+subagent_rounds/
+subagent-replies*.json
+round-revision*.json
+round_revisions/
 user_profile.json
 standalone_profile_binding.json
 profile.json
