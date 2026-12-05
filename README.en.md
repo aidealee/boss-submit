@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.10.1** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 1.10.2** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -30,7 +30,7 @@ For a first run, ask “Use boss-submit to set up my profile and read one full j
 | Optional card exclusions | Skip a description only when verified card fields satisfy an explicit exclusion for this round. Record the evidence separately. Review all other jobs by their actual employer and full duties, including matches expressed in different terms or languages. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
-The skill saves review progress before switching sources. It can close a background search tab it created once the source is complete and has no pending work. User-owned tabs and pages needed for review or delivery verification stay open.
+If a search stays blank after bounded retries and the page has no verified end marker, the skill saves the unfinished search and continues with another term. After binding the new source, it can close a background tab it created and later reopen the saved search. User-owned tabs and pages needed to verify a delivery receipt stay open.
 
 A site acknowledgement and an observed send click are recorded separately. A target of N additional deliveries counts distinct jobs with confirmed contact. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](INSTALL.md#本轮页面筛选和跨页分档)
 

@@ -488,11 +488,11 @@ class Ledger:
         outcomes = _current_outcomes([json.loads(body) for (body,) in raw])
         return [row for row in outcomes if _reviewable_contact(row)]
 
-    def pending_round_contacts(self, round_id):
-        """Keep one slot per contacted job until its uncertain receipt has been resolved."""
+    def unresolved_round_attempts(self, round_id):
+        """Return each outstanding receipt with its recorded source, including repeated attempts."""
         if not round_id:
             return []
-        pending = {}
+        pending = []
         for raw, review in self._read("""
             SELECT attempt.payload, review.payload FROM records AS attempt
             LEFT JOIN records AS review ON review.operation_id=attempt.operation_id || '/review'
@@ -504,6 +504,13 @@ class Ledger:
                 continue
             if review and _review_target(json.loads(review)) == (row["operation_id"], row["jobId"], row["session_id"]):
                 continue
+            pending.append(row)
+        return pending
+
+    def pending_round_contacts(self, round_id):
+        """Keep one slot per contacted job until its uncertain receipt has been resolved."""
+        pending = {}
+        for row in self.unresolved_round_attempts(round_id):
             pending.setdefault(row["jobId"], {"jobId": row["jobId"], "operation_id": row["operation_id"]})
         # An anomalous second pending event for a job already confirmed in this
         # round must not consume a second place. It remains in unresolved_attempts.

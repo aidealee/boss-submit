@@ -23,6 +23,7 @@ class OfflinePages:
     """The fake site drops all filter selections on every new navigation."""
     def __init__(self):
         self.tabs = {}
+        self.last_tab_id = 0
         self.pages = {"": ["early-card", "spare-card"], QUERY: ["early-card", "late-card"]}
         self.events = []
         self.errors = {}
@@ -33,6 +34,10 @@ class OfflinePages:
 
     def driver(self, **args):
         return OfflineDriver(self, **args)
+
+    def allocate_tab_id(self):
+        self.last_tab_id = max([self.last_tab_id, *self.tabs]) + 1
+        return self.last_tab_id
 
     @staticmethod
     def url(keyword, pairs):
@@ -65,7 +70,7 @@ class OfflineDriver:
 
     def open(self, profile, keyword, *, page_filters=None):
         keyword = keyword or ""
-        self.tab_id = len(self.site.tabs) + 1
+        self.tab_id = self.site.allocate_tab_id()
         base = self.site.url(keyword, [])
         self.site.tabs[self.tab_id] = {"keyword": keyword, "url": base, "target_url": base, "user": "fixture-user",
                                        "tabId": self.tab_id, "applied_filters": []}
@@ -92,7 +97,7 @@ class OfflineDriver:
 
     def recover_list_tab(self, old, url, **options):
         assert old not in self.site.tabs
-        self.tab_id = self.created_tab_id = max([old, *self.site.tabs]) + 1
+        self.tab_id = self.created_tab_id = self.site.allocate_tab_id()
         self.borrowed_tab = None
         keyword = parse_qs(urlsplit(url).query).get("query", [""])[0]
         self.site.tabs[self.tab_id] = dict(tabId=self.tab_id, keyword=keyword, url=url, target_url=url,
@@ -688,7 +693,7 @@ class RoundWorkflow(unittest.TestCase):
         self.assertFalse(self.state["page"]["keyword_runs"][0]["exhausted"])
         self.assertEqual([], self.contacts())
 
-    def test_releases_only_finished_idle_search_after_new_binding_is_durable(self):
+    def test_releases_finished_idle_search_after_new_binding_and_reopens_for_staged_candidate(self):
         # Capture closure at the bridge boundary, after reloading the actual checkpoint.
         self.site.pages.update({QUERY: ["rejected-card"], "second": ["rejected-card", "late-card"], "third": ["low-card"]})
         self.site.closed = []
@@ -709,6 +714,7 @@ class RoundWorkflow(unittest.TestCase):
             self.assertNotIn("pending_page", persisted)
             self.assertEqual("fixture-user", account)
             self.site.closed.append(source["tab_id"])
+            del self.site.tabs[source["tab_id"]]
             return True
 
         with patch.object(OfflineDriver, "open", open_owned), patch.object(
@@ -734,12 +740,15 @@ class RoundWorkflow(unittest.TestCase):
             second = self.state["tab_id"]
             self.review(["late-card"])  # The original rejection still deduplicates.
             self.step("evolve")
-            self.assertEqual([first], self.site.closed)  # A ready candidate still needs this tab.
+            self.assertEqual([first, second], self.site.closed)
+            third = self.state["tab_id"]
             self.review(["low-card"])
             self.step("seal-discovery")
             self.assertEqual("late-card", self.step("read")["job"]["jobId"])
-            self.assertIn(("return", second, "second"), self.site.events)
+            new_second = self.state["tab_id"]
+            self.assertIn(("reopen", second, new_second), self.site.events)
+            self.assertEqual(second, self.state["cross_page"]["candidates"]["late-card"]["original_source_tab_id"])
             self.assertEqual([], self.contacts())
             self.step("decide")  # Synthetic delivery notice for the sole candidate on 'second'.
             self.assertEqual("low-card", self.step("read")["job"]["jobId"])
-            self.assertEqual([first, second], self.site.closed)
+            self.assertEqual([first, second, third, new_second], self.site.closed)

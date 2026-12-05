@@ -25,6 +25,7 @@ SOURCE_PROGRESS = ("batch", "seen_ids", "page_done_ids", "queue", "window", "pro
                    "next_index", "current_index", "jd_batch_stage", "jd_batch_loaded",
                    "jd_batch_reviews", "jd_delivery_order")
 # These stops permit a fresh source check. They never certify the page or a send.
+UNLOADED_SEARCH = "多次核查后，当前搜索页仍无岗位卡片，也没有可核实的无结果提示。"
 RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list"}
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录",
@@ -161,7 +162,7 @@ class Workflow:
         if filters:
             page = driver.restore_filters(self.profile, keyword, filters, source_url=url)
         else:
-            page = driver._verified_page(require_cards=True, allow_empty=True)
+            page = driver._verified_page(require_cards=True, allow_empty=True, search_shell=keyword is not None)
         driver.check_profile(page, self.profile, search=keyword is not None)
         if page.get("user") != s["account_name"]:
             raise BrowserError("account_mismatch", "恢复的列表与原账号不符")
@@ -241,6 +242,8 @@ class Workflow:
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
             self.driver.retain_source_tabs = tiers.enabled(self.s)
+            self.driver.allow_unloaded_search = self.args.step in {
+                "init", "resume", "evolve", "revisit-source", "next-batch", "confirm", "navigate-search"}
             self.driver.card_screening = bool(self.s.get("round_plan", {}).get("card_exclusions"))
             self.driver.page_filters = (self.s.get("target_page") or {}).get("applied_filters", [])
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
@@ -397,26 +400,45 @@ class Workflow:
         previous = sources.get(str(info["tabId"]), {})
         if (tiers.enabled(self.s) and self.s.get("round_id") and not self.s["borrowed_tab"] and
                 (getattr(self.driver, "created_tab_id", None) == info["tabId"] or
-                 previous.get("created_in_round") == self.s["round_id"])):
+                 (previous.get("created_in_round") == self.s["round_id"] and
+                  all(previous.get(k) == target[k] for k in ("url", "session", "keyword"))))):
             target["created_in_round"] = self.s["round_id"]
         sources[str(info["tabId"])] = dict(target)
 
     def release_idle_searches(self):
-        """Keep provenance for deduplication and retain original tabs for outstanding work."""
+        """Release an owned search after its replacement binding and recovery state are saved."""
         s = self.s
-        if not tiers.enabled(s) or not s.get("round_id") or s.get("pending_page") or s.get("inflight"):
+        if (not tiers.enabled(s) or not s.get("round_id") or s.get("pending_page") or s.get("inflight")
+                or s.get("reopening_sources") or not s.get("account_name")):
             return
         plan = s["cross_page"]
-        finished = set(plan["finished_pages"]) - set(plan.get("parked_sources", {}))
-        needed = {row.get("source_tab_id") for row in plan["candidates"].values() if row["status"] != "confirmed"}
-        needed.update(row.get("source_tab_id") for row in plan["unread"].values())
-        needed.update(row.get("source_tab_id") for rows in plan["conflicts"].values() for row in rows)
-        uncertain_urls = {row.get("source_url") for row in s.get("jd_reviews", {}).values() if row["status"] == "incomplete"}
-        for source in s.get("source_tabs", {}).values():
+        sources = s.get("source_tabs", {})
+        active = sources.get(str(s.get("tab_id")))
+        if not active or active != s.get("target_page") or active.get("released"):
+            return
+        # Conflicting observations may only be visible in the original page.
+        protected = {row.get("source_url") for rows in plan["conflicts"].values() for row in rows}
+        for attempt in self.ledger.unresolved_round_attempts(s["round_id"]):
+            if not attempt.get("source_url"):
+                return  # An older unresolved receipt cannot be attributed to a specific page.
+            protected.add(attempt["source_url"])
+        for key, row in plan["candidates"].items():
+            if row["status"] == "unconfirmed" and any(
+                    not receipt.get("manual_review") and not self.ledger.get_operation(receipt["operation_id"] + "/review")
+                    for receipt in self.ledger.reviewable_contacts(key)):
+                protected.add(row["source_url"])
+        for source in sources.values():
             if (source.get("released") or source.get("created_in_round") != s["round_id"]
                     or source.get("session") != s["bridge_session"] or not source.get("keyword")
-                    or source["keyword"] not in finished or source["tab_id"] == s["tab_id"]
-                    or source["tab_id"] in needed or source["url"] in uncertain_urls):
+                    or source["tab_id"] == s["tab_id"] or source["url"] in protected):
+                continue
+            snapshot = plan.get("parked_sources", {}).get(source["keyword"])
+            if snapshot is not None:
+                if (snapshot.get("target") != source or snapshot.get("account_name") != s["account_name"]
+                        or snapshot.get("page", {}).get("current_keyword") != source["keyword"]
+                        or not all(key in snapshot.get("progress", {}) for key in SOURCE_PROGRESS)):
+                    continue
+            elif source["keyword"] not in plan["finished_pages"]:
                 continue
             if self.browser().close_idle_source(source, s.get("account_name")):
                 source["released"] = True
@@ -478,6 +500,10 @@ class Workflow:
             if self.s["jd_batch_stage"] == "coverage_hold":
                 tiers.resume_coverage(self.s)
             self.location_rechecked()
+            if self.s.get("source_confirmation_pending") and self.s["phase"] == "batch":
+                self.s["phase"] = "confirm"
+            if info.get("list_unloaded"):
+                self.defer_unloaded_search(UNLOADED_SEARCH)
             if self.s["phase"] == "queue" and self.s.get("jd_batch_stage") == "review":
                 full_jd.advance(self)
             self.save()
@@ -529,7 +555,7 @@ class Workflow:
             self.set_tab(info)
         self.s["account_name"] = info.get("user") or self.s.get("account_name", "")
         p = self.s["page"]
-        first_source = p["pages_processed"] == 0
+        first_source = p["pages_processed"] == 0 or self.s.get("source_confirmation_pending")
         p.update(page_type="search" if keyword else "recommend", current_keyword=keyword or "",
                  pages_processed=p["pages_processed"] + 1,
                  page_start_delivered=self.ledger.stats(self.s["session_id"])["cumulative"]["success"])
@@ -545,6 +571,8 @@ class Workflow:
             direction = next((g for g, words in groups.items() if keyword in words), "")
             p["keyword_runs"].append(dict(keyword=keyword, direction=direction, exhausted=False, delivered=0))
         self.save()
+        if info.get("list_unloaded"):
+            self.defer_unloaded_search(UNLOADED_SEARCH)
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
         self.release_idle_searches()
         return {"page": info, "profile": self.profile, "next": self.next_step(), **self.target_progress()}
@@ -695,6 +723,7 @@ class Workflow:
         self.s["direction_makeup"] = bool(not self.s.get("round_id") and self.args.direction_makeup
                                           and len(self.s["page"]["direction_groups"]) >= 2)
         self.s["phase"] = "batch"
+        self.s.pop("source_confirmation_pending", None)
         self.save()
         self.log("profile_confirmed", digest=self.s["profile_hash"], direction_makeup=self.s["direction_makeup"])
         return {"next": self.next_step()}
@@ -710,6 +739,39 @@ class Workflow:
     def read_groups(self):
         return self.valid_groups(read_json(Path(self.args.groups_file))) if self.args.groups_file else None
 
+    def defer_unloaded_search(self, reason):
+        """Leave a verified but unpopulated discovery list with its original obligations intact."""
+        s = self.s
+        keyword = s["page"]["current_keyword"]
+        plan = s.get("cross_page") or {}
+        if (not keyword or s["page"]["page_type"] != "search" or s.get("inflight")
+                or s.get("phase") not in {"confirm", "batch", "queue"} or s.get("pending_page")
+                or s.get("jd_batch_stage") in {"immediate", "delivery"} or plan.get("retry") or plan.get("early_delivery")):
+            return False
+        if tiers.enabled(s):
+            if s["phase"] == "confirm":
+                # The first usable source still needs the original profile/group
+                # confirmation, whether it is a new search or a revisited one.
+                s["source_confirmation_pending"] = True
+                s["phase"] = "batch"
+            tiers.defer_search_coverage(self, reason)
+        else:
+            # Ordinary batches lack a parked queue. Leave any outstanding JD
+            # or approved candidate in place for the existing recovery path.
+            reviewed = s.get("jd_batch_reviews", {})
+            if any(job["jobId"] not in reviewed for job in s.get("queue", [])) or (
+                    s.get("jd_batch_stage") != "done" and any(r.get("status") == "approved" for r in reviewed.values())):
+                return False
+            s["batch"].update(exhausted=False, exhaust_verified=False, exhaust_reason=reason)
+            for run in reversed(s["page"]["keyword_runs"]):
+                if run["keyword"] == keyword:
+                    run.update(exhausted=False, incomplete_reason=reason)
+                    break
+            s["phase"] = "evolve"
+        self.save()
+        self.log("empty_search_deferred", keyword=keyword, reason=reason)
+        return True
+
     def next_batch(self):
         if self.s.get("phase") == "confirm":
             self.confirm()
@@ -722,7 +784,12 @@ class Workflow:
         source_url = driver._page_key(self.expected_url())
         check_window = s.get("jd_batch_stage") == "verify_window"
         extending = check_window or s.get("jd_batch_stage") == "collect_more"
-        result = driver.collect(seen, old.copy(), loaded_only=check_window)
+        try:
+            result = driver.collect(seen, old.copy(), loaded_only=check_window)
+        except BrowserError as exc:
+            if exc.code != "empty_list" or not self.defer_unloaded_search(str(exc)):
+                raise
+            return {"batch": s["batch"], "new_count": 0, "next": self.next_step()}
         jobs = [*result.get("new_jobs", result["jobs"]), *result.get("changed_cards", [])]
         new = result.get("new_jobs", jobs)
         for card in [*jobs, *new]:
@@ -1288,6 +1355,21 @@ class Workflow:
             raise ValueError("关键词为空或已搜索。")
         return self.open_page(kw)
 
+    def recheck_unloaded_search(self, info, old_empty):
+        """Revalidate a legacy empty-list stop without scrolling or consuming newly visible work."""
+        s = self.s
+        if s["phase"] in {"tier_next_page", "tier_discovery"}:
+            return
+        if info.get("list_unloaded"):
+            if not self.defer_unloaded_search(UNLOADED_SEARCH):
+                raise BrowserError("empty_list", UNLOADED_SEARCH)
+        elif old_empty and s["phase"] == "batch" and s["page"]["page_type"] == "search":
+            try:
+                self.browser().collect([], {}, loaded_only=True)
+            except BrowserError as exc:
+                if exc.code != "empty_list" or not self.defer_unloaded_search(str(exc)):
+                    raise
+
     def resume_planned(self):
         s = self.s
         if s.get("inflight"):
@@ -1324,6 +1406,7 @@ class Workflow:
             if info.get("restored_source") and phase in {"judgment", "decide"}:
                 phase = "queue"
             s["phase"] = phase
+            self.recheck_unloaded_search(info, code == "empty_list")
             if phase == "tier_hold":
                 tiers.resume(self)
             elif phase in {"confirm", "batch", "tier_next_page", "tier_discovery"}:
@@ -1346,6 +1429,7 @@ class Workflow:
         if s.get("inflight"):
             return self.reconcile()
         city_hold = is_location_stop(s.get("stop_reason"), s.get("stop_detail"))
+        previously_empty = s.get("stop_reason") == "empty_list"
         recheck_page = s["phase"] == "halted" and s.get("stop_reason") in RECHECKABLE_PAGE_STOPS
         today = now().date().isoformat()
         day_hold = s.get("stop_reason") == "day_changed" or (
@@ -1397,6 +1481,7 @@ class Workflow:
         if s["phase"] == "halted" and (city_hold or day_hold or recheck_page or same_jd_batch):
             s.update(phase=s["halted_from"], stop_reason="", stop_label="", stop_detail="",
                      stop_at="", stop_manual=False, stop_config=None, halted_from="", target_met=False)
+        self.recheck_unloaded_search(info, previously_empty and recheck_page)
         s["date"] = today
         s["profile_binding"] = dict(self.binding)
         self.save()
@@ -1542,7 +1627,11 @@ class Workflow:
                 raise ValueError("本轮页面筛选尚未完成，请执行 resume。")
             if ((self.city_marker or (s.get("target_page") or {}).get("applied_filters"))
                     and a.step in {"read", "decide", "confirm", "next-batch"}):
-                self.check_current_page()
+                info = self.check_current_page()
+                if info.get("list_unloaded"):
+                    if self.defer_unloaded_search(UNLOADED_SEARCH):
+                        return {"phase": s["phase"], "next": self.next_step()}
+                    raise BrowserError("empty_list", UNLOADED_SEARCH)
             result = action()
             if tiers.enabled(self.s) and self.s.get("phase") in {"tier_hold", "tier_done"}:
                 progress = tiers.summary(self.s)

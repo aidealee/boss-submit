@@ -184,6 +184,7 @@ class Browser:
         self.page_filters = []
         self.pending_filter_page = None
         self.retain_source_tabs = False
+        self.allow_unloaded_search = False
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
         self.http = build_opener(ProxyHandler({}), _NoRedirect())
@@ -267,9 +268,9 @@ class Browser:
         if not info.get("tab_id_arg"):
             raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
         self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
-        # This build omits "keep" only for unmarked tabs. Recheck the version
+        # These builds omit "keep" only for unmarked tabs. Recheck the version
         # after reconnects before interpreting missing markers as disposable.
-        self.known_keep_metadata = self.lifecycle and info.get("extension_version") == "2.0.37"
+        self.known_keep_metadata = self.lifecycle and info.get("extension_version") in {"2.0.37", "2.0.40"}
 
     def _native_witness(self):
         try:
@@ -491,7 +492,7 @@ class Browser:
                 if selected.get("tabId") != self.tab_id or selected.get("borrowed") is not False:
                     raise BrowserError("stale_page","清理闲置页面后无法确认原专用标签页")
 
-    def _verified_page(self, *, require_cards=False, allow_empty=False):
+    def _verified_page(self, *, require_cards=False, allow_empty=False, search_shell=False):
         tab = self._owned_tab()
         checks = self.timing["landing_checks"] if require_cards else 1
         for attempt in range(checks):
@@ -503,6 +504,11 @@ class Browser:
                 return {**tab,**page,"workId":self.work_id}
             if attempt+1 < checks:
                 time.sleep(self.timing["landing_poll_seconds"])
+        if search_shell and self.allow_unloaded_search:
+            # Only source discovery can bind a blank shell. The caller validates
+            # its account and search route before recording any incomplete source.
+            self._owned_tab(tidy=True)
+            return {**tab, **page, "workId": self.work_id, "list_unloaded": True}
         raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
 
     def close_idle_source(self, source, account):
@@ -875,7 +881,7 @@ class Browser:
             time.sleep(self.timing["panel_poll_seconds"])
         self.expected_url = current
         self.page_filters = filters
-        page = self._verified_page(require_cards=True, allow_empty=True)
+        page = self._verified_page(require_cards=True, allow_empty=True, search_shell=keyword is not None)
         self.check_profile(page, profile, search=keyword is not None)
         self.pending_filter_page = None
         return dict(page, applied_filters=filters, borrowed=self.borrowed_tab == self.tab_id)
@@ -925,7 +931,7 @@ class Browser:
         if page_filters:
             page = self.restore_filters(profile, keyword, page_filters, source_url=source)
         else:
-            page = self._verified_page(require_cards=True, allow_empty=True)
+            page = self._verified_page(require_cards=True, allow_empty=True, search_shell=keyword is not None)
             self.check_profile(page, profile, search=keyword is not None)
         if self._page_key(page.get("target_url")) != source:
             raise BrowserError("wrong_landing", "原岗位的最终列表筛选条件未能复原")
@@ -989,7 +995,10 @@ class Browser:
             if ready and page["user"]:
                 break
             if time.monotonic() >= deadline:
-                if ready:
+                if not ready and keyword is not None and self.allow_unloaded_search and page["user"]:
+                    page["list_unloaded"] = True
+                    break
+                if ready or not page["user"]:
                     raise BrowserError("auth_fail", "页面没有可验证的已登录账户信息，请人工确认登录状态")
                 raise BrowserError("selector_broken", "页面未显示职位列表或无结果提示。"+page["diagnostic"][:160])
             time.sleep(self.timing["panel_poll_seconds"])
@@ -1129,6 +1138,16 @@ class Browser:
                 if key not in known_unknowns:
                     known_unknowns.add(key)
                     unidentified.append(dict(item, observation_key=key, source_tab_id=self.tab_id))
+            has_rows = bool(obs["jobs"] or obs.get("unidentified"))
+            verified_end = bool(obs.get("list_end_verified") and obs.get("at_end"))
+            verified_empty = bool(obs.get("list_empty_verified") and not has_rows)
+            if not has_rows and not verified_end and not verified_empty:
+                empty_reads += 1
+                if empty_reads >= timing["landing_checks"]:
+                    raise BrowserError("empty_list", "当前列表连续读取均无岗位卡或无结果提示")
+                time.sleep(timing["landing_poll_seconds"])
+                continue
+            empty_reads = 0
             if loaded_only:
                 break
             window = (obs["position"], tuple(str(row["jobId"]) for row in obs["jobs"]))
@@ -1146,29 +1165,19 @@ class Browser:
             state["review_position"] = obs["position"]
             stable = stable + 1 if window == last_window else 0
             last_window = window
-            has_rows = bool(obs["jobs"] or obs.get("unidentified"))
-            verified_end = bool(obs.get("list_end_verified") and obs.get("at_end"))
-            verified_empty = bool(obs.get("list_empty_verified") and not has_rows)
             reason = ("页面明确显示无结果" if verified_empty else
                       (obs.get("end") or "列表已显示结束标记") if verified_end else
                       "达到单页滚动上限" if has_rows and total - state.get("scroll_budget_start", 0) >= timing["max_total_scrolls"] else
                       "连续滚动没有新增" if has_rows and stable >= timing["stable_threshold"] else "")
             if pending or changed or reason:
                 break
-            if not has_rows:
-                empty_reads += 1
-                if empty_reads >= timing["landing_checks"]:
-                    raise BrowserError("empty_list", "当前列表连续读取均无岗位卡或无结果提示")
-                time.sleep(timing["landing_poll_seconds"])
-                continue
-            empty_reads = 0
             self._op("scroll")
             total += 1
             time.sleep(timing["scroll_wait_seconds"])
         if not loaded_only:
             state.update(total_scrolls=total, stable=stable, sample_count=len(obs["jobs"]),
                          exhausted=bool(reason), exhaust_reason=reason or "")
-            state["exhaust_verified"] = verified_end or verified_empty
+            state["exhaust_verified"] = bool(reason and (verified_end or verified_empty))
         state.update(remaining=obs.get("remaining"), used=obs.get("used"), unidentified_keys=sorted(known_unknowns))
         if obs.get("virtual"):
             state["virtualized"] = True

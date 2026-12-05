@@ -297,6 +297,10 @@ def _directions(state):
         successes = sum(int(r.get("delivered") or 0) for r in unknown)
         content.append('<p>未归入方向的搜索词　' + _text("、".join(terms)) +
                        f'；这些搜索共成功投递 {successes} 份。</p>')
+    deferred = [(_text(run["keyword"]), _text(run["incomplete_reason"])) for run in runs
+                if run.get("incomplete_reason") and not run.get("exhausted")]
+    if deferred:
+        content.append(_table(("未查完的搜索词", "暂缓原因"), deferred))
     content.append('</section>')
     return "".join(content)
 

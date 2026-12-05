@@ -9,6 +9,17 @@ from storage import write_json
 
 
 class FullJdOutputs(unittest.TestCase):
+    def test_unfinished_ordinary_search_remains_visible_after_switch(self):
+        state = {"page": {"keyword_runs": [{"keyword": "sample", "exhausted": False,
+                                            "incomplete_reason": "No <list> marker"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            html = write_report(root, state=state).read_text(encoding="utf-8")
+            self.assertIn("未查完的搜索词", html)
+            self.assertIn("No &lt;list&gt; marker", html)
+            state["page"]["keyword_runs"][0]["exhausted"] = True
+            self.assertNotIn("No &lt;list&gt; marker", write_report(root, state=state).read_text(encoding="utf-8"))
+
     def test_incomplete_inspections_have_their_own_report_section_and_no_delivery_outcome(self):
         state = {"phase": "queue", "screening_mode": "full_jd_first", "jd_batch_stage": "review",
                  "queue": [{"jobId": "a"}, {"jobId": "b"}], "jd_batch_reviews": {"a": {"status": "approved"}},

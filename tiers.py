@@ -295,17 +295,17 @@ def _hold(state, blockers):
     state.update(phase="tier_hold", next_index=0, current_index=0, decision=None, current_jd=None)
 
 
-def _defer_search_coverage(flow):
+def defer_search_coverage(flow, reason=None):
     """Park an unverified search frontier without counting it as a completed source."""
     state = flow.s
     plan = state["cross_page"]
     keyword = state["page"]["current_keyword"]
     if state["page"]["page_type"] != "search" or not keyword:
         return False
-    reason = state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
+    reason = reason or state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
     event = {"action": "defer_coverage", "keyword": keyword, "reason": reason,
              "total_scrolls": state["batch"].get("total_scrolls", 0)}
-    state["batch"]["exhausted"] = False
+    state["batch"].update(exhausted=False, exhaust_verified=False, exhaust_reason=reason)
     flow.park_source()
     plan.setdefault("condition_events", []).append(event)
     plan.setdefault("deferred_keywords", {})[keyword] = event
@@ -339,7 +339,7 @@ def end_window(flow):
         state["jd_batch_stage"] = "coverage_hold"
         reason = state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
         _hold(state, [{"kind": "page", "keyword": keyword, "reason": reason}])
-        _defer_search_coverage(flow)
+        defer_search_coverage(flow)
         return
     flow.end_page()
     if keyword not in plan["finished_pages"]:
@@ -426,7 +426,7 @@ def resume(flow):
     if state.get("phase") != "tier_hold":
         return
     if state.get("jd_batch_stage") == "coverage_hold":
-        if not _defer_search_coverage(flow):
+        if not defer_search_coverage(flow):
             resume_coverage(state)
             plan["blockers"] = []
         return

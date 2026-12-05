@@ -1,5 +1,11 @@
-"""Offline bridge ownership and cursor checks for completed source tabs."""
+"""Offline ownership, receipt protection and cursor recovery for released search tabs."""
 import unittest
+from unittest.mock import patch
+
+import test_conditional_discovery as conditional
+import test_round_workflow as fixture
+from ledger import Ledger
+from storage import Checkpoint
 
 from browser import Browser, BrowserError
 
@@ -99,3 +105,95 @@ class SourceTabLifecycle(unittest.TestCase):
             bridge.close_idle_source(bridge.source, bridge.expected_user)
         self.assertEqual("bridge_error", error.exception.code)
         self.assertEqual(([], 31), (bridge.closed, bridge.cursor))
+
+class ParkedSourceTabs(unittest.TestCase):
+    step = fixture.RoundWorkflow.step
+    state = fixture.RoundWorkflow.state
+    contacts = fixture.RoundWorkflow.contacts
+    start = conditional.ConditionalDiscovery.start
+    review = conditional.ConditionalDiscovery.review
+
+    def setUp(self):
+        fixture.RoundWorkflow.setUp(self)
+        self.closed = []
+        original_open = fixture.OfflineDriver.open
+
+        def open_owned(driver, *args, **kwargs):
+            page = original_open(driver, *args, **kwargs)
+            driver.created_tab_id = page["tabId"]
+            return page
+
+        def close(driver, source, account):
+            disk = self.state
+            self.assertEqual(disk["target_page"]["tab_id"], driver.tab_id)
+            self.assertNotEqual(driver.tab_id, source["tab_id"])
+            self.assertEqual(disk["account_name"], account)
+            self.assertNotIn("pending_page", disk)
+            if source["keyword"] not in disk["cross_page"]["finished_pages"]:
+                saved = disk["cross_page"]["parked_sources"][source["keyword"]]
+                self.assertEqual(source, saved["target"])
+                self.assertIn("seen_ids", saved["progress"])
+            if source["tab_id"] not in self.site.tabs:
+                return False
+            self.closed.append(source["tab_id"])
+            del self.site.tabs[source["tab_id"]]
+            return True
+
+        for mock in (patch.object(fixture.OfflineDriver, "open", open_owned),
+                     patch.object(fixture.OfflineDriver, "close_idle_source", close, create=True)):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.start({"switch_after_no_new_top": 1}, ["approved", "remaining"], ["approved"])
+        self.original = self.state["tab_id"]
+        self.review("approved")
+
+    def test_resume_after_closed_parked_tab_keeps_cursor_approvals_and_provenance(self):
+        self.step("evolve")
+        self.assertEqual([self.original], self.closed)
+        saved_plan = self.state["cross_page"]
+        self.assertNotIn(fixture.QUERY, saved_plan["finished_pages"])
+        self.assertEqual(2, saved_plan["parked_sources"][fixture.QUERY]["progress"]["next_index"])
+        # Simulate interruption after the bridge confirmed closure but before the release flag was saved.
+        disk = Checkpoint(self.root)
+        del disk.state["source_tabs"][str(self.original)]["released"]
+        disk.save()
+        self.step("next-batch")
+        self.step("build-queue")
+        self.step("next-batch")
+        self.step("revisit-source", "--keyword", fixture.QUERY, "--reason", "New fixture information")
+        new = self.state["tab_id"]
+        self.assertNotEqual(new, self.original)
+        self.assertEqual(2, self.state["next_index"])
+        self.assertEqual("remaining", self.step("read")["job"]["jobId"])
+        candidate = self.state["cross_page"]["candidates"]["approved"]
+        for observation in (candidate, candidate["jd"], candidate["job"], self.state["queue"][1]):
+            self.assertEqual((self.original, new),
+                             (observation["original_source_tab_id"], observation["source_tab_id"]))
+        self.assertEqual([], self.contacts())
+
+    def test_unresolved_receipt_protects_tab_until_reviewed(self):
+        db = Ledger(self.root)
+        state = self.state
+        job = state["cross_page"]["candidates"]["approved"]["job"]
+        pending = db.record(state["session_id"], job, "unknown", round_id=state["round_id"])
+        disk = Checkpoint(self.root)
+        disk.state["cross_page"]["candidates"]["approved"]["status"] = "unconfirmed"
+        disk.save()
+        self.step("evolve")
+        self.assertEqual([], self.closed)
+        db.review_attempt(pending["operation_id"], "failed", "Synthetic receipt resolved as a failed attempt.")
+        self.step("resume")
+        self.assertEqual([self.original], self.closed)
+        self.assertEqual([], self.contacts())
+
+    def test_failed_new_binding_save_keeps_parked_tab(self):
+        save = Checkpoint.save
+        def fail_at_binding(checkpoint, **kwargs):
+            if checkpoint.state["target_page"].get("keyword") == "second" and not checkpoint.state.get("pending_page"):
+                raise OSError("Fixture disk unavailable")
+            return save(checkpoint, **kwargs)
+        with patch.object(Checkpoint, "save", fail_at_binding), self.assertRaises(OSError):
+            self.step("evolve")
+        self.assertIn(self.original, self.site.tabs)
+        self.assertEqual([], self.closed)
+        self.assertEqual(self.original, self.state["target_page"]["tab_id"])
