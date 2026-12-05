@@ -45,7 +45,8 @@ class WorkLocationTests(unittest.TestCase):
     def test_card_workplace_and_explicit_onsite_requirement(self):
         any_city = normalize_profile({"target_city": "", "city_code": "101010100"})
         shanghai = normalize_profile({"target_city": "上海"})
-        job = {"title": "活动策划实习生（北京项目）", "company": "示例文旅集团", "salary": "180元/天"}
+        job = {"jobId": "fixture", "ready": True, "has_more": False, "jd_section_found": True, "jd_clipped": False,
+               "identity_basis": "panel_id", "jd_text": "负责活动策划。", "title": "活动策划实习生（北京项目）", "company": "示例文旅集团", "salary": "180元/天"}
         self.assertNotEqual(rule_screen(dict(job, city="上海"), shanghai)["rule"], "城市不符")
         self.assertEqual(rule_screen(dict(job, city="北京"), shanghai)["rule"], "城市不符")
         self.assertEqual(rule_screen(job, shanghai)["rule"], "地点未取证")

@@ -33,7 +33,7 @@ def check(args, root):
 
 if __name__ == "__main__":
     p = cli.parser(__doc__)
-    p.add_argument("--repair", action="store_true", help="必要时打开专用推荐页，保留登录与安全提示")
+    p.add_argument("--repair", action="store_true", help="核实失效的绑定并恢复原列表，无活动来源时可打开推荐页")
     p.add_argument("--snapshot", type=cli.Path, metavar="FILE",help="保存该页可访问性树 JSON")
     p.add_argument("--screenshot", type=cli.Path, metavar="PNG",help="保存当前职位标签页截图")
     raise SystemExit(cli.run(p,"env-check",check))

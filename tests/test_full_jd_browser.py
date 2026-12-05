@@ -1,4 +1,4 @@
-"""Offline browser observations for the optional full-description review."""
+"""Offline browser observations for full-description review and contact verification."""
 import json
 import shutil
 import subprocess
@@ -57,16 +57,43 @@ class ReviewTab(Browser):
 
 
 class FullJdBrowserTests(unittest.TestCase):
+    def test_wait_for_same_job_confirmation_before_counting_a_contact(self):
+        base = dict(verified=True, button="", dialog=False, draft=False, stay=False, remaining=None, used=None)
+        for observations, expected, kind in [
+                ([{"snippet": "context"}, {"snippet": "confirmed", "delivery_notice": "confirmed"}],
+                 "success", "delivery_notice"),
+                ([{"snippet": "context"}], "unknown", "contextual_notice"),
+                ([{"draft": True}], "unknown", "send_button")]:
+            with self.subTest(kind=kind):
+                job = dict(card("fixture"), source_tab_id=42)
+                tab = ReviewTab([{"jobs": [job]}])
+                jd = tab.read_complete(job)
+                answers = iter([base] + [dict(base, **item) for item in observations])
+                tab.timing.update(delivery_wait_seconds=1 if len(observations)>1 else 0, delivery_poll_seconds=0)
+                original = tab._op
+                interactions = []
+                def observe(name, arg=None):
+                    if name == "inspect_delivery":
+                        return next(answers)
+                    if name in {"begin", "send"}:
+                        interactions.append(name)
+                        return {"clicked":True, "explicit_send":name=="send"}
+                    return original(name, arg)
+                with patch.object(tab, "_op", side_effect=observe):
+                    receipt = tab.deliver(job, jd)
+                self.assertEqual((expected, kind), (receipt["status"], receipt["evidence_kind"]))
+                self.assertEqual(["begin", "send"] if kind == "send_button" else ["begin"], interactions)
+
     def test_first_batch_includes_all_observed_ids_even_above_batch_size(self):
         first = [card(str(i)) for i in range(60)]
         tab = ReviewTab([{"jobs":first + [first[0]], "end":"end", "virtual":True},
                          {"jobs":[first[-1], card("last")], "end":"end", "virtual":True}])
-        batch = tab.collect({"5"}, {"total_extracted":500}, full_jd_first=True)
+        batch = tab.collect({"5"}, {"total_extracted":500})
         self.assertEqual(59, len(batch["jobs"]))
         self.assertEqual(["cards"], tab.actions)
         self.assertFalse(batch["state"]["exhausted"])
         self.assertTrue(all(row["source_tab_id"] == 42 and row["source_position"] == 0 for row in batch["jobs"]))
-        second = tab.collect({row["jobId"] for row in first}, batch["state"], full_jd_first=True)
+        second = tab.collect({row["jobId"] for row in first}, batch["state"])
         self.assertEqual(["last"], [r["jobId"] for r in second["jobs"]])
         self.assertTrue(second["state"]["exhausted"])
 
@@ -74,7 +101,7 @@ class FullJdBrowserTests(unittest.TestCase):
         unknown = {"title":"Unknown", "company":"Fixture", "reason":"missing id","source_url":URL}
         tab = ReviewTab([{"jobs":[], "unidentified":[unknown, unknown], "virtual":True},
                          {"jobs":[card("verified")], "unidentified":[unknown], "end":"end", "virtual":True}])
-        result = tab.collect([], {}, full_jd_first=True)
+        result = tab.collect([], {})
         self.assertEqual(["verified"], [j["jobId"] for j in result["new_jobs"]])
         self.assertEqual(2, len(result["unidentified"]))
         self.assertEqual(2, len({x["observation_key"] for x in result["unidentified"]}))
@@ -100,35 +127,35 @@ class FullJdBrowserTests(unittest.TestCase):
 
     def test_newly_visible_jobs_on_displaced_window_before_restoring_collection_cursor(self):
         tab = ReviewTab([{"jobs":[card("a")]}, {"jobs":[card("b")]}, {"jobs":[card("c")],"end":"end"}])
-        first = tab.collect([], {}, full_jd_first=True)
-        second = tab.collect(["a"], first["state"], full_jd_first=True)
+        first = tab.collect([], {})
+        second = tab.collect(["a"], first["state"])
         self.assertEqual(1, second["state"]["review_position"])
         tab.read_complete(first["jobs"][0])
         tab.windows[0]["jobs"].append(card("new"))
-        displaced = tab.collect(["a","b"], second["state"], full_jd_first=True)
+        displaced = tab.collect(["a","b"], second["state"])
         self.assertEqual(["new"], [j["jobId"] for j in displaced["jobs"]])
         self.assertEqual(1, displaced["state"]["review_position"])
         self.assertFalse(displaced["state"]["exhausted"])
-        end = tab.collect(["a","b","new"], displaced["state"], full_jd_first=True)
+        end = tab.collect(["a","b","new"], displaced["state"])
         self.assertEqual(["c"], [j["jobId"] for j in end["jobs"]])
         self.assertEqual(2, end["state"]["total_scrolls"])
         self.assertTrue(end["state"]["exhausted"])
 
     def test_final_loaded_window_check_picks_up_late_arrivals_without_moving_or_reopening_the_page(self):
         tab = ReviewTab([{"jobs":[card("first")]}, {"jobs":[card("last")], "end":"end"}])
-        first = tab.collect([], {}, full_jd_first=True)
-        end = tab.collect(["first"], first["state"], full_jd_first=True)
+        first = tab.collect([], {})
+        end = tab.collect(["first"], first["state"])
         tab.read_complete(first["jobs"][0])
         tab.windows[0]["jobs"].append(card("late"))
         tab.windows[0]["unidentified"] = [{"title":"Late unidentified", "reason":"ambiguous id", "source_url":URL}]
         tab.actions.clear()
-        late = tab.collect(["first","last"], end["state"], loaded_only=True, full_jd_first=True)
+        late = tab.collect(["first","last"], end["state"], loaded_only=True)
         self.assertEqual(["late"], [item["jobId"] for item in late["new_jobs"]])
         self.assertEqual("ambiguous id", late["unidentified"][0]["reason"])
         self.assertEqual(0, late["jobs"][0]["source_position"])
         for field in ("exhausted", "exhaust_reason", "review_position", "total_scrolls", "stable"):
             self.assertEqual(end["state"][field], late["state"][field])
-        quiet = tab.collect(["first","last","late"], late["state"], loaded_only=True, full_jd_first=True)
+        quiet = tab.collect(["first","last","late"], late["state"], loaded_only=True)
         self.assertEqual([], quiet["jobs"] + quiet["unidentified"])
         self.assertEqual(["cards","cards"], tab.actions)
 
@@ -151,7 +178,7 @@ class FullJdBrowserTests(unittest.TestCase):
         jd = tab.read_complete(job)
         tab.detail_changes = {"has_more":True}
         with self.assertRaises(BrowserError) as caught:
-            tab.deliver(job, jd, before_contact=self.fail)
+            tab.deliver(job, jd)
         self.assertEqual("incomplete_jd", caught.exception.code)
         self.assertNotIn("begin", tab.actions)
 
@@ -176,30 +203,25 @@ class FullJdBrowserTests(unittest.TestCase):
 
     def test_platform_stop_during_read_is_preserved(self):
         tab = ReviewTab([{"jobs":[card("first")]}])
-        with patch.object(tab, "read", side_effect=BrowserError("risk_control","security challenge")):
+        with patch.object(tab, "_open_detail", side_effect=BrowserError("risk_control","security challenge")):
             with self.assertRaises(BrowserError) as exc:
                 tab.read_complete(dict(card("first"), source_tab_id=42))
             self.assertEqual("risk_control", exc.exception.code)
 
-    def test_only_unidentified_rows_can_open_and_resume_an_opt_in_list(self):
+    def test_only_unidentified_rows_can_open_and_resume_with_default_settings(self):
         tab = Browser(tab_id=42, expected_url=URL)
         tab.identified = True
         tab.timing = dict(tab.timing, landing_poll_seconds=0)
         def bridge(name, arg, **kw):
             self.assertEqual("evaluate", name)
             self.assertTrue(kw["read_only"])
-            params = arg["code"].split(tab.runtime, 1)[1]
-            count_unknown = '"fullJdFirst": true' in params
-            return {"value":dict(url=URL, target_url=URL, user="fixture", rows=int(count_unknown),
-                                 identified_rows=0, unidentified_rows=int(count_unknown), empty=False)}
+            return {"value":dict(url=URL, target_url=URL, user="fixture", rows=1,
+                                 identified_rows=0, unidentified_rows=1, empty=False)}
         with patch.object(tab, "_command", side_effect=bridge), patch.object(tab, "_owned_tab", return_value={"tabId":42}), \
                 patch.object(tab, "_navigation_tabs", return_value=[]):
-            page = tab.open({"screening_mode":"full_jd_first"})
+            page = tab.open({})
             self.assertEqual((0,1), (page["identified_rows"],page["unidentified_rows"]))
             self.assertEqual(1, tab.resume()["unidentified_rows"])
-            with self.assertRaises(BrowserError) as err:
-                tab.open({})
-            self.assertEqual("empty_list", err.exception.code)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js executes the shipped page instruction offline")
     def test_real_page_instruction_reports_missing_id_and_clipped_or_unscoped_body(self):
@@ -222,27 +244,26 @@ const run=vm.runInNewContext(fs.readFileSync('page-ops.js','utf8'),{document:doc
   location:new URL('https://www.zhipin.com/web/geek/jobs'),URL,URLSearchParams,
   getComputedStyle:n=>({visibility:'visible',overflowY:n.overflow||'visible'})});
 const call=(op,flags={})=>run(plan,op,{jobId:'J',title:'Fixture',company:'Co',...flags},'chrome',false);
-const normal=call('cards'),strict=call('cards',{fullJdFirst:true});
+const strict=call('cards');
 desc.overflow='hidden'; desc.clientHeight=5;
-const clipped=call('detail',{fullJdFirst:true});
+const clipped=call('detail');
 panel.children.set(s.body,[]); panel.innerText='Fixture\nCompany footer only';
-const noSection=call('detail',{fullJdFirst:true});
+const noSection=call('detail');
 desc.overflow='visible';
 const req=el('Required qualifications.');
 panel.children.set(s.body,[desc,req]); panel.innerText='Fixture\nDetailed responsibilities.\nRequired qualifications.';
-const segmented=call('detail',{fullJdFirst:true});
+const segmented=call('detail');
 panel.children.set(s.body,[]);
 panel.innerText='Fixture\n岗位职责\nCore work\n任职要求\nQualifications\n公司介绍\nIrrelevant company work';
-const scoped=call('detail',{fullJdFirst:true});
+const scoped=call('detail');
 panel.innerText='Fixture\n职位描述\n公司介绍\nOur company\n工作地址\nOffice\n岗位职责\nCore work\n任职要求\nExperience\n工商信息\nFooter';
-const nestedFooter=call('detail',{fullJdFirst:true});
+const nestedFooter=call('detail');
 doc.children.set(s.cards,[unknown]);
-const gate=call('inspect',{fullJdFirst:true}), standard=call('inspect');
-console.log(JSON.stringify([normal,strict,clipped,noSection,segmented,scoped,gate,standard,nestedFooter]));
+const gate=call('inspect');
+console.log(JSON.stringify([strict,clipped,noSection,segmented,scoped,gate,nestedFooter]));
 """
         result = subprocess.run(["node","-e",fixture], cwd=ROOT, capture_output=True, check=True)
-        normal, strict, clipped, no_section, segmented, scoped, gate, standard, nested_footer = json.loads(result.stdout)
-        self.assertNotIn("unidentified",normal)
+        strict, clipped, no_section, segmented, scoped, gate, nested_footer = json.loads(result.stdout)
         self.assertEqual(["J"], [j["jobId"] for j in strict["jobs"]])
         self.assertEqual("Unidentified", strict["unidentified"][0]["title"])
         self.assertTrue(clipped["jd_clipped"])
@@ -253,7 +274,6 @@ console.log(JSON.stringify([normal,strict,clipped,noSection,segmented,scoped,gat
         self.assertEqual("公司介绍\nOur company\n工作地址\nOffice\n岗位职责\nCore work\n任职要求\nExperience",
                          nested_footer["jd_text"])
         self.assertEqual((1,1,0), (gate["rows"],gate["unidentified_rows"],gate["identified_rows"]))
-        self.assertEqual(0, standard["rows"])
 
 
 if __name__ == "__main__":

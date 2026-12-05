@@ -152,12 +152,7 @@ class ImmediateDelivery(unittest.TestCase):
         self.step("build-queue")
         self.site.weak_receipts.add("early")
         self.assess("early", category=CATEGORY)
-        original_deliver = fixture.OfflineDriver.deliver
-        def verify_receipt_mode(driver, job, jd):
-            self.assertTrue(driver.wait_for_confirmation)
-            return original_deliver(driver, job, jd)
-        with patch.object(fixture.OfflineDriver, "deliver", verify_receipt_mode):
-            self.finish_immediate("early")
+        self.finish_immediate("early")
         stats = Ledger(self.root).stats()
         self.assertEqual(0, stats["cumulative"]["success"])
         self.assertEqual(["early"], [r["jobId"] for r in stats["unresolved_attempts"]])
@@ -166,6 +161,42 @@ class ImmediateDelivery(unittest.TestCase):
         self.assertEqual("ordinary", self.step("read")["job"]["jobId"])
         self.step("decide")
         self.assertEqual(["early", "ordinary"], [key for key, _ in self.contacts()])
+
+    def test_ordinary_batch_without_round_goal_needs_independent_receipt(self):
+        self.site.pages[""] = ["ordinary"]
+        write_json(self.criteria, {"page_filters": self.filters})
+        self.step("init", "--round-plan", str(self.criteria))
+        self.step("next-batch")
+        self.step("build-queue")
+        self.assess("ordinary")
+        self.finish_window()
+        self.step("read")
+        self.site.weak_receipts.add("ordinary")
+        self.assertEqual("unknown", self.step("decide")["status"])
+        ledger = Ledger(self.root)
+        self.assertEqual(0, ledger.cumulative_success())
+        self.assertEqual(["ordinary"], [row["jobId"] for row in ledger.stats()["unresolved_attempts"]])
+        self.assertTrue(ledger.seen("ordinary"))
+
+    def test_inflight_review_rejects_wrong_job_operation_or_queue_index(self):
+        self.begin(["intended", "other"], goal=1)
+        self.assess("intended", category=CATEGORY)
+        self.step("read")
+        with patch.object(fixture.OfflineDriver, "deliver", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.step("decide")
+        intent = self.state["inflight"]
+        for extra in [("--job-id", "other"), ("--operation-id", "other-operation")]:
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.step("reconcile", *extra, "--outcome", "success", "--reason", "Unrelated fixture receipt.")
+        cp = fixture.Checkpoint(self.root)
+        cp.state["next_index"] = 2
+        cp.save()
+        with self.assertRaises(ValueError):
+            self.step("reconcile", "--job-id", "intended", "--operation-id", intent["operation_id"],
+                      "--outcome", "success", "--reason", "Original fixture receipt.")
+        self.assertEqual(intent, self.state["inflight"])
+        self.assertEqual(0, Ledger(self.root).cumulative_success())
+        self.assertEqual([], self.contacts())
 
     def test_unconfirmed_receipt_never_becomes_a_success_or_a_second_attempt(self):
         self.begin(["uncertain", "next"], goal=1)
@@ -233,6 +264,10 @@ class ImmediateDelivery(unittest.TestCase):
         self.assertEqual("committed", self.state["inflight"]["jobId"])
         row = Ledger(self.root).get_operation(self.state["inflight"]["operation_id"])
         self.assertEqual(("committed", "success"), (row["jobId"], row["status"]))
+        with self.assertRaises(ValueError):
+            self.step("reconcile", "--operation-id", "unrelated-operation", "--outcome", "success",
+                      "--reason", "Unrelated fixture receipt.")
+        self.assertIsNotNone(self.state["inflight"])
         self.step("resume")
         self.assertIsNone(self.state["inflight"])
         self.assertEqual(1, self.step("status")["round_confirmed"])

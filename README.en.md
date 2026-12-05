@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.8.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 1.9.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in WorkBuddy or Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -25,8 +25,7 @@ For a first run, ask “Use boss-submit to set up my profile and read one full j
 
 | Request | What the skill does |
 | --- | --- |
-| Screen against the profile | In the default mode, screen listing cards first and check duties, location, pay and job direction against the description before approval. |
-| Read each full description first | Read each distinct loaded job in the batch, assess the main duties, then process approved jobs in priority order. |
+| Default review | Read each distinct loaded job in the batch, assess the main duties, then process approved jobs in priority order. |
 | Search across sources by priority tier | Start with search terms for the highest tier, revise unopened terms using the jobs reviewed, and optionally inspect recommendations. Once the planned sources are complete, rank the candidates together. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
@@ -43,6 +42,6 @@ A site acknowledgement and an observed send click are recorded separately. A tar
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | Local selectors, page actions and Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | Screening, salary parsing and decision evidence |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | Scheduling, deduplication, delivery records and reports |
-| [Standalone tools](INSTALL.md#独立工具) | Read by job ID, screen offline, collect cards, import history or process preapproved jobs |
+| [Standalone tools](INSTALL.md#独立工具) | Read by job ID, collect cards, import history and inspect reports |
 
 The independent implementation is released under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for attribution. Contributions are welcome via [pull request](https://github.com/aidealee/boss-submit/pulls).

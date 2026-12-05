@@ -26,8 +26,6 @@ def collect(args, root):
         state = {}
     driver = cli.Browser(tab_id=state.get("tab_id"),session=state.get("session") or "boss-submit-recommend",
                          expected_url=state.get("target_url"),daemon_url=args.daemon_url)
-    if args.batch_size:
-        driver.timing["batch_size"] = args.batch_size
     driver.expected_user = expected_user
     if state.get("borrowed"):
         driver.borrowed_tab = driver.tab_id
@@ -37,10 +35,10 @@ def collect(args, root):
         try:
             page = driver.resume()
         except cli.BrowserError as exc:
-            if exc.code!="stale_page":
+            if exc.code != "stale_page" or not state.get("target_url") or not expected_user:
                 raise
-            driver.tab_id = None
-            page = driver.open(p)
+            driver.recover_list_tab(state["tab_id"], state["target_url"])
+            page = driver.resume()
         driver.check_profile(page,p)
     else:
         page = driver.open(p)
@@ -59,8 +57,12 @@ def collect(args, root):
         batch = result["state"]
         previous = state["batch"]
         extracted = len(seen) if batch.get("virtualized") else previous.get("total_extracted",0)+len(result["new_jobs"])
-        batch.update(batch_num=previous["batch_num"]+1,total_extracted=extracted,
-                     total_cards=len(result["jobs"]),new_count=len(result["new_jobs"]))
+        # Persist every observed window, even if the requested batch is still open.
+        size = args.batch_size or driver.timing["batch_size"]
+        count = previous.get("open_batch_count", 0) + len(result["new_jobs"])
+        completed = count > 0 and (count >= size or batch.get("exhausted", False))
+        batch.update(batch_num=previous["batch_num"] + int(completed), total_extracted=extracted,
+                     total_cards=len(result["jobs"]), new_count=count, open_batch_count=0 if completed else count)
         state.update(seen_ids=sorted(seen),batch=batch)
         cli.write_json(path,state)
     return summary(state,path)

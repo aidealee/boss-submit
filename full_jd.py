@@ -6,8 +6,44 @@ from browser import BrowserError, approved_detail_matches
 from policy import approval_reject_reason, validate_decision, validate_full_jd_decision, validate_immediate_match
 
 
-def enabled(state):
-    return state.get("screening_mode") == "full_jd_first"
+def upgrade_checkpoint(state, ledger, *, reconciled=False):
+    """Promote unfinished card queues without reusing their approvals or changing operation IDs."""
+    phase = state.get("phase")
+    if (not phase or phase == "finished" or state.get("screening_mode") == "full_jd_first"
+            or state.get("inflight") or (phase == "sending" and not reconciled)):
+        return False
+    previous = state.get("halted_from") if phase == "halted" else phase
+    state.update(screening_mode="full_jd_first", jd_batch_stage=None, jd_batch_loaded=0,
+                 jd_batch_reviews={}, jd_delivery_order=[])
+    if previous not in {"build", "queue", "judgment", "decide", "sending"}:
+        return True
+    queue = state["queue"]
+    positions = {row["jobId"] for row in queue}
+    for row in state.get("window", []):
+        if row["jobId"] not in positions:
+            queue.append(dict(row))
+            positions.add(row["jobId"])
+    # Preserve indices because historical operation IDs include the queue index.
+    # A previously truncated build may also have mounted cards beyond that prefix.
+    done = set(state["processed"])
+    target = state.get("target_page") or {}
+    prefix = f'{state["session_id"]}/{page_number(state)}/{state["batch"]["batch_num"]}/'
+    for index, row in enumerate(queue, 1):
+        row.setdefault("source_url", target.get("url"))
+        row.setdefault("source_tab_id", target.get("tab_id"))
+        for field in ("rule_verdict", "rule_name", "rule_reason", "skip"):
+            row.pop(field, None)
+        committed = ledger.get_operation(prefix + str(index))
+        if committed and committed["jobId"] == row["jobId"] and index not in done:
+            state["processed"].append(index)
+            done.add(index)
+        if index in done:
+            state["jd_batch_reviews"][row["jobId"]] = {"status": "historical"}
+    next_index = next((i for i in range(1, len(queue) + 1) if i not in done), 0)
+    state.update(jd_batch_loaded=len(queue), jd_batch_stage="review" if next_index else "verify_window",
+                 next_index=next_index, current_index=0, current_jd=None, decision=None)
+    state["halted_from" if phase == "halted" and not reconciled else "phase"] = "queue" if next_index else "batch"
+    return True
 
 
 def page_number(state):
@@ -16,7 +52,7 @@ def page_number(state):
 
 
 def reviewing(state):
-    return (enabled(state) and state.get("phase") in {"batch", "build", "queue", "judgment", "decide"}
+    return (state.get("phase") in {"batch", "build", "queue", "judgment", "decide"}
             and state.get("jd_batch_stage") in {"collect_more", "verify_window", "review"})
 
 
@@ -147,8 +183,7 @@ def read(flow):
             source = plan["candidates"][job["jobId"]] if delivery else plan.get("retry")
             if source:
                 flow.restore_candidate_source(source)
-        lookup = dict(job, immediateReview=True) if state.get("round_plan", {}).get("immediate_categories") else job
-        jd = flow.browser().read_complete(lookup)
+        jd = flow.browser().read_complete(job)
     except BrowserError as exc:
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
             return incomplete(flow, job, exc.code, exc)
@@ -162,7 +197,7 @@ def read(flow):
         review = state["jd_batch_reviews"][job["jobId"]]
         prior = review["jd"]
         if (not approved_detail_matches(prior, current)
-                or any(prior.get(k) != current.get(k) for k in ("salary", "city", "location", "stage", "scale"))):
+                or any(prior.get(k) != current.get(k) for k in ("salary", "city", "location", "industry", "stage", "scale"))):
             return incomplete(flow, job, "changed_jd", "发送前核对发现岗位、来源、正文或审核条件已变更，原审批已失效。")
         decision = review["decision"]
         if state["jd_batch_stage"] == "immediate":

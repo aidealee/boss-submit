@@ -11,7 +11,7 @@ def read(args, root):
         return {"ok":True,"source":"local","plan_version":plan["plan_version"],"runtime":plan["runtime"]}
     if not args.jobId:
         raise ValueError("请输入当前列表的岗位 ID")
-    full_jd = cli.profile(args, root).get("screening_mode") == "full_jd_first"
+    cli.profile(args, root)
     job = {"jobId": args.jobId}
     expected_user = None
     if getattr(args, "cards_file", None):
@@ -26,21 +26,15 @@ def read(args, root):
                 any(r.get("source_url") != job["source_url"] or r.get("source_tab_id") != job.get("source_tab_id")
                     for r in matches)):
             raise ValueError("无法从卡片文件确认该岗位的唯一来源列表")
-        if full_jd:
-            accounts = {row["account_name"] for row in matches if row.get("account_name")}
-            if len(accounts) > 1:
-                raise cli.BrowserError("account_mismatch", "导出卡片的来源账号不一致")
-            expected_user = next(iter(accounts), None)
+        accounts = {row["account_name"] for row in matches if row.get("account_name")}
+        if len(accounts) > 1:
+            raise cli.BrowserError("account_mismatch", "导出卡片的来源账号不一致")
+        expected_user = next(iter(accounts), None)
     driver, page = cli.page(args, root, source_url=job.get("source_url"),
                             source_tab_id=job.get("source_tab_id"), expected_user=expected_user)
-    if full_jd:
-        # Older exports and a bare job ID may lack a tab binding. Fill it only
-        # after page() has verified the source and pinned the signed-in account.
-        job = dict(job, source_url=job.get("source_url") or page["target_url"],
-                   source_tab_id=job["source_tab_id"] if job.get("source_tab_id") is not None else page["tabId"])
-        jd = driver.read_complete(job)
-    else:
-        jd = driver.read(driver.align_card(job, allow_rebind=False))
+    job = dict(job, source_url=job.get("source_url") or page["target_url"],
+               source_tab_id=job["source_tab_id"] if job.get("source_tab_id") is not None else page["tabId"])
+    jd = driver.read_complete(job)
     result = {"ok":True,"job_id":job["jobId"],"detail":"JD 读取成功","risk_control":False,"jd":jd}
     result["profile_binding"] = args.profile_binding
     if args.output:

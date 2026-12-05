@@ -9,7 +9,7 @@ from browser import Browser, BrowserError
 from ledger import Ledger
 from scripts.serial_loop import parser
 from storage import Checkpoint, write_json
-from workflow import Workflow
+from workflow import Workflow, digest
 
 
 DUTIES = "负责训练模型的评估、部署和推理优化。"
@@ -46,7 +46,7 @@ class FullJDWorkflow(unittest.TestCase):
         mocked_browser = patch.object(Workflow, "browser", return_value=self.driver)
         mocked_browser.start()
         self.addCleanup(mocked_browser.stop)
-        self.step("init", "--screening-mode", "full_jd_first")
+        self.step("init")
 
     def step(self, step, *options):
         args = parser().parse_args(["--step", step, "--work-dir", str(self.root), *options])
@@ -65,8 +65,7 @@ class FullJDWorkflow(unittest.TestCase):
         self.driver.resume.return_value = page
         return page
 
-    def collect(self, seen, old, *, full_jd_first, loaded_only=False):
-        self.assertTrue(full_jd_first)
+    def collect(self, seen, old, *, loaded_only=False):
         jobs, unidentified, exhausted, virtualized = self.pages[self.url]
         if loaded_only:
             pending = [dict(job) for job in jobs if job["jobId"] not in seen]
@@ -269,10 +268,67 @@ class FullJDWorkflow(unittest.TestCase):
                 self.assertNotIn("later", self.state["jd_reviews"])
                 self.driver.deliver.assert_not_called()
 
-    def test_one_round_override_expires_when_starting_another_target(self):
+    def legacy_queue(self, phase="decide"):
+        cp = Checkpoint(self.root)
+        state = cp.state
+        a, b, c = [dict(card(k), source_url=RECOMMEND, source_tab_id=11) for k in ("old", "next", "tail")]
+        b.update(skip=True, rule_name="fixture", rule_reason="obsolete card verdict")
+        state.update(phase=phase, screening_mode="card_first", queue=[a, b], window=[a, b, c],
+                     processed=[1], next_index=2, seen_ids=["old", "next", "tail"], current_jd=b,
+                     decision={"jobId": "next", "decision": "APPROVE", "reason": "legacy"},
+                     results=[{"jobId": "old", "status": "unknown"}])
+        state["batch"].update(batch_num=1, exhausted=True)
+        op = f'{state["session_id"]}/1/1/2'
+        if phase == "sending":
+            state["inflight"] = {"index": 2, "jobId": "next", "operation_id": op}
+        cp.save()
+        return state, op
+
+    def test_partial_old_queue_preserves_indices_and_ledger_but_requires_verified_duties(self):
+        legacy, _ = self.legacy_queue()
+        profile_file = self.root / "user_profile.json"
+        raw = json.loads(profile_file.read_text(encoding="utf-8"))
+        raw["screening_mode"] = "card_first"
+        write_json(profile_file, raw)
+        raw_bytes = profile_file.read_bytes()
+        flow = Workflow(self.root, parser().parse_args(["--step", "status"]))
+        cp = Checkpoint(self.root)
+        cp.state["profile_hash"] = digest(dict(flow.load_config(), screening_mode="card_first"))
+        cp.save()
+        original_id = legacy["session_id"]
+        ledger = Ledger(self.root)
+        ledger.record(original_id, card("old"), "unknown", "APPROVE", operation_id="previous")
+        routed = self.step("decide")
+        self.assertEqual("read --index 2", routed["next"])
+        self.assertEqual([1], self.state["processed"])
+        self.assertEqual(["old", "next", "tail"], [r["jobId"] for r in self.state["queue"]])
+        self.assertEqual(original_id, self.state["session_id"])
+        self.assertEqual("unknown", ledger.get_operation("previous")["status"])
+        self.assertEqual(legacy["results"], self.state["results"])
+        self.assertEqual("next", self.step("read")["job"]["jobId"])
+        self.assertIsNone(self.state["decision"])
+        self.assertEqual([("read", "next")], self.events)
+        self.driver.deliver.assert_not_called()
+        self.assertEqual(raw_bytes, profile_file.read_bytes())
+
+    def test_old_inflight_is_reconciled_exactly_once_before_migrating_the_remaining_queue(self):
+        legacy, op = self.legacy_queue(phase="sending")
+        pending = self.step("resume")
+        self.assertEqual(op, pending["inflight"]["operation_id"])
+        self.assertEqual("card_first", self.state["screening_mode"])
+        self.step("reconcile", "--outcome", "unknown", "--reason", "offline receipt unresolved")
+        self.assertEqual("full_jd_first", self.state["screening_mode"])
+        self.assertEqual([1, 2], self.state["processed"])
+        self.assertEqual(3, self.state["next_index"])
+        self.assertEqual("unknown", Ledger(self.root).get_operation(op)["status"])
+        self.assertEqual("tail", self.step("read")["job"]["jobId"])
+        self.assertEqual([("read", "tail")], self.events)
+        self.driver.deliver.assert_not_called()
+
+    def test_every_round_uses_full_jd_without_modifying_the_profile(self):
         self.assertEqual("full_jd_first", self.state["profile_binding"]["screening_mode"])
         self.step("init", "--additional", "2")
-        self.assertEqual("card_first", self.state["screening_mode"])
+        self.assertEqual("full_jd_first", self.state["screening_mode"])
         self.assertNotIn("screening_mode", json.loads((self.root / "user_profile.json").read_text(encoding="utf-8")))
 
 

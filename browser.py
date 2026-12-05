@@ -181,8 +181,6 @@ class Browser:
         self.created_tab_id = None
         self.borrowed_tab = None
         self.expected_user = ""
-        self.include_unidentified = False
-        self.wait_for_confirmation = False
         self.page_filters = []
         self.pending_filter_page = None
         self.retain_source_tabs = False
@@ -377,8 +375,6 @@ class Browser:
         if name not in self.plan["operations"] or self.tab_id is None:
             raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
         parameters = dict(arg or {})
-        if name == "inspect" and self.include_unidentified:
-            parameters["fullJdFirst"] = True
         configuring = name in {"filter_state", "filter_choose"}
         if self.expected_url and not configuring:
             parameters["expectedUrl"] = self.expected_url
@@ -569,6 +565,62 @@ class Browser:
         self.expected_url = page["target_url"]
         return page
 
+    def recover_list_tab(self, tab_id, source_url, *, pending_filters=None, keyword=None):
+        """Recover a lost session binding without navigating any surviving tab."""
+        url = self._page_key(source_url)
+        if type(tab_id) is not int or tab_id <= 0 or not url:
+            raise BrowserError("wrong_landing", "断点缺少可核实的原标签或列表地址")
+        owned = self._command("list_tabs").get("tabs")
+        visible = self._command("list_browser_tabs").get("tabs")
+        if not isinstance(owned, list) or not isinstance(visible, list):
+            raise BrowserError("bridge_error", "无法确认原标签是否已关闭")
+        boss = [t for t in visible if (urlsplit(t.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+        active = [t for t in boss if t.get("active")]
+        self._check_challenge_urls(active + owned)
+        matches = [t for t in visible if t.get("tabId") == tab_id]
+        session_tab = next((t for t in owned if t.get("tabId") == tab_id), None)
+        if session_tab and (not matches or session_tab.get("borrowed") is not True):
+            raise BrowserError("stale_page", "原标签仍登记在本会话，须先核对其当前状态")
+        if matches:
+            self._check_challenge_urls(matches)
+            live = self._page_key(matches[0].get("url"))
+            if len(matches) != 1 or not live:
+                raise BrowserError("wrong_landing", "离开原会话的标签仍存在，现场并非登记的原列表")
+            if live != url:
+                if not pending_filters:
+                    raise BrowserError("wrong_landing", "原标签仍存在，其地址与已登记的列表不同")
+                # Only preflight the route here. restore_filters must still prove
+                # the city from the live UI, the account and every selected facet.
+                live_city = parse_qs(urlsplit(live).query).get("city", [None])[0]
+                delta = self._filter_route(live, url, keyword, explicit_city=live_city)
+                if not delta <= {item.get("query_key") for item in pending_filters}:
+                    raise BrowserError("wrong_landing", "原标签的网址有本轮筛选以外的变化")
+        # A challenge or account switch in the foreground or a retained handoff
+        # must be observed before creating any new list in this session.
+        for tab in {t["tabId"]: t for t in active + [t for t in owned if t.get("keep") == "handoff"]}.values():
+            if self._page_key(tab.get("url")):
+                self.tab_id, self.expected_url, self.page_filters = tab["tabId"], self._page_key(tab["url"]), []
+                selected = self._command("attach_tab", {"tabId": self.tab_id})
+                if selected.get("tabId") != self.tab_id or self._page_key(selected.get("url")) != self.expected_url:
+                    raise BrowserError("wrong_landing", "恢复前核对的现场页面已改变")
+                page = self._op("inspect")
+                if self.expected_user:
+                    self._check_bound_account(page.get("user"))
+        self.expected_url, self.page_filters, self.pending_filter_page = url, [], None
+        if matches:
+            tab = self._command("attach_tab", {"tabId": tab_id})
+            if tab.get("tabId") != tab_id or self._page_key(tab.get("url")) != live:
+                raise BrowserError("wrong_landing", "恢复原标签归属时登记地址已变化")
+            self.tab_id = self.borrowed_tab = tab_id
+            self.created_tab_id = None
+        else:
+            tab = self._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
+            tid = tab.get("tabId")
+            if type(tid) is not int or tid <= 0 or tid in {t.get("tabId") for t in owned + visible} or tid == tab_id:
+                raise BrowserError("stale_page", "重开登记来源时未获得可确认的新标签")
+            self.tab_id = self.created_tab_id = tid
+            self.borrowed_tab = None
+
     def attach_current(self):
         """Borrow the foreground BOSS list, or the only matching list across windows."""
         tabs = self._command("list_browser_tabs").get("tabs", [])
@@ -680,12 +732,17 @@ class Browser:
         if not base or not page_filters:
             raise BrowserError("page_filter_unverified", "缺少可核实的来源或本轮筛选要求")
         filters = [dict(item) for item in page_filters]
+        base_params = parse_qs(urlsplit(base).query, keep_blank_values=True)
         self._owned_tab()
         self.page_filters = []
         saved = self.pending_filter_page or {}
+        if saved and (saved.get("tabId") != self.tab_id or saved.get("base_url") != base
+                      or saved.get("account_name") and self.expected_user and saved["account_name"] != self.expected_user):
+            raise BrowserError("wrong_landing", "待筛选标签、来源地址或账号与断点不符")
         transition = None
-        if (saved.get("tabId") == self.tab_id and saved.get("base_url") == base and self.expected_user
-                and saved.get("account_name") == self.expected_user and saved.get("applied_filters") == filters):
+        registered = (saved.get("tabId") == self.tab_id and saved.get("base_url") == base and bool(self.expected_user)
+                      and saved.get("account_name") == self.expected_user and saved.get("applied_filters") == filters)
+        if registered:
             transition = saved.get("city_transition")
         self._filter_checkpoint(base, filters, transition)
         reserved = {"query", "city", *(key.casefold() for key in self.plan["urls"]["tracking_query_keys"])}
@@ -717,13 +774,22 @@ class Browser:
             live_params = parse_qs(urlsplit(page["url"]).query, keep_blank_values=True)
             if isinstance(transition, dict) and transition.get("observed") and "city" not in live_params:
                 raise BrowserError("wrong_landing", "已核实的搜索城市从筛选网址消失")
+            # A WebBridge operator can complete a pending selection without a
+            # filter_choose receipt. The saved tab/account and selected controls,
+            # search input and city model independently corroborate the live URL.
+            observed_facet = any(live_params.get(key) != base_params.get(key) for spec, state in zip(filters, states)
+                                 if (key := spec.get("query_key") or state.get("key")) and allowed_key(key))
+            if ((registered and observed_facet or transition and transition.get("context") == context)
+                    and city_witness and "city" in live_params
+                    and all(state.get("state") == "selected" for state in states)
+                    and (not transition or transition.get("context") == context)):
+                explicit_city = context["city_code"]
             if "city" in live_params and city_witness and isinstance(transition, dict) and transition.get("acted") is True:
                 index = transition.get("index")
                 if (type(index) is int and 0 <= index < len(filters) and transition.get("context") == context
                         and transition.get("group") == filters[index]["group"] and transition.get("value") == filters[index]["value"]
                         and states[index].get("state") == "selected"):
-                    # Only the registered click, corroborated by the same UI on
-                    # both sides, can materialize an initially implicit city.
+                    # The skill's own click also provides a before/after witness.
                     before = self._page_key(transition.get("before"))
                     if before and "city" not in parse_qs(urlsplit(before).query, keep_blank_values=True):
                         before_delta = self._filter_route(before, base, keyword)
@@ -751,7 +817,9 @@ class Browser:
                     raise BrowserError("page_filter_unverified", "网址已变化，但无法确认目标选项已选中")
                 filters[index]["query_key"] = inferred
             if explicit_city:
-                transition = dict(transition, observed=True)
+                transition = dict(transition or {}, context=context, observed=True)
+            elif city_witness and not transition and "city" not in live_params:
+                transition = {"context": context}
             self._filter_checkpoint(base, filters, transition)
             current = self._page_key(page["target_url"])
             pending = next((i for i, state in enumerate(states)
@@ -862,7 +930,6 @@ class Browser:
         return dict(page, borrowed=self.borrowed_tab == self.tab_id)
 
     def open(self, profile, keyword=None, *, prefer_current=True, page_filters=None):
-        self.include_unidentified = profile.get("screening_mode") == "full_jd_first"
         urls = self.plan["urls"]
         url = urls["recommend"] if keyword is None else search_url(self.plan, profile, keyword)
         prefer_recommendation = keyword is None and prefer_current
@@ -1010,7 +1077,7 @@ class Browser:
         if actual != self.expected_user:
             raise BrowserError("account_mismatch", "当前职位页账号与本轮已绑定账号不一致")
 
-    def _collect_review_window(self, seen_ids, batch_state, *, loaded_only=False):
+    def collect(self, seen_ids, batch_state, *, loaded_only=False):
         """Return every distinct newly visible job before scrolling can recycle its card."""
         self._owned_tab()
         seen = set(map(str, seen_ids))
@@ -1024,7 +1091,7 @@ class Browser:
         empty_reads = 0
         frontier = state.get("review_position")
         while True:
-            obs = self._op("cards", {"fullJdFirst": True})
+            obs = self._op("cards")
             self._check_bound_account(obs.get("account_name"))
             source = self._page_key(obs.get("source_url"))
             if not source or source != self._page_key(self.expected_url):
@@ -1053,7 +1120,7 @@ class Browser:
                 if pending:
                     reason = ""
                     break
-                self._op("restore_list", {"fullJdFirst": True, "source_url": source, "position": frontier})
+                self._op("restore_list", {"source_url": source, "position": frontier})
                 time.sleep(timing["render_wait_seconds"])
                 frontier = None
                 continue
@@ -1074,7 +1141,7 @@ class Browser:
                 time.sleep(timing["landing_poll_seconds"])
                 continue
             empty_reads = 0
-            self._op("scroll", {"fullJdFirst": True})
+            self._op("scroll")
             total += 1
             time.sleep(timing["scroll_wait_seconds"])
         if not loaded_only:
@@ -1089,82 +1156,6 @@ class Browser:
         jobs = list(pending.values())
         return {"jobs": jobs, "new_jobs": jobs, "unidentified": unidentified, "state": state}
 
-    def collect(self, seen_ids, batch_state, *, full_jd_first=False, loaded_only=False):
-        if full_jd_first:
-            return self._collect_review_window(seen_ids, batch_state, loaded_only=loaded_only)
-        if loaded_only:
-            raise ValueError("仅完整 JD 模式支持对已加载窗口的只读复核")
-        self._verified_page(require_cards=True,allow_empty=True)
-        t = self.timing
-        seen = set(map(str, seen_ids))
-        state = dict(batch_state)
-        total = int(state.get("total_scrolls",0))
-        stable = 0
-        found = {}
-        previous = None
-        previous_position = None
-        scrolls = 0
-        last_sample = int(state.get("total_cards",0))
-        offset = int(state.get("total_extracted",0))
-        while True:
-            obs = self._op("cards")
-            rows = obs["jobs"]
-            ids = [str(x["jobId"]) for x in rows]
-            if previous is not None and set(previous).difference(ids,seen):
-                # A recycled row disappeared before its turn. Return the previous
-                # real window now; on later calls advance this list one window at a time.
-                self._op("restore_list", {"position":previous_position})
-                time.sleep(t["render_wait_seconds"])
-                restored = self._op("cards")
-                if [str(x["jobId"]) for x in restored["jobs"]] != previous:
-                    raise BrowserError("selector_broken","虚拟列表已重排，不能安全恢复尚待逐条处理的岗位位置")
-                obs,rows = restored,restored["jobs"]
-                found = {x["jobId"]:x for x in rows if str(x["jobId"]) not in seen}
-                state["virtualized"] = True
-                reason = ""
-                break
-            for row in rows:
-                if str(row["jobId"]) not in seen:
-                    found[row["jobId"]] = row
-            virtual = bool(state.get("virtualized") or obs.get("virtual"))
-            sample_due = scrolls and scrolls % t["check_every_scrolls"] == 0
-            if sample_due:
-                growing = len(ids)>last_sample or (virtual and ids!=previous)
-                stable = 0 if growing else stable+1
-                last_sample = max(last_sample,len(ids))
-            reason = (obs["end"] or ("页面明确显示无结果" if obs["empty"] else "") or
-                      ("达到单页滚动上限" if total >= t["max_total_scrolls"] else "") or
-                      ("连续滚动没有新增" if stable >= t["stable_threshold"] else ""))
-            if not rows and not reason:
-                raise BrowserError("selector_broken","页面没有可识别的岗位，也没有无结果提示")
-            new_count = len(found) if virtual else len(rows)-offset
-            if reason or state.get("exhausted") or (sample_due and new_count>=t["batch_size"]) or scrolls>=t["max_scrolls_per_batch"]:
-                break
-            if virtual and any(i not in seen for i in ids):
-                break
-            if previous and set(previous).difference(ids) and found:
-                state["virtualized"] = True
-                break
-            previous = ids
-            previous_position = self._op("scroll")["position"]
-            total += 1
-            scrolls += 1
-            time.sleep(t.get("scroll_wait_seconds",1.1))
-            if scrolls % t["check_every_scrolls"] == 0:
-                time.sleep(t["render_wait_seconds"])
-        if state.get("virtualized") or obs.get("virtual"):
-            state["virtualized"] = True
-            new_jobs = list(found.values())
-        else:
-            new_jobs = rows[offset:]
-            if not new_jobs and scrolls and not reason:
-                reason = "本批无新岗位"
-        state.update(total_scrolls=total,stable=stable,sample_count=last_sample,exhausted=bool(reason or state.get("exhausted")),
-                     exhaust_reason=reason or state.get("exhaust_reason",""),remaining=obs.get("remaining"),
-                     used=obs.get("used"))
-        return {"jobs":[dict(row, source_tab_id=self.tab_id) for row in rows],
-                "new_jobs":[dict(row, source_tab_id=self.tab_id) for row in new_jobs], "state":state}
-
     def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
         while True:
@@ -1174,12 +1165,10 @@ class Browser:
             if time.monotonic()>=deadline:
                 if detail.get("identity_unverified"):
                     raise BrowserError("job_identity_unverified","现有面板证据无法在同名或相互冲突的卡片之间确认当前岗位")
-                if job.get("fullJdFirst"):
-                    raise BrowserError("incomplete_jd", "未能在已核验的岗位面板中读取完整展开的 JD")
-                raise BrowserError("selector_broken","卡片仍在当前列表，但其右侧详情超时或未能唯一核验；已保留列表现场")
+                raise BrowserError("incomplete_jd", "未能在已核验的岗位面板中读取完整展开的 JD")
             time.sleep(self.timing["panel_poll_seconds"])
 
-    def read(self, job):
+    def _open_detail(self, job):
         self._verified_page(require_cards=True)
         self._op("locate",job)
         time.sleep(self.timing["locate_wait_seconds"])
@@ -1209,10 +1198,10 @@ class Browser:
             except MissingCardError:
                 if job.get("source_position") is None:
                     raise
-                self._op("restore_list", {"fullJdFirst": True, "position": job["source_position"], "source_url": source})
+                self._op("restore_list", {"position": job["source_position"], "source_url": source})
                 time.sleep(self.timing["render_wait_seconds"])
                 aligned = self.align_card(job)
-            detail = self.read(dict(aligned, fullJdFirst=True))
+            detail = self._open_detail(aligned)
         except BrowserError as exc:
             if exc.code != "empty_list":
                 raise
@@ -1241,7 +1230,7 @@ class Browser:
             if not cards:
                 raise BrowserError("empty_list", "Chrome 中的目标页没有可核验的岗位卡片")
             card = cards[0]
-            detail = self.read(card)
+            detail = self.read_complete(dict(card, source_url=page["target_url"], source_tab_id=self.tab_id))
             jd_text = (detail.get("jd_text") or "").strip()
             panel_text = (detail.get("full_text") or "").strip()
             if (not detail.get("ready") or detail.get("has_more") is not False or not detail.get("identity_basis")
@@ -1267,29 +1256,33 @@ class Browser:
             summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
         return summary
 
-    def deliver(self, job, jd, *, before_contact=None):
+    def deliver(self, job, jd):
         self.attempted = False
         try:
-            return self._deliver(job, jd, before_contact)
+            return self._deliver(job, jd)
         except BrowserError as err:
             err.attempted = self.attempted
             raise
 
-    def _deliver(self, job, jd, before_contact=None):
+    def _deliver(self, job, jd):
         self._verified_page(require_cards=True)
         if not jd.get("jd_text") or str(job["jobId"]) != str(jd.get("jobId")):
             raise BrowserError("stale_job","投递决策与已读岗位详情不对应")
         if jd.get("source_url") and self.expected_url and self._page_key(jd["source_url"]) != self._page_key(self.expected_url):
             raise BrowserError("wrong_landing","当前页面与作出决策时记录的职位列表不同")
-        arg = dict(job,expectedJD=jd["jd_text"],expectedUser=jd.get("account_name",""))
-        if "jd_section_found" in jd:
-            arg["fullJdFirst"] = True
-        if jd.get("immediate_fields"):
-            arg["immediateFields"] = jd["immediate_fields"]
+        if (jd.get("ready") is not True or jd.get("jd_section_found") is not True or
+                jd.get("jd_clipped") is not False or jd.get("has_more") is not False or not jd.get("identity_basis")):
+            raise BrowserError("incomplete_jd", "发送前缺少原审批岗位的完整详情证据")
+        arg = dict(job, expectedJD=jd["jd_text"], expectedUser=jd.get("account_name",""))
+        # Use the decoded salary on both sides, including when the page uses its icon font.
+        fields = {k: jd[k] for k in ("city", "location", "industry", "stage", "scale") if jd.get(k)}
+        if jd.get("salary_decrypted") or jd.get("salary"):
+            fields["salary_decrypted"] = jd.get("salary_decrypted") or jd["salary"]
+        arg["approvedFields"] = {**fields, **jd.get("immediate_fields", {})}
         latest = self._op("detail", arg)
-        if arg.get("fullJdFirst") and latest.get("ready"):
+        if latest.get("ready"):
             self._check_bound_account(latest.get("account_name"))
-        if arg.get("fullJdFirst") and (latest.get("jd_section_found") is not True or
+        if (latest.get("jd_section_found") is not True or
                 latest.get("jd_clipped") is not False or latest.get("has_more") is not False):
             raise BrowserError("incomplete_jd", "沟通前岗位描述已无法核实为完整展开的正文")
         if not latest.get("ready") or latest["jd_text"]!=jd["jd_text"]:
@@ -1310,8 +1303,6 @@ class Browser:
                 raise BrowserError("job_identity_unverified","关闭提示后无法确认原岗位详情")
         if start.get("proof"):
             raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
-        if before_contact:
-            before_contact()
         self.attempted = True
         try:
             action = self._op("begin",arg)
@@ -1359,9 +1350,9 @@ class Browser:
                     self._op("dismiss",arg)
                 receipt = {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":kind,
                            "remaining":outcome["remaining"],"used":outcome["used"]}
-                if kind in {"delivery_notice", "contact_transition"} or not self.wait_for_confirmation:
+                if kind in {"delivery_notice", "contact_transition"}:
                     return receipt
-                weak_receipt = receipt
+                weak_receipt = dict(receipt, status="unknown")
             if outcome["draft"] and not sent and weak_receipt is None:
                 submit = self._op("send",arg)
                 sent = bool(submit.get("clicked"))
@@ -1375,7 +1366,7 @@ class Browser:
             return weak_receipt
         if clicked_send:
             evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"
-            return {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",
+            return {"status":"unknown","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",
                     "remaining":outcome["remaining"],"used":outcome["used"]}
         return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系"}
 

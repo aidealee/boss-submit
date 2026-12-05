@@ -1,8 +1,8 @@
 """Offline checks for full-description screening and the original card policy."""
 import unittest
 
-from policy import (approval_reject_reason, decision_prompt, normalize_profile, rule_screen,
-                    screening_mode, validate_full_jd_decision)
+from policy import (approval_reject_reason, decision_prompt, normalize_profile, rule_screen, validate_decision,
+                    validate_full_jd_decision)
 
 
 class FullJobDescriptionPolicy(unittest.TestCase):
@@ -17,16 +17,12 @@ class FullJobDescriptionPolicy(unittest.TestCase):
         self.decision = {"decision": "APPROVE", "priority": 1,
                          "sub": {"function": {"verdict": "PASS", "evidence": self.duties}}}
 
-    def test_original_mode_preserves_old_profile_shape_and_rules(self):
-        legacy = normalize_profile({"min_salary_k": 12, "location_mode": "any"})
-        self.assertNotIn("screening_mode", legacy)
-        self.assertEqual("card_first", screening_mode(legacy))
-        self.assertEqual("REJECT", rule_screen(self.card, legacy)["verdict"])
-        self.assertNotIn("sub.function.evidence", decision_prompt(legacy))
-        self.assertIn("sub.function.evidence", decision_prompt(self.profile))
-        for invalid in ("full", None, False, []):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                normalize_profile({"screening_mode": invalid})
+    def test_legacy_profile_field_no_longer_changes_effective_policy(self):
+        normal = normalize_profile({"location_mode": "any"})
+        for old_mode in ("card_first", "full_jd_first"):
+            self.assertEqual(normal, normalize_profile({"location_mode": "any", "screening_mode": old_mode}))
+        self.assertEqual("REVIEW", rule_screen(self.card, normal)["verdict"])
+        self.assertIn("sub.function.evidence", decision_prompt(normal))
 
     def test_missing_or_unverified_detail_never_eliminates_any_card(self):
         candidates = [self.card, dict(self.card, jd_text=self.duties)]
@@ -48,6 +44,16 @@ class FullJobDescriptionPolicy(unittest.TestCase):
             self.card | {"salary": "50K"}, self.profile, self.detail | {"salary_decrypted": "4-6K"}, self.decision))
         self.assertIn("画像黑名单", approval_reject_reason(
             hints, self.profile | {"black_title": ["训练师"]}, self.detail, self.decision))
+
+    def test_explicitly_unmet_condition_blocks_approval_in_both_evidence_modes(self):
+        for mode in ("shadow", "enforce"):
+            for verdict in ("REJECT", "UNKNOWN"):
+                with self.subTest(mode=mode, verdict=verdict):
+                    sub = {k: {"verdict": "PASS", "evidence": self.duties} for k in ("function", "salary", "direction")}
+                    sub["direction"]["verdict"] = verdict
+                    gate = validate_decision(dict(self.decision, sub=sub), self.duties, mode,
+                                             profile=self.profile, job=self.detail)
+                    self.assertEqual("REJECT", gate["forced_decision"])
 
     def test_daily_rate_is_decided_with_the_original_employment_rules_after_reading(self):
         job = self.card | {"title": "系统评测研究员", "salary": "200元/天"}

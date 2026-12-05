@@ -2,52 +2,13 @@
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 from ledger import Ledger
 from reporting import write_report
-from scripts import deliver_engine
 from storage import write_json
 
 
 class FullJdOutputs(unittest.TestCase):
-    def test_approved_file_cannot_bypass_a_full_jd_run(self):
-        for profile_mode, state, next_step in (
-            ("full_jd_first", {}, "init --screening-mode full_jd_first"),
-            ("card_first", {"phase": "halted", "screening_mode": "full_jd_first"}, "status"),
-            ("card_first", {"phase": "decide", "screening_mode": "full_jd_first"}, "status"),
-        ):
-            with self.subTest(mode=profile_mode, state=state), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                profile = root / "profile.json"
-                write_json(profile, {"screening_mode": profile_mode, "location_mode": "any"})
-                write_json(root / "serial_progress.json", state)
-                args = SimpleNamespace(profile=profile, jobs_file=root / "approvals.json", ack_risk=True)
-                with patch.object(deliver_engine.cli, "page") as page, patch.object(deliver_engine, "approved") as approved:
-                    result = deliver_engine.run_batch(args, root)
-                self.assertFalse(result["ok"])
-                self.assertEqual(result["error"]["code"], "full_jd_first_requires_serial")
-                self.assertEqual(result["next"], next_step)
-                page.assert_not_called()
-                approved.assert_not_called()
-                self.assertFalse((root / "job_records.sqlite3").exists())
-
-    def test_finished_review_does_not_block_a_later_default_batch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            profile = root / "profile.json"
-            approvals = root / "approvals.json"
-            write_json(profile, {"location_mode": "any", "daily_target": 1})
-            write_json(root / "serial_progress.json", {"phase": "finished", "screening_mode": "full_jd_first"})
-            write_json(approvals, [])
-            args = SimpleNamespace(profile=profile, jobs_file=approvals, ack_risk=False, max=0, progress=None)
-            with patch.object(deliver_engine.cli, "page") as page:
-                result = deliver_engine.run_batch(args, root)
-            self.assertTrue(result["ok"])
-            self.assertEqual(0, result["selected"])
-            page.assert_not_called()
-
     def test_incomplete_inspections_have_their_own_report_section_and_no_delivery_outcome(self):
         state = {"phase": "queue", "screening_mode": "full_jd_first", "jd_batch_stage": "review",
                  "queue": [{"jobId": "a"}, {"jobId": "b"}], "jd_batch_reviews": {"a": {"status": "approved"}},

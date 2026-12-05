@@ -31,7 +31,6 @@ class RoundPlanTests(unittest.TestCase):
         args = self.args()
         saved = configure_round(args)
         self.assertEqual(original, saved)
-        self.assertIsNone(args.screening_mode)
         self.path.unlink()
         self.assertEqual(original, validate_round_plan(saved))
 
@@ -40,8 +39,7 @@ class RoundPlanTests(unittest.TestCase):
         self.write(payload)
         args = self.args("--additional", str(len(self.tiers)))
         self.assertEqual(payload, configure_round(args))
-        self.assertEqual("full_jd_first", args.screening_mode)
-        for options in ((), ("--additional", "0"), ("--additional", "1", "--screening-mode", "card_first")):
+        for options in ((), ("--additional", "0")):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 configure_round(self.args(*options))
         only_recommend = {"cross_page_priority": {"tiers": self.tiers, "keywords": []}}
@@ -72,6 +70,5 @@ class RoundPlanTests(unittest.TestCase):
     def test_omitted_plan_uses_normal_mode_and_resume_never_reloads_input(self):
         args = parser().parse_args(["--step", "init"])
         self.assertEqual({}, configure_round(args))
-        self.assertIsNone(args.screening_mode)
         with self.assertRaisesRegex(ValueError, "init"):
             configure_round(self.args(step="resume"))

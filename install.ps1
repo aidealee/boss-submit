@@ -64,8 +64,8 @@ $payload = @(
     'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'browser.py', 'ledger.py',
     'legacy_history.py', 'reporting.py', 'storage.py', 'policy.py', 'workflow.py', 'full_jd.py', 'tiers.py', 'round_plan.py', 'insights.py',
     'scripts\serial_loop.py', 'scripts\run_lock.py', 'scripts\standalone.py', 'scripts\jd_reader.py',
-    'scripts\deliver_engine.py', 'scripts\recommend_loader.py', 'scripts\surface_cache.py',
-    'scripts\job_filter.py', 'scripts\keyword_evolver.py', 'scripts\selfcheck.py', 'scripts\env_check.py',
+    'scripts\recommend_loader.py', 'scripts\surface_cache.py',
+    'scripts\keyword_evolver.py', 'scripts\selfcheck.py', 'scripts\env_check.py',
     'scripts\stats_core.py', 'scripts\report_builder.py'
 )
 $oldHashes = @{}
@@ -81,6 +81,19 @@ if (Test-Path -LiteralPath $receiptPath) {
     throw "The boss-submit directory contains an unmanaged installation. No files changed: $destination"
 }
 
+$retired = @()
+foreach ($file in @('scripts\job_filter.py', 'scripts\deliver_engine.py')) {
+    $target = Join-Path $destination $file
+    if (-not $oldHashes.ContainsKey($file)) { continue }
+    Assert-PlainPath (Split-Path -Parent $target)
+    Assert-PlainPath $target
+    if (Test-Path -LiteralPath $target) {
+        if (-not [IO.File]::Exists($target) -or (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $oldHashes[$file]) {
+            throw "Retired script has local changes. Review it before upgrading: $target. No files changed."
+        }
+        $retired += $target
+    }
+}
 $hashes = [ordered]@{}
 $changed = @()
 foreach ($file in $payload) {
@@ -111,5 +124,6 @@ if ($newInstall) { Write-Receipt $hashes }
 foreach ($file in $changed) {
     Write-InstalledFile (Join-Path $package $file) (Join-Path $destination $file)
 }
+foreach ($target in $retired) { Remove-Item -LiteralPath $target }
 if (-not $newInstall) { Write-Receipt $hashes }
 Write-Output "Installed boss-submit into $destination ($($changed.Count) files updated)."

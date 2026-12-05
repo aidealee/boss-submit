@@ -51,7 +51,7 @@ def work_dir(data_dir=None):
 
 
 def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True, location_mode=None,
-                   independent=False, screening_mode=None, new_screening_round=False):
+                   independent=False):
     """Resolve the run profile independently of the directory holding the shared ledger."""
     root = Path(directory).expanduser().resolve()
     state = Checkpoint(root).state if state is None else state
@@ -104,18 +104,13 @@ def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True,
     if override is None and not fresh and inherited.get("location_mode_override") is not None:
         override = inherited["location_mode_override"]
         inherited_sha = inherited.get("profile_sha256")
-    # A per-run screening override follows the bound profile within its unfinished session.
-    if (screening_mode is None and state.get("phase") not in (None, "finished")
-            and not new_batch and not new_screening_round):
-        screening_mode = inherited.get("screening_mode_override")
     return {"data_dir": str(root), "run_directory": run_directory, "profile_path": str(path), "profile_source": origin,
-            "screening_mode_override": screening_mode,
             "location_mode_override": override, "override_profile_sha256": inherited_sha, "profile_loaded": False}
 
 
 def load_run_profile(source, *, require_browser=True):
     """Fingerprint and normalize the same bytes. Missing round profiles are never substituted."""
-    from policy import location_mode, normalize_profile, screening_mode
+    from policy import location_mode, normalize_profile
     path = Path(source["profile_path"])
     source["profile_loaded"] = False
     for key in ("profile_hash", "location_mode", "location_mode_source", "screening_mode", "loaded_at", "profile_sha256"):
@@ -136,16 +131,12 @@ def load_run_profile(source, *, require_browser=True):
     else:
         mode_source = "profile" if isinstance(original, dict) and "location_mode" in original else "target_city"
     try:
-        if source.get("screening_mode_override") is not None:
-            if not isinstance(original, dict):
-                raise ValueError("画像须为 JSON 对象")
-            original = dict(original, screening_mode=source["screening_mode_override"])
         profile = normalize_profile(original, require_browser=require_browser)
     except ValueError as exc:
         raise ValueError(f"本轮画像 {path}（{source['profile_source']}）无效：{exc}") from exc
     canonical = json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     source.update(profile_loaded=True, loaded_at=now().isoformat(), location_mode=location_mode(profile),
-                  screening_mode=screening_mode(profile),
+                  screening_mode="full_jd_first",
                   location_mode_source=mode_source,
                   profile_hash=hashlib.sha256(canonical).hexdigest())
     return profile

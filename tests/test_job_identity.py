@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from browser import Browser, BrowserError
-from scripts.deliver_engine import approved_detail_matches
+from browser import approved_detail_matches
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,17 +93,18 @@ send.click = () => clicks.push('send');
 panel.children.set(s.start_chat, [start]);
 draft.children.set(s.dialog_button, [send]);
 model.brandIndustry = 'Fixture field at approval';
-const approved = run(plan, 'detail', {...job, immediateReview:true}, 'chrome', false);
+model.salaryDesc = '10-12K';
+const approved = detail();
 const action = op => run(plan, op, {...job, expectedJD:approved.jd_text,
-  immediateFields:{industry:approved.industry}}, 'chrome', false);
+  approvedFields:{industry:approved.industry, salary_decrypted:approved.salary_decrypted}}, 'chrome', false);
 model.brandIndustry = 'Changed field';
 const staleBegin = action('begin');
 model.brandIndustry = approved.industry;
 const validBegin = action('begin');
 document.children.set(s.dialog, [draft]);
-model.brandIndustry = 'Changed again before send';
+model.salaryDesc = '6-8K';
 const staleSend = action('send');
-model.brandIndustry = approved.industry;
+model.salaryDesc = approved.salary_decrypted;
 const validSend = action('send');
 document.children.set(s.dialog, []);
 panel.dataset.jobId = 'unrelated-id';

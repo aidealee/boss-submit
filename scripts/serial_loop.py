@@ -33,11 +33,12 @@ def parser():
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
     p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
     p.add_argument("--keywords-file", type=Path, help="set-keywords 的有序 JSON 字符串数组，替换本轮尚未打开的搜索词。")
-    p.add_argument("--screening-mode", choices=("card_first", "full_jd_first"), help="init 时指定本轮先筛卡片或整批先核查完整 JD。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
     p.add_argument("--source-dir", help="import-history 要读取的旧 stream/serial 台账目录。")
     p.add_argument("--daemon-url", help="已连接 Chrome 的 Kimi 本地桥接地址。")
-    p.add_argument("--index", type=int, help="read/decide 的岗位序号。仅默认模式支持 build-queue 取前 N 个。")
+    # Older launchers explicitly requested the workflow that is now unconditional.
+    p.add_argument("--screening-mode", choices=("full_jd_first",), help=argparse.SUPPRESS)
+    p.add_argument("--index", type=int, help="read、write-decision 或 decide 的当前岗位序号。")
     p.add_argument("--decision", choices=("APPROVE","REJECT"))
     p.add_argument("--priority", type=int, help="完整 JD 核查通过岗位的投递优先级，正整数，1 最先。")
     p.add_argument("--reread", action="store_true", help="在当前岗位重新读取完整 JD 以补充判断依据。")
@@ -53,7 +54,7 @@ def parser():
     p.add_argument("--direction", help="本次新增词所属的求职方向。")
     p.add_argument("--direction-makeup", action="store_true", help="确认画像时明确启用达标后的同权方向补投。")
     p.add_argument("--outcome", choices=("success","failed","unknown"), help="人工核对的中断投递结果。")
-    p.add_argument("--job-id", help="人工核对已记账的未知回执时指定岗位 ID。")
+    p.add_argument("--job-id", help="reconcile 指定原岗位，或在分档受阻时用 resume 选择一个待重核的岗位。")
     p.add_argument("--operation-id", help="同一岗位有多个待核对回执时，指定本次核对的操作号。")
     p.add_argument("--include-terminal", action="store_true", help="reset-failed 同时归档并清除终止类失败。")
     p.add_argument("--ack-risk", action="store_true", help="本人已处理页面提示，允许重新初始化。")
@@ -70,10 +71,14 @@ def main():
         directory = work_dir(args.work_dir)
         if args.round_plan is not None and args.step != "init":
             raise ValueError("--round-plan 仅用于 init；后续步骤沿用本轮计划。")
+        if args.screening_mode and args.step != "init":
+            raise ValueError("旧版完整 JD 启动参数只适用于 init。")
+        if args.index is not None and (args.step not in {"read", "write-decision", "decide"} or args.index < 1):
+            raise ValueError("--index 只能指定当前读岗或决策的正整数序号。")
+        if args.job_id and args.step not in {"reconcile", "resume"}:
+            raise ValueError("--job-id 用于核账或选择受阻的待重核岗位。")
         if (args.step == "set-keywords") != (args.keywords_file is not None):
             raise ValueError("set-keywords 需要 --keywords-file，其他步骤不能使用该参数。")
-        if args.screening_mode is not None and args.step != "init":
-            raise ValueError("--screening-mode 用于 init；后续步骤沿用本轮的筛选模式。")
         if args.priority is not None and (args.step != "write-decision" or args.priority < 1):
             raise ValueError("--priority 用于 write-decision，需要一个正整数。")
         if args.additional is not None and (args.step != "init" or args.additional <= 0):

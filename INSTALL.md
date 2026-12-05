@@ -1,6 +1,6 @@
 # Windows 安装与使用
 
-适用于 boss-submit 1.8.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
+适用于 boss-submit 1.9.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从已安装技能目录运行，除安装命令外可将 `py -3` 换成 WorkBuddy 自带的 Python 3.9+ 解释器。
 
 ## 安装
 
@@ -27,7 +27,7 @@ py -3 .\scripts\serial_loop.py --step probe-read
 
 ## 先读完整 JD，再筛选
 
-默认 `card_first` 先筛卡片。给 `init` 加 `--screening-mode full_jd_first`，或在画像中设置 `"screening_mode": "full_jd_first"`，即可让执行 AI 先读完本批已经加载的不同岗位。身份或详情无法核实的条目会单列「未完成核查」。完整 JD 模式始终使用串行入口。普通完整 JD 批次按 `priority` 从小到大处理全部批准项。跨来源与按类别立即联系的时机见下节。
+用 `init` 启动。执行 AI 逐个打开本批已加载的不同岗位，读完整个 JD 后，再按主要职责、地点、薪资和方向审核。身份或详情无法核实的条目单列为「未完成核查」。普通批次核查完毕后按 `priority` 从小到大复核批准项。已有画像可以继续使用；升级时保留本地台账和发送中的操作，尚未完成核实的旧审批需要重读。
 
 ## 本轮页面筛选和跨页分档
 
@@ -47,7 +47,7 @@ py -3 .\scripts\serial_loop.py --step probe-read
 }
 ```
 
-用 `init --round-plan 文件` 加载计划，跨页分档还需 `--additional N` 指定本轮新增确认送达目标。此模式自动采用完整 JD 核查。筛选控件有明确的查询字段时，可附 `query_key`。关键词、城市和跟踪字段由页面核验处理。进入新页或恢复时，须同时核对账号、来源、关键词与实际选中项，最终绑定本次筛选完成后的网址。
+用 `init --round-plan 文件` 加载计划，跨页分档还需 `--additional N` 指定本轮新增确认送达目标。筛选控件有明确的查询字段时，可附 `query_key`。关键词、城市和跟踪字段由页面核验处理。进入新页或恢复时，须同时核对账号、来源、关键词与实际选中项，最终绑定本次筛选完成后的网址。
 
 | 计划项 | 用途 |
 | --- | --- |
@@ -81,7 +81,7 @@ py -3 scripts/serial_loop.py --step evolve
 }
 ```
 
-用 `init --round-plan 文件` 启动，这会启用完整 JD 核查。可以与 `page_filters`、固定或自适应 `cross_page_priority` 同用。启用跨页分档时仍需 `--additional N`。未声明类别时自动沿用普通投递时机。
+用 `init --round-plan 文件` 启动。可以与 `page_filters`、固定或自适应 `cross_page_priority` 同用。启用跨页分档时仍需 `--additional N`。未声明类别时自动沿用普通投递时机。
 
 执行 AI 在完整 JD 里逐项核对所有条件。满足条件的 `APPROVE` 决策附以下字段，`priority`、分项证据和跨页计划要求的 `tier` 照常填写。
 
@@ -111,7 +111,8 @@ py -3 scripts/serial_loop.py --step evolve
 
 ### 原页复核和人工恢复
 
-- 页面筛选未通过或出现旧城市错误时，在本轮原标签按要求核对筛选，给 `resume` 指定正确画像，依据 `profile_binding` 复核生效配置。旧记录中带有「页面未显示画像的目标城市」的信息也按当前配置重新核验。保留停机文件与断点。
+- 按 `status` 核对来源、阶段和当前画像，用 `resume` 重新核验。筛选使搜索页补全城市参数时，程序对照原关键词、选中控件、当前账号和页面中的城市证据。若原标签已关闭，程序从断点核实原来源，在通过相同检查后继续；待投岗位须重新挂载并复核。
+- 按影响范围选择恢复动作。单个岗位证据不足时保留原因并核查其他工作；分档暂停返回可独立重核的岗位 ID 时，可用 `resume --job-id 岗位ID` 指定其中一个。完整覆盖和高档回执仍是普通候选降档的前提。
 - 遇到登录、验证码、平台安全限制或沟通限额时，向本人说明停机原因与需要处理的页面。本人处理后依 `next` 复核，提示需要确认时使用 `init --ack-risk`。当日硬上限等下一自然日。
 - 发送中断、断点仍有 `inflight` 时，先用 `reconcile` 查明原岗位。本人核对后可传 `--outcome success|failed|unknown` 和 `--reason`。若台账已经记作 `unknown`，用 `reconcile --job-id 岗位ID --operation-id 原操作号` 选择原记录，查明结果后传 `--outcome success` 或 `failed` 并说明依据。分档流程中，既有沟通须取得本人确认送达的依据才能计为成功；尚未查清时保留原记录。
 - 恢复旧浏览器断点时，确认 Chrome 登录原 BOSS 账号，沿用数据目录。先查看 `status`，再按 `resume` 对原列表和岗位重新核验，保留已有沟通记录和去重索引。
@@ -134,15 +135,12 @@ py -3 scripts/serial_loop.py --step evolve
 | 从推荐页按指定批大小加载至穷尽，在完成每批后保存进度 | `py -3 scripts/recommend_loader.py --batch-size 50`，加 `--reset` 从头采集 |
 | 按导出卡片的来源列表读取岗位详情 | `py -3 scripts/jd_reader.py JOB_ID --cards-file cards.json --output jd.json` |
 | 导出当前列表卡片及薪资摘要 | `py -3 scripts/surface_cache.py --output cards.json` |
-| 在本地初筛一个岗位或岗位数组 | `py -3 scripts/job_filter.py --input cards.json --profile user_profile.json --json` |
-| 卡片初筛模式限定队列长度 | `py -3 scripts/serial_loop.py --step build-queue --index N` |
 | 查看选词依据、下一个词或重置换词状态 | `py -3 scripts/keyword_evolver.py --action evaluate`，可换成 `next-keyword` 或 `reset` |
 | 合并指定目录的旧版双台账，可重复执行 | `py -3 scripts/serial_loop.py --step import-history --source-dir .\old-data` |
 | 查看统一统计、选择进度源并生成报告 | `py -3 scripts/stats_core.py`。`py -3 scripts/report_builder.py --progress stream_progress.json --output report.html` |
 | 诊断规则、环境与当前职位页 | `py -3 scripts/selfcheck.py`。`py -3 scripts/env_check.py --snapshot page.json --screenshot page.png` |
-| 发送已审批的岗位批次，限制本次处理数并保存进度 | `py -3 scripts/deliver_engine.py approved.json --max N --progress batch.json` |
 
-最后一项会实际联系招聘方。只读核验、采集或筛选时请使用对应的读岗入口。审批时保留读岗返回的完整 `jd`，其中的 `source_url` 和 `source_tab_id` 用于重新绑定当时的列表。同一批的岗位可以来自不同列表。旧审批仅记录地址时，Chrome 中须有唯一匹配的来源页。连地址也没有时，仅能使用已绑定的串行断点或唯一打开的 BOSS 职位列表。若原标签已关闭、改了筛选条件，或有多个可能的来源，请重新读取并审批。岗位确实已离开绑定列表时仍跳过，已沟通的岗位继续参与去重。
+这些工具用于采集、阅读、诊断或管理本地记录。实际沟通统一经过串行入口的完整 JD 审核、去重、发送前复核和回执登记。
 
 ## 在 Dot 中连接 Chrome
 
@@ -167,7 +165,7 @@ py -3 .\scripts\serial_loop.py --step doctor --work-dir $records --profile $roun
 py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --location-mode any
 ```
 
-`--location-mode any` 只覆盖本轮生效的工作地条件。用 `--work-dir` 继续指定既有台账目录，`--profile` 单独选择画像。活动断点可以恢复其绑定的画像，显式指定的文件读不到时命令返回错误。串行和浏览器命令在顶层 `profile_binding` 中给出 `data_dir`、所选文件 `profile_path` 和选择依据 `profile_source`。独立初筛脚本将此信息写入标准错误，标准输出仍可用作岗位数组。成功读取时 `profile_loaded` 为真，`profile_sha256` 标识文件原文，`profile_hash` 标识实际使用的规范化配置，`location_mode` 和 `location_mode_source` 给出生效的工作地范围及其来源。遇到启动或恢复问题时，请对照此次返回值和 `run.jsonl` 中的配置读取记录。早期版本的停机时间和报错文字无法证明当时读过哪份文件。
+`--location-mode any` 只覆盖本轮生效的工作地条件。用 `--work-dir` 继续指定既有台账目录，`--profile` 单独选择画像。活动断点可以恢复其绑定的画像，显式指定的文件读不到时命令返回错误。串行和浏览器命令在顶层 `profile_binding` 中给出 `data_dir`、所选文件 `profile_path` 和选择依据 `profile_source`。成功读取时 `profile_loaded` 为真，`profile_sha256` 标识文件原文，`profile_hash` 标识实际使用的规范化配置，`location_mode` 和 `location_mode_source` 给出生效的工作地范围及其来源。遇到启动或恢复问题时，请对照此次返回值和 `run.jsonl` 中的配置读取记录。早期版本的停机时间和报错文字无法证明当时读过哪份文件。
 
 | 文件 | 内容 |
 | --- | --- |
@@ -177,7 +175,7 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 | `page_state.json`、`batch_state.json`、`page_window.json`、`jd_to_read.json` | 关键词、批次、卡片索引及本批队列。 |
 | `surface_cache.json`、`current_jd.json`、`decision.json` | 表层岗位缓存、当前详情与当前判定。 |
 | `job_records.sqlite3` | 岗位与操作编号索引、每次判定、证据和回执。跨会话查重以此为准。 |
-| `run.jsonl`、`rule_audit.jsonl`、`decision_audit.jsonl` | 运行事件、每批筛选分布和逐条证据检查的原始记录。 |
+| `run.jsonl`、`rule_audit.jsonl`、`decision_audit.jsonl` | 运行事件、旧批次规则统计与逐岗决策证据。 |
 | `delivery_unified.json`、`投递汇总.html` | 按岗位 ID 汇总的同源统计、明细和可离线打开的中文网页。 |
 | `stream_progress.json` | 从同一次统计快照导出的兼容视图，成功和失败列表沿用原版的 `delivered`、`failed` 字段。跳过、排除及待确认结果各列一组。 |
 
@@ -187,10 +185,10 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 
 本版的公开功能参考是 [boss-zhipin-assistant 的 20261126-b 发行版](https://github.com/taohuajianxian/boss-zhipin-assistant/releases/tag/20261126-b)。该版本公开的页面指令包是占位文件，云端使用的选择器、脚本和操作时序无法逐项核实。本技能在本地读取 [plan.json](plan.json) 中的网址、选择器和时序，通过 [page-ops.js](page-ops.js) 执行页面动作，按 [rules.json](rules.json) 中的词表和参数筛选岗位。网站改版时可更新这三份文件。[来源与署名](THIRD_PARTY_NOTICES.md)
 
-串行 `read` 返回当前决策规则和证据要求。`sub` 包含 `location`、`function`、`salary` 和 `direction`，每项使用 `verdict` 和连续原文 `evidence`。四项最低规范化引文长度依次为 4、10、5、10 个字符。本轮不限工作地时地点项免引文。默认 `shadow` 记录证据审核意见。可设环境变量 `BOSS_DECISION_GATE=enforce` 强制执行批准项的证据校验。完整 JD 模式始终核实主要职责引文。程序自动登记提示版本、规则版本及决策时间。
+串行 `read` 返回当前决策规则和证据要求。`sub` 包含 `location`、`function`、`salary` 和 `direction`，每项使用 `verdict` 和连续原文 `evidence`。四项最低规范化引文长度依次为 4、10、5、10 个字符。本轮不限工作地时地点项免引文。任何生效分项为 `REJECT` 或 `UNKNOWN` 时，总体审批均不能通过。默认 `shadow` 记录证据审核意见。可设环境变量 `BOSS_DECISION_GATE=enforce` 强制执行批准项的证据校验。每条决策都核实主要职责引文。程序自动登记提示版本、规则版本及决策时间。
 
 薪资筛选取月薪区间的上限。日薪卡片未说明用工性质时，技能读取正文，发送前复核同一岗位的 JD。JD 首行是独立的实习岗位名，或正文明确写有本岗位的实习性质或实习补贴及金额时，按画像中的地点、职责、薪资和方向审核。可在 `black_title` 或 `t_exclude` 中填写要排除的实习职位。明确兼职或读完仍无法确认性质的岗位沿用非月薪排除及兼职审核规则。
 
-普通累计模式中，非即时项的页面回执、沟通按钮变化、确认浮层或当前岗位已完成发送点击均可进入成功统计。最后一种依据仅证明发送动作。点击是否发生也无法判明时，账本将该条列为待核对。本人核实后可用 `--step reconcile --job-id 岗位ID --outcome success --reason "依据"` 更新结果。已明确失败的记录使用 `--outcome failed`。
+所有新发送均须取得当前岗位的独立送达提示、沟通状态变化或本人核实的送达证据。只有点击或普通浮层时，台账保留为待确认。原有历史统计与回执原样保留。
 
 多方向投递默认遵守累计目标。本人允许在达标后给尚未覆盖的同权方向补投时，WorkBuddy 在画像确认步骤传入 `confirm --direction-makeup`。没有匹配岗位的方向由报告列出剩余缺口。

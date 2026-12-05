@@ -154,6 +154,22 @@ class RoundTiers(unittest.TestCase):
         self.assertEqual({"previous"}, self.ledger.confirmed_job_ids())
         self.assertEqual("other", self.s["queue"][0]["jobId"])
 
+    def test_can_retry_an_independent_blocker_without_unlocking_lower_tier(self):
+        self.stage("low", "后序")
+        for key in ("first-unread", "next-unread"):
+            job = {"jobId": key, "source_url": "fixture://recommend", "source_tab_id": 2}
+            self.plan["unread"][key] = tiers.review_source(self.s, job)
+            self.s["jd_reviews"][key] = {"jobId": key, "status": "incomplete", "reason": "missing detail"}
+        self.end()
+        self.search()
+        self.end()
+        self.flow.args = SimpleNamespace(job_id="next-unread")
+        tiers.resume(self.flow)
+        self.assertEqual("next-unread", self.s["queue"][0]["jobId"])
+        self.assertEqual("review", self.s["jd_batch_stage"])
+        self.assertIn("first-unread", self.plan["unread"])
+        self.assertEqual("ready", self.plan["candidates"]["low"]["status"])
+
     def test_nonqualifying_historical_job_cannot_block_a_tier(self):
         # Even an agent's tentative approval must pass the usual post-JD hard gates.
         job = {"jobId": "history", "source_tab_id": 1, "source_url": "fixture://original"}

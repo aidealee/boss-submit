@@ -125,8 +125,4 @@ def configure_round(args):
         goal = getattr(args, "additional", None)
         if type(goal) is not int or goal <= 0:
             raise ValueError("跨页分档执行需要 --additional 指定本轮新增确认送达目标。")
-    if plan.get("cross_page_priority") or plan.get("immediate_categories"):
-        if getattr(args, "screening_mode", None) == "card_first":
-            raise ValueError("跨页分档或即时投递需要逐个读取完整 JD，请使用 full_jd_first。")
-        args.screening_mode = "full_jd_first"
     return plan

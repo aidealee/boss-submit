@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from browser import Browser, BrowserError
 from ledger import Ledger
-from scripts import env_check, job_filter, keyword_evolver, recommend_loader, standalone
+from scripts import env_check, keyword_evolver, recommend_loader, standalone
 from storage import (clear_location_stop, is_location_stop, load_run_profile, profile_source,
                      read_json, work_dir, write_json)
 
@@ -204,16 +204,29 @@ class ConfigPaths(unittest.TestCase):
         driver.collect.assert_not_called()
         self.assertFalse(self.marker.exists())
 
-    def test_filter_array_and_keyword_evaluation_both_use_run_profile(self):
-        with cwd(self.batch.parent), patch.object(sys, "argv", ["filter", "--json", "[]"]), \
-                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as audit:
-            job_filter.main()
-        self.assertEqual([], json.loads(output.getvalue()))
-        self.assertEqual(str(self.batch), json.loads(audit.getvalue())["profile_binding"]["profile_path"])
+    def test_keyword_evaluation_uses_run_profile(self):
         with cwd(self.batch.parent):
             args = SimpleNamespace(profile=None, action="evaluate")
             keyword_evolver.run(args, self.root)
         self.assertEqual("any", args.profile_binding["location_mode"])
+
+    def test_recommend_loader_resumes_partial_batch_without_truncating_windows(self):
+        driver = Mock(tab_id=7, borrowed_tab=None, expected_url="https://www.zhipin.com/web/geek/job-recommend",
+                      session="fixture-collection")
+        driver.open.return_value = driver.resume.return_value = {"user": "fixture"}
+        def window(*keys, exhausted=False):
+            jobs = [{"jobId": key} for key in keys]
+            return {"new_jobs": jobs, "jobs": jobs, "state": {"exhausted": exhausted}}
+        args = SimpleNamespace(profile=self.batch, batch_size=3, city=None, reset=False, daemon_url=None)
+        with patch.object(standalone, "Browser", return_value=driver), patch.object(standalone, "Ledger"):
+            driver.collect.side_effect = [window("a", "b"), KeyboardInterrupt]
+            with self.assertRaises(KeyboardInterrupt):
+                recommend_loader.collect(args, self.root)
+            partial = read_json(self.root / "recommend_progress.json")
+            self.assertEqual((0, 2), (partial["batch"]["batch_num"], partial["batch"]["open_batch_count"]))
+            driver.collect.side_effect = [window("c", "d"), window(exhausted=True)]
+            result = recommend_loader.collect(args, self.root)
+            self.assertEqual((1, 4), (result["batch_num"], result["total_extracted"]))
 
     def test_keyword_navigation_ignores_stale_cli_city_for_any_location_and_keeps_account_stop(self):
         write_json(self.marker, {"code":"account_mismatch", "detail":"账号不符"})

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from browser import BrowserError
 from ledger import Ledger
@@ -75,6 +75,8 @@ class OfflineDriver:
         return self.restore_filters(profile, keyword, page_filters or [], source_url=base)
 
     def restore_filters(self, profile, keyword, page_filters, *, source_url):
+        if self.tab_id not in self.site.tabs:
+            raise BrowserError("stale_page", "Original fixture tab disappeared")
         page = self.site.tabs[self.tab_id]
         if page["keyword"] != (keyword or ""):
             raise BrowserError("wrong_landing", "Synthetic keyword changed")
@@ -87,6 +89,23 @@ class OfflineDriver:
         page.update(url=final_url, target_url=final_url, applied_filters=page_filters)
         self.expected_url = final_url
         return dict(page)
+
+    def recover_list_tab(self, old, url, **options):
+        assert old not in self.site.tabs
+        self.tab_id = self.created_tab_id = max([old, *self.site.tabs]) + 1
+        self.borrowed_tab = None
+        keyword = parse_qs(urlsplit(url).query).get("query", [""])[0]
+        self.site.tabs[self.tab_id] = dict(tabId=self.tab_id, keyword=keyword, url=url, target_url=url,
+                                           user="fixture-user", applied_filters=[])
+        self.site.events.append(("reopen", old, self.tab_id))
+
+    def _filter_checkpoint(self, base, filters):
+        self.on_filter_pending(dict(tabId=self.tab_id, base_url=base, applied_filters=filters, created=True))
+
+    def _owned_tab(self):
+        if self.tab_id not in self.site.tabs:
+            raise BrowserError("stale_page", "Fixture tab is gone")
+        return self.site.tabs[self.tab_id]
 
     def return_to_source(self, profile, keyword, source_url, tab_id, *, page_filters, known_url=None):
         self.tab_id = tab_id
@@ -102,9 +121,9 @@ class OfflineDriver:
             raise BrowserError("wrong_landing", "Original fixture list is not visible")
         return dict(page)
 
-    def collect(self, seen, batch, *, full_jd_first=False, loaded_only=False):
+    def collect(self, seen, batch, *, loaded_only=False):
         page = self.resume()
-        self.site.events.append(("collect", page["keyword"], full_jd_first))
+        self.site.events.append(("collect", page["keyword"], loaded_only))
         rows = [{"jobId": key, "title": "Fixture vacancy " + key, "company": "Fixture organization",
                  "source_url": page["url"], "source_tab_id": self.tab_id, "source_position": 0}
                 for key in self.site.pages[page["keyword"]] if key not in seen]
@@ -172,6 +191,14 @@ class RoundWorkflow(unittest.TestCase):
                   "--round-plan", str(self.criteria))
         self.criteria.unlink()  # Later CLI invocations must use the stored round snapshot.
         self.assertEqual(self.site.url(None, self.filters["recommend"]), self.state["target_page"]["url"])
+
+    def test_fixed_search_only_confirms_profile_on_first_source(self):
+        self.plan["cross_page_priority"]["include_recommendation"] = False
+        write_json(self.criteria, self.plan)
+        result = self.step("init", "--additional", "1", "--round-plan", str(self.criteria))
+        self.assertEqual("confirm", result["next"])
+        self.assertEqual(QUERY, self.state["target_page"]["keyword"])
+        self.assertEqual([], self.contacts())
 
     def review_card(self, key):
         result = self.step("read")
@@ -337,6 +364,55 @@ class RoundWorkflow(unittest.TestCase):
         self.assertEqual("tier_discovery", self.state["phase"])
         self.assertEqual([], self.contacts())
 
+    def test_resume_reopens_pending_filter_without_losing_the_search_plan(self):
+        self.site.manual_filter.add(QUERY)
+        self.start_discovery([QUERY], recommend=False)
+        old = self.state["pending_page"]["filter_page"]["tabId"]
+        del self.site.tabs[old]
+        self.site.manual_filter.clear()
+        self.step("resume")
+        new = self.state["tab_id"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(QUERY, self.state["target_page"]["keyword"])
+        self.assertEqual(self.filters["search"], self.state["target_page"]["applied_filters"])
+        self.assertIn(("reopen", old, new), self.site.events)
+        self.step("next-batch")
+        self.step("build-queue")
+        self.assertIn(DUTIES, self.step("read")["job"]["jd_text"])
+        self.assertEqual([], self.contacts())
+
+    def test_resume_reopens_bound_source_and_rereads_instead_of_using_stale_approval(self):
+        self.start()
+        self.step("next-batch")
+        self.step("build-queue")
+        self.review_card("early-card")
+        self.step("read")
+        path = self.root / "second.json"
+        write_json(path, self.approval("spare-card"))
+        self.step("write-decision", "--decision-file", str(path))
+        self.assertEqual("decide", self.state["phase"])
+        old = self.state["tab_id"]
+        del self.site.tabs[old]
+        self.assertEqual("stale_page", self.step("decide")["code"])
+        self.site.manual_filter.add("")
+        self.assertEqual("page_filter_unverified", self.step("resume")["code"])
+        self.assertEqual(old, self.state["tab_id"])
+        self.assertIn(str(old), self.state["reopening_sources"])
+        self.site.manual_filter.clear()
+        self.assertEqual("read --index 2", self.step("resume")["next"])
+        state = self.state
+        new = state["tab_id"]
+        self.assertNotEqual(old, new)
+        self.assertEqual("queue", state["phase"])
+        self.assertIsNone(state["decision"])
+        self.assertIsNone(state["current_jd"])
+        candidate = state["cross_page"]["candidates"]["early-card"]
+        for row in (state["queue"][1], candidate, candidate["jd"], candidate["job"]):
+            self.assertEqual((old, new), (row["original_source_tab_id"], row["source_tab_id"]))
+        self.assertEqual("spare-card", self.step("read")["job"]["jobId"])
+        self.assertEqual([("reopen", old, new)], [event for event in self.site.events if event[0] == "reopen"])
+        self.assertEqual([], self.contacts())
+
     def test_search_only_can_extend_discovery_and_cannot_seal_a_blocked_filter(self):
         self.site.manual_filter.add(QUERY)
         self.start_discovery([QUERY], recommend=False)
@@ -402,13 +478,13 @@ class RoundWorkflow(unittest.TestCase):
         self.assertEqual(0, self.step("status")["remaining"])
         self.assertEqual(len(self.contacts()), Ledger(self.root).confirmed_round_success(self.state["round_id"]))
 
-    def test_page_filters_alone_keep_card_first_and_use_the_normal_keyword_steps(self):
+    def test_page_filters_alone_keep_full_review_and_normal_keyword_steps(self):
         write_json(self.criteria, {"page_filters": self.filters})
         self.site.pages[""] = []
         self.step("init", "--round-plan", str(self.criteria))
         self.criteria.unlink()
         state = self.state
-        self.assertEqual("card_first", state["screening_mode"])
+        self.assertEqual("full_jd_first", state["screening_mode"])
         self.assertFalse(state.get("round_id"))
         self.assertFalse(state.get("cross_page"))
         self.assertEqual(self.site.url(None, self.filters["recommend"]), state["target_page"]["url"])

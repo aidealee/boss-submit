@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.8.0** 是在 WorkBuddy 或 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
+**boss-submit 1.9.0** 是在 WorkBuddy 或 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
 
 ## 安装与首次使用
 
@@ -25,8 +25,7 @@
 
 | 本轮要求 | 实际流程 |
 | --- | --- |
-| 按画像初筛 | 默认先筛卡片，在同一岗位详情上核实职责、地点、薪资和方向，记录决定与依据。 |
-| 先读完整 JD | 阅读当前批次已加载的不同岗位，按主要职责判断。整批核查后按优先级处理。 |
+| 默认逐岗读完整 JD | 阅读当前批次已加载的不同岗位，按主要职责判断。整批核查后按优先级处理。 |
 | 跨页先搜最高档 | 从本轮高优先级词搜索起步，根据实际 JD 调整未开词，可补查推荐页。各来源结束后统一排序，先处理最高档。 |
 | 本轮指定类别立即投递 | 执行 AI 按本人指定的条件核查完整 JD，匹配项复核身份、证据和历史后先行联系，并核验回执。其他岗位照常排序。 |
 
@@ -43,6 +42,6 @@
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | 本地选择器、页面操作和 Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | 筛选、薪资解析和决策取证 |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | 调度、去重、回执和报告 |
-| [独立工具](INSTALL.md#独立工具) | 按 ID 读岗、离线初筛、缓存、历史导入和已审批批处理 |
+| [独立工具](INSTALL.md#独立工具) | 按 ID 读岗、缓存、历史导入和统计 |
 
 本项目独立实现采用 [MIT 许可证](LICENSE)。相关项目署名见 [第三方声明](THIRD_PARTY_NOTICES.md)。欢迎提交 [Pull Request](https://github.com/aidealee/boss-submit/pulls)。

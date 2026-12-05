@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,8 +46,8 @@ class BoundList:
     def _page_key(url):
         return url
 
-    def collect(self, seen_ids, batch, *, full_jd_first, loaded_only=False):
-        if not (full_jd_first and loaded_only):
+    def collect(self, seen_ids, batch, *, loaded_only=False):
+        if not loaded_only:
             raise AssertionError("额度已满时只能复核当前已加载窗口")
         return {"jobs": [], "new_jobs": [], "unidentified": [], "state": dict(batch)}
 
@@ -69,7 +70,7 @@ class FullJDRestore(unittest.TestCase):
         browser = patch("workflow.Browser", BoundList)
         browser.start()
         self.addCleanup(browser.stop)
-        flow = self.flow("init", "--additional", "1", "--screening-mode", "full_jd_first")
+        flow = self.flow("init", "--additional", "1")
         flow.run()
         queue = [{"jobId": key, "title": "示例岗位", "company": "示例公司", "source_url": BoundList.url}
                  for key in ("reviewed", "pending")]
@@ -89,6 +90,30 @@ class FullJDRestore(unittest.TestCase):
         flow.ledger.record(self.batch["session_id"], {"jobId": "receipt-fixture"}, "success",
                            round_id=self.batch["round_id"], receipt={"evidence_kind": "delivery_notice"})
         self.assertEqual(0, flow.target_progress()["remaining"])
+
+    def test_closed_list_without_round_plan_restores_the_cursor_and_invalidates_open_decision(self):
+        flow = self.flow("resume")
+        old = flow.s["tab_id"]
+        for item in flow.s["queue"]:
+            item["source_tab_id"] = old
+        flow.s.update(phase="decide", decision={"jobId":"pending"}, current_jd=flow.s["queue"][1])
+        flow.halt("stale_page", "Original fixture tab disappeared")
+        original = BoundList.resume
+        def resume(driver):
+            if driver.tab_id == old:
+                raise BrowserError("stale_page", "Fixture tab disappeared")
+            return original(driver)
+        def recover(driver, tid, url):
+            self.assertEqual((old, BoundList.url), (tid, url))
+            driver.tab_id, driver.expected_url = old + 1, url
+        with patch.object(BoundList, "resume", resume), patch.object(BoundList, "recover_list_tab", recover, create=True), \
+                patch.object(BoundList, "_verified_page", lambda driver, **kwargs: resume(driver), create=True):
+            result = self.flow("resume").run()
+            self.assertEqual("read --index 2", result["next"])
+            state = Checkpoint(self.root).state
+            self.assertIsNone(state["decision"])
+            self.assertEqual((old, old + 1), (state["queue"][1]["original_source_tab_id"], state["queue"][1]["source_tab_id"]))
+            self.assertEqual("pending", self.flow("read").run()["job"]["jobId"])
 
     def test_ack_requires_original_verified_account_and_source_then_restores_queue(self):
         marker = {"at": now().isoformat(), "code": "risk_control", "detail": "平台提示"}
@@ -126,12 +151,24 @@ class FullJDRestore(unittest.TestCase):
             self.flow("next-batch").run()
             collect.assert_called_once()
             self.assertEqual({"reviewed", "pending"}, collect.call_args.args[1])
-            self.assertEqual({"full_jd_first": True, "loaded_only": True}, collect.call_args.kwargs)
+            self.assertEqual({"loaded_only": True}, collect.call_args.kwargs)
         state = Checkpoint(self.root).state
         self.assertEqual(pending["total_scrolls_all"], state["total_scrolls_all"])
         self.assertEqual(("delivery", [1]), (state["jd_batch_stage"], state["jd_delivery_order"]))
         self.assertEqual("target_reached", self.flow("read").run()["code"])
         self.assertFalse(Checkpoint(self.root).state["inflight"])
+
+    def test_new_day_rechecks_source_without_losing_the_review_queue(self):
+        original = self.batch
+        flow = self.flow("read")
+        flow.s["date"] = (now().date() - timedelta(days=1)).isoformat()
+        flow.save()
+        self.assertEqual("day_changed", flow.run()["code"])
+        restored = self.flow("resume")
+        self.assertEqual("read --index 2", restored.run()["next"])
+        for key in ("queue", "session_id", "round_id", "seen_ids", "jd_batch_reviews"):
+            self.assertEqual(original[key], restored.s[key])
+        self.assertEqual(now().date().isoformat(), restored.s["date"])
 
     def test_daily_limit_always_blocks_review_and_cannot_be_acknowledged(self):
         self.record_confirmed()

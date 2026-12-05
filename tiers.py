@@ -91,11 +91,6 @@ def seal_discovery(flow):
     advance(flow)
 
 
-def next_keyword(state):
-    plan = state["cross_page"]
-    return next((kw for kw in plan["keywords"] if kw not in plan["finished_pages"]), None)
-
-
 def validate_decision(state, decision):
     if enabled(state) and decision.get("decision") == "APPROVE":
         if decision.get("tier") not in state["cross_page"]["tiers"]:
@@ -247,6 +242,12 @@ def advance(flow):
     state.update(phase="tier_done", jd_batch_stage="done", next_index=0, current_index=0, decision=None, current_jd=None)
 
 
+def retryable_reviews(state):
+    plan = state["cross_page"]
+    return [item for item in plan["blockers"] if item.get("jobId") and
+            (item["kind"] in {"identity_conflict", "incomplete"} or item["jobId"] in plan["unread"])]
+
+
 def resume(flow):
     """Retry an incomplete read or refresh actual receipts; never waive a coverage or receipt hold."""
     state = flow.s
@@ -261,7 +262,13 @@ def resume(flow):
     advance(flow)
     if state["phase"] != "tier_hold":
         return
-    for blocker in plan["blockers"]:
+    blockers = retryable_reviews(state)
+    job_id = getattr(getattr(flow, "args", None), "job_id", None)
+    if job_id:
+        blockers = [item for item in blockers if item["jobId"] == job_id]
+        if not blockers:
+            raise ValueError("指定岗位不在当前可重核的受阻清单中。")
+    for blocker in blockers:
         key = blocker.get("jobId")
         source = plan["unread"].get(key)
         if blocker["kind"] == "identity_conflict":
@@ -269,19 +276,21 @@ def resume(flow):
             original = sources[0]
             evidence = []
             for source in sources:
-                expected_job = dict(source["job"], title=original["job"].get("title"), company=original["job"].get("company"))
                 try:
                     flow.restore_candidate_source(source)
+                    expected_job = dict(source["job"], title=original["job"].get("title"), company=original["job"].get("company"))
                     jd = flow.browser().read_complete(expected_job)
                 except BrowserError as exc:
                     if exc.code not in {"incomplete_jd", "job_identity_unverified", "stale_job"}:
                         raise
                     blocker["reason"] = str(exc)
-                    return
+                    break
                 evidence.append((jd["jobId"], jd["account_name"], jd["jd_text"], jd.get("salary_decrypted") or jd.get("salary")))
+            if len(evidence) != len(sources):
+                continue
             if len(set(evidence)) != 1:
                 blocker["reason"] = "各来源重新读取的岗位、账号、JD 或薪资仍不一致。"
-                return
+                continue
             del plan["conflicts"][key]
             plan["candidates"].pop(key, None)
             source = original

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from browser import Browser, BrowserError
 from ledger import Ledger
-from scripts import deliver_engine, jd_reader
+from scripts import jd_reader
 from storage import write_json
 
 
@@ -55,13 +55,14 @@ class TabFixture(Browser):
 
 
 class SourceTabTests(unittest.TestCase):
-    def test_legacy_approval_selects_unique_source_even_when_other_tab_is_active(self):
+    def test_full_read_selects_unique_source_even_when_other_tab_is_active(self):
         browser = TabFixture()
         page = browser.attach_source(FIRST + "&ka=tracking")
         self.assertEqual(11, page["tabId"])
         self.assertEqual(FIRST, browser.expected_url)
         card = browser.align_card({"jobId":"one", "source_url":FIRST})
-        jd = browser.read(card)
+        browser.expected_user = page["user"]
+        jd = browser.read_complete(dict(card, source_tab_id=page["tabId"], source_url=FIRST))
         self.assertEqual((11, FIRST), (jd["source_tab_id"], jd["source_url"]))
 
     def test_identical_lists_require_original_tab_or_stop(self):
@@ -155,36 +156,6 @@ class SourceTabTests(unittest.TestCase):
                     browser.attach_source(FIRST, 11)
                 self.assertEqual(code, caught.exception.code)
                 self.assertEqual([], browser.bound)
-
-    def test_batch_reuses_one_source_and_switches_for_the_next_approval(self):
-        browser = TabFixture()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            profile = root / "user_profile.json"
-            jobs = root / "approvals.json"
-            write_json(profile, {"location_mode":"any","daily_target":10})
-            approvals = []
-            for key, url, tid in (("one", FIRST, 11), ("gone", FIRST, 11), ("three", SECOND, 22)):
-                approvals.append({"jobId":key, "decision":"APPROVE", "title":key, "company":"Fixture Lab",
-                                  "source_url":url, "jd":{"source_url":url,"source_tab_id":tid,
-                                                         "account_name":"fixture","jobId":key}})
-            write_json(jobs, approvals)
-            args = SimpleNamespace(jobs_file=jobs, profile=profile, max=0, ack_risk=False, progress=None, daemon_url=None)
-            with patch.object(deliver_engine.cli, "Browser", return_value=browser), \
-                    patch.object(deliver_engine.cli, "page", wraps=deliver_engine.cli.page) as page:
-                result = deliver_engine.run_batch(args, root)
-            self.assertTrue(result["ok"], result)
-            selections = [(c.kwargs["source_url"], c.kwargs["source_tab_id"], c.kwargs["expected_user"])
-                          for c in page.call_args_list]
-            self.assertEqual([(FIRST, 11, "fixture"), (SECOND, 22, "fixture")], selections)
-            self.assertEqual(3, result["skip"])
-            ledger = Ledger(root, readonly=True)
-            self.assertTrue(ledger.seen("one"))
-            self.assertTrue(ledger.seen("three"))
-            self.assertFalse(ledger.seen("gone"))
-            self.assertEqual([11, 22], [tid for tid, op in browser.observations if op == "inspect_delivery"])
-
 
 if __name__ == "__main__":
     unittest.main()

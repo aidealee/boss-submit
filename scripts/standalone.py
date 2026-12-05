@@ -89,7 +89,7 @@ def profile(args, root):
     return args.effective_profile
 
 
-def check_stop(root, *, acknowledge=False):
+def check_stop(root):
     state = Checkpoint(root).state
     if state.get("inflight"):
         raise PriorStop("interrupted_delivery","串行任务有待核对的沟通，请先执行 reconcile")
@@ -104,13 +104,10 @@ def check_stop(root, *, acknowledge=False):
         code = held.get("code") or "manual_stop"
         if is_location_stop(code, held.get("detail")):
             return held
-        hard_today = code=="daily_limit" and str(held.get("at",""))[:10] == now().date().isoformat()
-        if hard_today or not acknowledge:
-            raise PriorStop(code,held.get("detail") or "请人工处理已登记的平台提示")
-        marker.unlink()
+        raise PriorStop(code,held.get("detail") or "请人工处理已登记的平台提示")
 
 
-def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expected_user=None, require_source=False):
+def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expected_user=None):
     """Honor the live serial tab binding; standalone tools can also borrow an explicit list."""
     data = Checkpoint(root).state
     p = profile(args, root)
@@ -138,20 +135,15 @@ def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expec
         except BrowserError as exc:
             if not repair or exc.code!="stale_page":
                 raise
-            # Recreate only a positively missing owned tab and retain serial queue and JD.
-            driver.tab_id = None
-            section = data.get("page",{})
-            keyword = section.get("current_keyword") if section.get("page_type")=="search" else None
-            expected = driver.expected_url
-            current = driver.open(p,keyword)
-            if expected and current["target_url"]!=expected:
-                raise BrowserError("wrong_landing","修复后的职位入口与原断点不同")
-            flow.set_tab(current)
-            flow.save()
+            target = data.get("target_page")
+            if not target or data.get("pending_page"):
+                raise BrowserError("stale_page", "待绑定或旧格式来源需通过串行 resume 恢复") from exc
+            keyword = target.get("keyword", data.get("page", {}).get("current_keyword")) or None
+            current = flow.recover_bound_source(target, keyword, target.get("applied_filters") or flow.page_filters(keyword))
     else:
         driver = Browser(session="boss-submit-tools", daemon_url=args.daemon_url)
         driver.expected_user = saved_user or expected_user or ""
-        if require_source or source_url or source_tab_id is not None:
+        if source_url or source_tab_id is not None:
             current = driver.attach_source(source_url, source_tab_id)
         else:
             try:

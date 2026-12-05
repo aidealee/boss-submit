@@ -121,6 +121,66 @@ class CitySearchTab(FilterTabs):
 
 
 class FilteredPages(unittest.TestCase):
+    def test_detached_pending_tab_is_reattached_and_still_requires_its_actual_filter(self):
+        required = [dict(CHOICE, query_key="option")]
+        for selected in [True, False]:
+            with self.subTest(selected=selected):
+                driver = CitySearchTab()
+                driver.tabs[10].update(url=driver.filtered_url, selected=selected)
+                marker = dict(tabId=10, base_url=SEARCH, account_name="fixture", applied_filters=required)
+                attached = []
+                execute = driver._command
+                def command(name, *args, **kwargs):
+                    if name == "list_tabs" and not attached:
+                        return {"tabs": []}
+                    if name == "navigate":
+                        self.fail("Recovery navigated a surviving tab")
+                    if name == "attach_tab":
+                        attached.append(args[0]["tabId"])
+                    return execute(name, *args, **kwargs)
+                driver._command = command
+                driver.recover_list_tab(10, SEARCH, pending_filters=required, keyword="keywordA")
+                driver.pending_filter_page = marker
+                if selected:
+                    self.assertEqual(10, driver.restore_filters(PROFILE, "keywordA", required, source_url=SEARCH)["tabId"])
+                    self.assertNotIn("filter_choose", driver.trace)
+                else:
+                    with self.assertRaises(BrowserError) as caught:
+                        driver.restore_filters(PROFILE, "keywordA", required, source_url=SEARCH)
+                    self.assertEqual("wrong_landing", caught.exception.code)
+                self.assertEqual([10], attached)
+
+    def test_recovery_creates_a_new_list_only_after_both_inventories_prove_absence(self):
+        driver = FilterTabs()
+        driver.tabs[10]["active"] = True
+        driver.recover_list_tab(70, SEARCH)
+        self.assertEqual(11, driver.tab_id)
+        self.assertEqual(SEARCH, driver.tabs[11]["url"])
+        self.assertEqual(RECOMMEND, driver.tabs[10]["url"])
+        driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
+        jd = driver.read_complete(dict(driver.surface()[0], source_tab_id=driver.tab_id))
+        self.assertEqual(("row", 11), (jd["jobId"], jd["source_tab_id"]))
+        for gate in ("risk_control", "account_mismatch", "wrong_landing", "bridge_error"):
+            with self.subTest(gate=gate):
+                driver = FilterTabs()
+                driver.tabs[10]["active"] = True
+                fn = driver._command
+                def command(name, *args, **kwargs):
+                    if gate == "wrong_landing" and name == "list_browser_tabs":
+                        return {"tabs": [*driver.tabs.values(), dict(tabId=70, url="https://example.org/")]}
+                    if gate == "bridge_error" and name == "list_browser_tabs":
+                        return {}
+                    return fn(name, *args, **kwargs)
+                driver._command = command
+                if gate == "risk_control":
+                    driver.risk = gate
+                elif gate == "account_mismatch":
+                    driver.user = "other"
+                with self.assertRaises(BrowserError) as error:
+                    driver.recover_list_tab(70, SEARCH)
+                self.assertEqual(gate, error.exception.code)
+                self.assertEqual([10], list(driver.tabs))
+
     def test_search_facet_pins_the_existing_ui_city_then_revisits_exact_source(self):
         driver = CitySearchTab()
         page = driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
@@ -133,27 +193,33 @@ class FilteredPages(unittest.TestCase):
             driver.return_to_source(PROFILE, "keywordA", page["target_url"], 10, page["applied_filters"])
         self.assertEqual("wrong_landing", err.exception.code)
 
-    def test_pending_search_resume_requires_the_same_confirmed_click(self):
+    def test_pending_search_accepts_live_selection_only_on_registered_tab_and_account(self):
         original = CitySearchTab()
         marks = []
         original.on_filter_pending = marks.append
         original.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
         confirmed = next(mark for mark in marks if mark.get("city_transition", {}).get("acted"))
-        for change in ["none", "not_acted", "wrong_tab", "wrong_account"]:
+        for change in ["none", "not_acted", "no_click_receipt", "wrong_tab", "wrong_account", "changed_context"]:
             with self.subTest(change=change):
                 driver = CitySearchTab()
                 driver.tabs[10].update(url=driver.filtered_url, selected=True)
                 marker = json.loads(json.dumps(confirmed))
                 if change == "not_acted":
                     marker["city_transition"]["acted"] = False
+                elif change == "no_click_receipt":
+                    del marker["city_transition"]
+                elif change == "changed_context":
+                    marker["city_transition"]["context"]["city_name"] = "Different"
                 elif change == "wrong_tab":
                     marker["tabId"] += 1
                 elif change == "wrong_account":
                     marker["account_name"] = "different"
                 driver.pending_filter_page = marker
-                if change == "none":
+                if change in {"none", "not_acted", "no_click_receipt"}:
                     page = driver.restore_filters(PROFILE, "keywordA", marker["applied_filters"], source_url=SEARCH)
                     self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+                    jd = driver.read_complete(dict(driver.surface()[0], source_tab_id=10))
+                    self.assertEqual("row", jd["jobId"])
                 else:
                     with self.assertRaises(BrowserError) as err:
                         driver.restore_filters(PROFILE, "keywordA", marker["applied_filters"], source_url=SEARCH)
@@ -289,12 +355,12 @@ class FilteredPages(unittest.TestCase):
                                ({"jobs":[card("sample")],"end":"fixture","list_end_verified":True},True),
                                ({"jobs":[],"empty":True,"list_empty_verified":True},True)]:
             tab = ReviewTab([listed])
-            result = tab.collect([],{},full_jd_first=True)
+            result = tab.collect([],{})
             self.assertEqual(scoped,result["state"]["exhaust_verified"])
-            final = tab.collect([],result["state"],full_jd_first=True,loaded_only=True)
+            final = tab.collect([],result["state"],loaded_only=True)
             self.assertEqual(scoped,final["state"]["exhaust_verified"])
         tab = ReviewTab([{"jobs":[card("sample")]}])
-        result = tab.collect([],{"total_scrolls":tab.timing["max_total_scrolls"]},full_jd_first=True)
+        result = tab.collect([],{"total_scrolls":tab.timing["max_total_scrolls"]})
         self.assertTrue(result["state"]["exhausted"])
         self.assertFalse(result["state"]["exhaust_verified"])
 
@@ -470,8 +536,8 @@ const footer=node(plan.words.end[0]), region=node();
 region.contains=el=>el===footer;
 doc.nodes.set(s.list_container,[region]); doc.nodes.set(s.list_status,[footer]);
 footer.closest=sel=>sel===s.panels?region:null;
-const detailMention=op('cards',{fullJdFirst:true});
-footer.closest=()=>null; const realEnd=op('cards',{fullJdFirst:true});
+const detailMention=op('cards',{});
+footer.closest=()=>null; const realEnd=op('cards',{});
 console.log(JSON.stringify([before.states[0].state,clicked.acted,after.states[0].state,lost.error,ambiguous.states[0].state,
   manual.states[0].key,overselected.states[0].state,detailMention.list_end_verified,realEnd.list_end_verified]));
 """
