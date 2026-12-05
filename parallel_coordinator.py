@@ -4,7 +4,7 @@ from contextvars import copy_context
 from copy import deepcopy
 from threading import Event
 
-from browser import BrowserError
+from browser import BrowserError, same_reviewed_job
 import full_jd
 import parallel_lanes
 import tiers
@@ -103,8 +103,9 @@ def _sources(state):
 def _work(state):
     lanes = state["parallel"]["lanes"]
     # Continue bound sources before opening another, keeping the live readers bounded by N.
-    return ([k for k in _sources(state) if k in lanes and lanes[k]["status"] == "active"]
-            + [k for k in _sources(state) if k not in lanes])
+    sources = _sources(state)
+    return ([k for k in sources if k in lanes and lanes[k]["status"] == "active"]
+            + [k for k in sources if k not in lanes])
 
 
 def _select(flow, lane):
@@ -213,13 +214,34 @@ def _merge(flow, lane, event):
     source = tiers.review_source(s, job)
     prior = (pool["pending_reviews"].get(key) or s.get("jd_reviews", {}).get(key)
              or s.get("card_exclusions", {}).get(key))
+    origin = (prior or {}).get("review_source")
+    # An ambiguous live ID on either page must also block an approval from
+    # the other page, regardless of the order in which readers finish.
+    unresolved_id = (kind == "incomplete" and event.get("code") == "job_identity_unverified"
+                     or prior and prior.get("code") == "job_identity_unverified")
+    earlier_jd = (pool["pending_reviews"].get(key) or plan["candidates"].get(key) or {}).get("jd")
+    changed_details = kind == "jd" and earlier_jd and not same_reviewed_job(earlier_jd, event["jd"])
+    if (unresolved_id or changed_details) and origin and origin["source_url"] != source["source_url"]:
+        sightings = plan["conflicts"].setdefault(key, [origin])
+        if all(item["source_url"] != source["source_url"] for item in sightings):
+            sightings.append(source)
     if tiers.conflicting_card(s, prior, job):
         pool["pending_reviews"].pop(key, None)
-        full_jd.record(flow, key, job, "incomplete", "不同来源的相同 ID 对应冲突的岗位名称或雇主。",
+        full_jd.record(flow, key, job, "incomplete", "不同来源的同一岗位 ID 存在身份疑点或审核信息冲突。",
                        code="job_identity_unverified")
         s["jd_reviews"][key]["review_source"] = plan["conflicts"][key][0]
         return
-    if prior and (key in pool["pending_reviews"] or prior.get("status") in {"approved", "rejected", "duplicate"}):
+    if kind == "review_reused":
+        if not parallel_lanes.reviewed_card(prior, job):
+            lane.setdefault("pending", []).insert(0, job)
+            lane.setdefault("force_full_ids", []).append(key)
+        return
+    if kind == "incomplete" and event.get("code") == "job_identity_unverified":
+        pool["pending_reviews"].pop(key, None)
+        candidate = plan["candidates"].get(key)
+        if candidate and candidate["status"] == "ready":
+            candidate.update(status="incomplete", reason=event["detail"])
+    elif prior and (key in pool["pending_reviews"] or prior.get("status") in {"approved", "rejected", "duplicate"}):
         return
     if kind == "card_excluded":
         if key in plan["unread"]:
@@ -441,12 +463,13 @@ def discover(flow):
     failure = None
     if ready:
         finish_cleanup(flow, retired_only=True)
+        reviews = dict(s.get("jd_reviews", {}))
         with ThreadPoolExecutor(max_workers=len(ready)) as workers:
             futures = {}
             for kw in ready:
                 cursor = deepcopy(lanes[kw])
                 future = workers.submit(copy_context().run, parallel_lanes.advance_lane, cursor,
-                                        **_params(flow, cursor), stop_event=stop)
+                                        **_params(flow, cursor), stop_event=stop, reviews=reviews)
                 futures[future] = kw, cursor
             for future in as_completed(futures):
                 kw, cursor = futures[future]

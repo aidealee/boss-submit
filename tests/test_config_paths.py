@@ -188,12 +188,32 @@ class ConfigPaths(unittest.TestCase):
         with self.assertRaises(BrowserError):
             standalone.check_stop(self.root)
 
+    def test_standalone_reader_requires_the_active_task_page_filters(self):
+        from storage import Checkpoint
+        from workflow import Workflow
+
+        binding, _ = self.load(self.batch)
+        target = {"url": "https://www.zhipin.com/web/geek/job-recommend", "tab_id": 17,
+                  "applied_filters": [{"group": "Group", "value": "Option"}]}
+        write_json(Checkpoint(self.root).path,
+                   dict(phase="read", tab_id=17, browser_kind="chrome", profile_hash=binding["profile_hash"],
+                        target_page=target, account_name="fixture"))
+        args = SimpleNamespace(profile=self.batch, step="status", daemon_url=None)
+        driver = Mock()
+        driver.restore_filters.side_effect = BrowserError("page_filter_unverified", "unverified control")
+        with patch.object(Workflow, "browser", return_value=driver):
+            with self.assertRaises(BrowserError) as error:
+                standalone.page(args, self.root)
+        self.assertEqual("page_filter_unverified", error.exception.code)
+        driver.restore_filters.assert_called_once()
+        driver.resume.assert_not_called()
+
     def test_exhausted_collector_with_legacy_city_stop_checks_the_bound_account_before_returning(self):
         write_json(self.marker, self.city_stop)
         binding, _ = self.load(self.batch)
         write_json(self.root / "recommend_progress.json",
                    dict(city_code="", tab_id=5, session="boss-submit-test", target_url="fixture", borrowed=True,
-                        seen_ids=[], batch={"exhausted":True}, account_name="kept", profile_binding=binding))
+                        seen_ids=[], batch={"exhausted":True, "exhaust_verified":True}, account_name="kept", profile_binding=binding))
         driver = Mock(tab_id=5, borrowed_tab=None, expected_url="fixture")
         args = SimpleNamespace(profile=self.batch, batch_size=None, city="101010100", reset=False, daemon_url=None)
         with patch.object(standalone, "Browser", return_value=driver), patch.object(standalone, "Ledger"):
@@ -227,6 +247,25 @@ class ConfigPaths(unittest.TestCase):
             driver.collect.side_effect = [window("c", "d"), window(exhausted=True)]
             result = recommend_loader.collect(args, self.root)
             self.assertEqual((1, 4), (result["batch_num"], result["total_extracted"]))
+
+    def test_auxiliary_recommendation_can_resume_after_unverified_page_end(self):
+        driver = Mock(tab_id=7, expected_url="https://www.zhipin.com/web/geek/job-recommend",
+                      session="fixture-collection", timing={"batch_size": 3})
+        driver.open.return_value = driver.resume.return_value = {"user": "fixture"}
+
+        def window(key, verified):
+            jobs = [{"jobId": key}]
+            return {"new_jobs": jobs, "jobs": jobs, "state": {"exhausted": True, "exhaust_verified": verified}}
+
+        args = SimpleNamespace(profile=self.batch, city=None, batch_size=3, reset=False, daemon_url=None)
+        with patch.object(standalone, "Browser", return_value=driver), patch.object(standalone, "Ledger"):
+            driver.collect.side_effect = [window("first", False), window("later", True)]
+            first = recommend_loader.collect(args, self.root)
+            self.assertEqual(("unfinished", False), (first["source_status"], first["exhausted"]))
+            final = recommend_loader.collect(args, self.root)
+            self.assertTrue(final["exhaust_verified"])
+            self.assertEqual({"first", "later"}, set(read_json(self.root / "recommend_progress.json")["seen_ids"]))
+            self.assertEqual(2, driver.collect.call_count)
 
     def test_keyword_navigation_ignores_stale_cli_city_for_any_location_and_keeps_account_stop(self):
         write_json(self.marker, {"code":"account_mismatch", "detail":"账号不符"})

@@ -155,7 +155,7 @@ def read_result(handle):
     elif kind == "complete":
         if event["kind"] == "jd":
             result["decision"] = _decision(result.get("decision"), request, event["jd"])
-        elif event["kind"] not in {"card_excluded", "incomplete", "parked", "window", "exhausted", "stopped"}:
+        elif event["kind"] not in {"review_reused", "card_excluded", "incomplete", "parked", "window", "exhausted", "stopped"}:
             raise ValueError("分身返回了未知的来源状态。")
     else:
         raise ValueError("无法确认分身的工单结果。")
@@ -171,7 +171,7 @@ def _validate_observation(row, handle, request):
     if lane.get("keyword") != handle["keyword"] or lane.get("target") != request["lane"]["target"]:
         raise ValueError("工单回传的页面归属或筛选绑定发生变化。")
     job = event.get("job")
-    if event.get("kind") in {"jd", "card_excluded", "incomplete"}:
+    if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete"}:
         if (not job or not job.get("jobId") or job.get("source_tab_id") != handle["tab_id"]
                 or job.get("source_url") != lane["target"]["url"]):
             raise ValueError("工单上的岗位与分身原标签、原来源不符。")
@@ -409,7 +409,8 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                         raise BrowserError("profile_changed", "本轮画像在分身工作期间发生变化。")
                     event = advance_lane(lane, profile=profile, plan=request["plan"], filters=lane["target"]["applied_filters"],
                                          account=request["account"], session=request["session"], round_id=handle["round_id"],
-                                         daemon_url=request.get("daemon_url"), stop_event=signal, worker_tab=handle["tab_id"])
+                                         daemon_url=request.get("daemon_url"), stop_event=signal, worker_tab=handle["tab_id"],
+                                         reviews=state.get("jd_reviews", {}))
                 if signal.external:
                     raise BrowserError(signal.external["code"], signal.external.get("detail") or "本轮已有平台停机记录。")
             except BrowserError as exc:

@@ -52,8 +52,8 @@ def _hard_stop(flow):
 def _outstanding(flow):
     if flow.s.get("round_id"):
         return flow.ledger.unresolved_round_attempts(flow.s["round_id"])
-    return [r for r in flow.ledger.stats(include_audit=False)["unresolved_attempts"]
-            if r.get("session_id") == flow.s.get("session_id")]
+    session_id = flow.s.get("session_id")
+    return flow.ledger.unresolved_attempts(session_id=session_id) if session_id else []
 
 
 def waiting(flow):
@@ -104,19 +104,19 @@ def _request(flow):
         if known.get(str(base + 1)) != key:
             raise ValueError("修订版本冲突。请按 status.latest_requirement_revision 合并最新要求。")
         return
-    plan = deepcopy(pending.get("plan", s.get("round_plan", {})))
-    if not pending and s.get("cross_page") and "cross_page_priority" in plan:
+    plan = deepcopy(s.get("round_plan", {}))
+    if s.get("cross_page") and "cross_page_priority" in plan:
         plan["cross_page_priority"]["keywords"] = list(s["cross_page"]["keywords"])
-    profile = pending["profile"] if pending else _current_profile(flow)
+    profile = _current_profile(flow)
     for field in ("plan", "profile"):
         if field in obj and not isinstance(obj[field], dict):
             raise ValueError(f"{field} 修订须为 JSON 对象。")
     plan_patch = obj.get("plan", {})
-    merged = _merge(plan, plan_patch)
+    merged = _merge(pending.get("plan", plan), plan_patch)
     if "subagent_count" in plan_patch and "parallel_pages" not in plan_patch:
         merged.pop("parallel_pages", None)
     merged = validate_round_plan(merged)
-    revised = normalize_profile(_merge(profile, obj.get("profile", {})))
+    revised = normalize_profile(_merge(pending.get("profile", profile), obj.get("profile", {})))
     for anchor in ("session_name", "user_name"):
         if profile.get(anchor) != revised.get(anchor):
             raise ValueError("同轮修订不能替换账号或浏览器会话身份。")
@@ -126,10 +126,15 @@ def _request(flow):
     if goal is None and (revised.get("daily_target") is None or merged.get("cross_page_priority")):
         raise ValueError("请指定有效 round_target 或单页累计目标。")
     version = base + 1
+    # Compare the final requirements with the live checkpoint. Changes superseded
+    # while a receipt or an active worker blocks revision need no duplicate review.
+    rediscover = merged != plan or revised != (profile | {"daily_target": revised["daily_target"]})
+    pool = s.get("parallel", {})
+    rebound_workers = revised != profile and (pool.get("registered_agents") or pool.get("agents"))
     s["pending_revision"] = dict(version=version, plan=merged, profile=revised, round_target=goal,
-        retire_agents=bool(pending.get("retire_agents") or s.get("subagent_wave")),
-        groups_changed=(pending.get("groups_changed", False) or profile.get("direction_groups") != revised.get("direction_groups")),
-        rediscover=(pending.get("rediscover", False) or merged != plan or revised != profile),
+        retire_agents=bool(pending.get("retire_agents") or s.get("subagent_wave") or rebound_workers),
+        groups_changed=profile.get("direction_groups") != revised.get("direction_groups"),
+        rediscover=rediscover,
         digests={**pending.get("digests", {}), str(version): key})
     flow.cp.save(refresh_views=False)
 

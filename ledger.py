@@ -290,21 +290,33 @@ class Ledger:
         found = self._read("SELECT payload FROM records WHERE operation_id=?", (operation_id,))
         return json.loads(found[0][0]) if found else None
 
-    def seen(self, job_id, include_retryable_failed=False):
+    def _job_rows(self, job_ids, outcomes):
+        """Read only the requested jobs, staying within SQLite's portable bind limit."""
+        keys = sorted(set(map(str, job_ids)))
+        flags = ",".join("?" for _ in outcomes)
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            places = ",".join("?" for _ in chunk)
+            rows = self._read(f"SELECT payload FROM records WHERE job_id IN ({places}) "
+                              f"AND outcome IN ({flags}) ORDER BY rowid", (*chunk, *outcomes))
+            yield from (json.loads(raw[0]) for raw in rows)
+
+    def seen_job_ids(self, job_ids, include_retryable_failed=False):
+        """Return the IDs blocked by recorded contact, an unsettled attempt or a terminal failure."""
+        keys = set(map(str, job_ids))
+        if not keys:
+            return set()
+        outcomes = ("success", "failed", "skipped", "unknown")
         if self.readonly:
-            records = [r for r in self._snapshot()[0] if r["jobId"] == str(job_id) and r["status"] != "rejected"]
+            # A read-only probe also honors legacy observations not yet imported by a writer.
+            rows = [r for r in self._snapshot()[0] if r["jobId"] in keys and r["status"] in outcomes]
         else:
-            records = [json.loads(raw[0]) for raw in self._read(
-                "SELECT payload FROM records WHERE job_id=? AND outcome IN ('success','failed','skipped','unknown')",
-                (str(job_id),),
-            )]
-        for row in _current_outcomes(records):
-            outcome = row["status"]
-            if outcome in {"success", "unknown"} or (include_retryable_failed and outcome == "failed"):
-                return True
-            if terminal_failure(row):
-                return True
-        return False
+            rows = list(self._job_rows(keys, outcomes))
+        return {row["jobId"] for row in _current_outcomes(rows) if row["status"] in {"success", "unknown"}
+                or include_retryable_failed and row["status"] == "failed" or terminal_failure(row)}
+
+    def seen(self, job_id, include_retryable_failed=False):
+        return bool(self.seen_job_ids((job_id,), include_retryable_failed))
 
     def reset_failed(self, include_terminal=False):
         """Archive selected failed attempts before removing them from the active ledger."""
@@ -394,38 +406,6 @@ class Ledger:
             raise ValueError("这条操作编号已绑定到其他岗位或会话")
         return stored
 
-    def finalize_attempt(self, operation_id, status, *, detail="", evidence=None, **extra):
-        """Atomically settle precisely the durable intent created before a browser click."""
-        self._require_writer()
-        if status not in STATUS_ORDER:
-            raise ValueError("无效的投递回执状态")
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            item = db.execute("SELECT payload FROM records WHERE operation_id=?", (operation_id,)).fetchone()
-            if not item:
-                raise ValueError("找不到该操作的投递意图")
-            row = json.loads(item[0])
-            reviewed = db.execute("SELECT payload FROM records WHERE operation_id=?", (operation_id + "/review",)).fetchone()
-            if reviewed or row.get("legacy_source"):
-                raise ValueError("该意图已由本人核对，或是只读的历史观察。")
-            if not row.get("pending_receipt"):
-                if row.get("receipt_settled") and row["status"] == status:
-                    return row
-                raise ValueError("该操作没有可结算的待核对投递意图")
-            if row["status"] != "unknown":
-                raise ValueError("该操作的投递意图状态异常")
-            immutable = {"jobId", "session_id", "round_id", "operation_id", "date", "attempted_at", "timestamp",
-                         "pending_receipt", "receipt_settled", "intent", "manual_review", "status"}
-            if immutable.intersection(extra):
-                raise ValueError("回执不能覆盖意图标识或时间")
-            row["intent"] = {field: row.get(field) for field in ("timestamp", "detail", "evidence", "outcome_code")}
-            row.update(extra)
-            row.update(status=status, detail=detail, evidence=evidence, pending_receipt=False, receipt_settled=True,
-                       timestamp=local_now().isoformat(timespec="seconds"))
-            db.execute("UPDATE records SET outcome=?, payload=? WHERE operation_id=?",
-                       (status, json.dumps(row, ensure_ascii=False, allow_nan=False), operation_id))
-            return row
-
     def review_attempt(self, operation_id, outcome, reason, *, existing_job_id=None):
         """Preserve the unresolved observation and attach its verified resolution as a new event."""
         self._require_writer()
@@ -496,24 +476,31 @@ class Ledger:
         outcomes = _current_outcomes([json.loads(body) for (body,) in raw])
         return [row for row in outcomes if _reviewable_contact(row)]
 
-    def unresolved_round_attempts(self, round_id):
-        """Return each outstanding receipt with its recorded source, including repeated attempts."""
-        if not round_id:
-            return []
-        pending = []
-        for raw, review in self._read("""
+    def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None):
+        """Select the original unresolved operations and match reviews by operation, job and session."""
+        where = ["attempt.outcome='unknown'"]
+        params = []
+        for column, value in (("job_id", job_id), ("session_id", session_id)):
+            if value is not None:
+                where.append("attempt." + column + "=?")
+                params.append(value)
+        query = """
             SELECT attempt.payload, review.payload FROM records AS attempt
             LEFT JOIN records AS review ON review.operation_id=attempt.operation_id || '/review'
                 AND review.job_id=attempt.job_id AND review.session_id=attempt.session_id
-            WHERE attempt.outcome='unknown' ORDER BY attempt.rowid
-        """):
+            WHERE """ + " AND ".join(where) + " ORDER BY attempt.rowid"
+        pending = []
+        for raw, review in self._read(query, params):
             row = json.loads(raw)
-            if row.get("round_id") != round_id or row.get("legacy_source"):
+            if round_id is not None and (row.get("round_id") != round_id or row.get("legacy_source")):
                 continue
             if review and _review_target(json.loads(review)) == (row["operation_id"], row["jobId"], row["session_id"]):
                 continue
             pending.append(row)
         return pending
+
+    def unresolved_round_attempts(self, round_id):
+        return self.unresolved_attempts(round_id=round_id) if round_id else []
 
     def pending_round_contacts(self, round_id):
         """Keep one slot per contacted job until its uncertain receipt has been resolved."""
@@ -522,11 +509,9 @@ class Ledger:
             pending.setdefault(row["jobId"], {"jobId": row["jobId"], "operation_id": row["operation_id"]})
         # An anomalous second pending event for a job already confirmed in this
         # round must not consume a second place. It remains in unresolved_attempts.
-        for job_id in list(pending):
-            saved = self._read("SELECT payload FROM records WHERE job_id=? AND outcome='success'", (job_id,))
-            successes = (json.loads(raw) for (raw,) in saved)
-            if any(r.get("round_id") == round_id and is_confirmed_delivery(r) for r in successes):
-                pending.pop(job_id)
+        for row in self._job_rows(pending, ("success",)):
+            if row.get("round_id") == round_id and is_confirmed_delivery(row):
+                pending.pop(row["jobId"], None)
         return list(pending.values())
 
     def today_success(self):
@@ -546,7 +531,6 @@ class Ledger:
         daily = [row for row in rows if row["date"] == day]
         merged = _group(rows)
         membership = {r["jobId"] for r in selected}
-        current = [r for r in merged if r["jobId"] in membership]
         cache = {_job_id(job): job for job in self.surface()} if surface_patch else {}
         strongest = {}
         conflicts = 0
@@ -597,7 +581,7 @@ class Ledger:
         result = {
             "date": day, "generated_at": now.isoformat(timespec="seconds"),
             "session_id": session_id, "session_available": bool(selected),
-            "cumulative": _counts(merged), "session": _counts(current), "today": _counts(_group(daily)),
+            "cumulative": _counts(merged), "session": _counts(decisions), "today": _counts(_group(daily)),
             "delivered": by_status["success"], "failed": by_status["failed"],
             "skipped": by_status["skipped"], "rejected": by_status["rejected"], "unknown": by_status["unknown"],
             "unresolved_attempts": [row for row in rows if row["status"] == "unknown"],
@@ -626,9 +610,10 @@ class Ledger:
                 result["audit"] = {"error": str(exc)}
         return result
 
-    def write_unified(self, session_id="", *, stream=True):
+    def write_unified(self, session_id="", *, stream=True, state=None):
         self._require_writer()
-        state = Checkpoint(self.directory).state
+        if state is None:
+            state = Checkpoint(self.directory).state
         round_id = state.get("round_id")
         result = self.stats(session_id, include_audit=True, round_id=round_id)
         if round_id and state.get("round_target") is not None:

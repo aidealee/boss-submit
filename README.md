@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.12.0** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
+**boss-submit 2.0.0** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
 
 ## 安装与首次使用
 
@@ -29,14 +29,14 @@
 | --- | --- |
 | 默认逐岗读完整 JD | 阅读当前批次已加载的不同岗位，按主要职责判断。整批核查后按优先级处理。 |
 | 跨页先搜最高档 | 从本轮高优先级词搜索起步，根据实际 JD 调整未开词，可补查推荐页。默认各来源结束后统一排序。也可按本轮连续核查结果切词，或在已审首档达到本轮门槛时转投，并保留未查范围。 |
-| 指定页面并行找岗 | 告知本轮页面数和搜索范围。各页同时读取、分别保存进度，执行 AI 审核完整 JD 后，协调入口按岗位 ID 去重、统一排序并逐个发送和核账。默认单页。[并行页面配置](INSTALL.md#并行页面) |
-| Dot 原生分身并行审核 | 说「本轮用 N 个真实分身，每人一页」。每个分身读取完整 JD，按本轮条件审核并回传；主 Agent 汇总、去重、排序和发送。省略分身数量时沿用原方式。[分身使用说明](INSTALL.md#宿主分身与工单) |
+| 指定页面并行找岗 | 告知本轮页面数和搜索范围。各页同时读取、分别保存进度，执行 AI 审核完整 JD 后，协调入口按岗位 ID 去重、统一排序并逐个发送和核账。默认单页。[并行页面配置](references/round-plan.md#并行页面) |
+| Dot 原生分身并行审核 | 说「本轮用 N 个真实分身，每人一页」。每个分身读取完整 JD，按本轮条件审核并回传；主 Agent 汇总、去重、排序和发送。省略分身数量时沿用原方式。[分身使用说明](references/dot-workers.md) |
 | 可选名片快筛 | 只按本人明确授权的名片事实排除，依据单列。其余岗位与所有拟投项仍读完整 JD，按实际雇主和职责审核。 |
 | 本轮指定类别立即投递 | 执行 AI 按本人指定的条件核查完整 JD，匹配项复核身份、证据和历史后先行联系，并核验回执。其他岗位照常排序。 |
 
 跨页搜索遇到持续空白、无法核实页尾的列表时，会保留已审结果，将该词标为未查完并继续其他词。新页绑定后，可关闭本轮创建且能从断点恢复的后台搜索页。用户原有标签和待核对回执的页面保留。
 
-当次发送后的页面确认与仅观测到的点击分别记录。使用「本轮新增 N 个」时，只有不同岗位的已确认送达才计入 N。回执不明时保留记录以便核对，遇到登录、验证码或平台限制时暂停。默认数据目录为 `%USERPROFILE%\.boss-submit`，可打开其中的 `投递汇总.html` 查看结果。[计划格式和运行说明](INSTALL.md#本轮页面筛选和跨页分档)
+当次发送后的页面确认与仅观测到的点击分别记录。使用「本轮新增 N 个」时，只有不同岗位的已确认送达才计入 N。回执不明时保留记录以便核对，遇到登录、验证码或平台限制时暂停。默认数据目录为 `%USERPROFILE%\.boss-submit`，可打开其中的 `投递汇总.html` 查看结果。[计划格式和运行说明](references/round-plan.md)
 
 ## 核心文件
 
@@ -47,6 +47,6 @@
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | 本地选择器、页面操作和 Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | 筛选、薪资解析和决策取证 |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | 调度、去重、回执和报告 |
-| [独立工具](INSTALL.md#独立工具) | 按 ID 读岗、缓存、历史导入和统计 |
+| [独立工具](references/operations.md#独立工具) | 按 ID 读岗、缓存、历史导入和统计 |
 
 本项目独立实现采用 [MIT 许可证](LICENSE)。相关项目署名见 [第三方声明](THIRD_PARTY_NOTICES.md)。欢迎提交 [Pull Request](https://github.com/aidealee/boss-submit/pulls)。

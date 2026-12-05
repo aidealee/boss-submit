@@ -149,7 +149,7 @@ class FullJdBrowserTests(unittest.TestCase):
         detail = tab.read_complete(job)
         self.assertEqual(("first",42), (detail["jobId"], detail["source_tab_id"]))
         self.assertEqual(1, tab.actions.count("restore_list"))
-        self.assertIn("expand", tab.actions)
+        self.assertNotIn("expand", tab.actions)
         with self.assertRaises(BrowserError) as exc:
             tab.read_complete(dict(job, source_tab_id=7))
         self.assertEqual("wrong_landing", exc.exception.code)
@@ -294,12 +294,17 @@ panel.innerText='Fixture\n岗位职责\nCore work\n任职要求\nQualifications\
 const scoped=call('detail');
 panel.innerText='Fixture\n职位描述\n公司介绍\nOur company\n工作地址\nOffice\n岗位职责\nCore work\n任职要求\nExperience\n工商信息\nFooter';
 const nestedFooter=call('detail');
+panel.innerText='Fixture\n职位描述\nPrimary work\n相似职位\nOther employer\n岗位职责\nUnrelated work';
+const related=call('detail');
+panel.innerText='Fixture\n相似职位\nOther employer\n岗位职责\nUnrelated work';
+panel.children.set(s.body,[el('Unrelated work')]);
+const onlyRelated=call('detail');
 doc.children.set(s.cards,[unknown]);
 const gate=call('inspect');
-console.log(JSON.stringify([strict,clipped,noSection,segmented,scoped,gate,nestedFooter]));
+console.log(JSON.stringify([strict,clipped,noSection,segmented,scoped,gate,nestedFooter,related,onlyRelated]));
 """
         result = subprocess.run(["node","-e",fixture], cwd=ROOT, capture_output=True, check=True)
-        strict, clipped, no_section, segmented, scoped, gate, nested_footer = json.loads(result.stdout)
+        strict, clipped, no_section, segmented, scoped, gate, nested_footer, related, only_related = json.loads(result.stdout)
         self.assertEqual(["J"], [j["jobId"] for j in strict["jobs"]])
         self.assertEqual("Unidentified", strict["unidentified"][0]["title"])
         self.assertTrue(clipped["jd_clipped"])
@@ -307,6 +312,9 @@ console.log(JSON.stringify([strict,clipped,noSection,segmented,scoped,gate,neste
         self.assertFalse(no_section["jd_section_found"])
         self.assertEqual("Detailed responsibilities.\nRequired qualifications.", segmented["jd_text"])
         self.assertEqual("Core work\n任职要求\nQualifications", scoped["jd_text"])
+        self.assertEqual("Primary work", related["jd_text"])
+        self.assertEqual("Fixture\n职位描述\nPrimary work", related["full_text"])
+        self.assertFalse(only_related["jd_section_found"])
         self.assertEqual("公司介绍\nOur company\n工作地址\nOffice\n岗位职责\nCore work\n任职要求\nExperience",
                          nested_footer["jd_text"])
         self.assertEqual((1,1,0), (gate["rows"],gate["unidentified_rows"],gate["identified_rows"]))

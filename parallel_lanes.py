@@ -1,7 +1,7 @@
 """A source owns its checkpoint and tab. Only the coordinator binds or closes tabs."""
 from urllib.parse import parse_qs, urlsplit
 
-from browser import Browser, BrowserError, MissingCardError, display_name_key, search_url
+from browser import Browser, BrowserError, MissingCardError, REVIEW_FIELDS, display_name_key, search_url
 from full_jd import card_match
 from policy import parse_salary_max_k
 
@@ -290,8 +290,21 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
     return page
 
 
+def reviewed_card(review, job):
+    """A committed full review can be reused only for the same observable job."""
+    if not review or review.get("status") not in {"approved", "rejected", "duplicate"} or not review.get("duties_evidence"):
+        return False
+    old = (review.get("review_source") or {}).get("job") or {}
+    if not job.get("jobId") or job["jobId"] != old.get("jobId"):
+        return False
+    for field in ("title", "company"):
+        if not old.get(field) or display_name_key(old[field]) != display_name_key(job.get(field)):
+            return False
+    return all(job.get(field) == old.get(field) for field in (*REVIEW_FIELDS, "tags", "card_evidence"))
+
+
 def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None,
-                 worker_tab=None):
+                 worker_tab=None, reviews=None):
     """One concurrent, non-sending step on a single explicit tab. The caller atomically merges its event."""
     if stop_event is not None and stop_event.is_set():
         return {"kind": "stopped"}
@@ -344,6 +357,16 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         _snapshot_tabs(driver)
         job = queue[0]
         job_id = job["jobId"]
+        prior = (reviews or {}).get(job_id)
+        if job_id not in forced and reviewed_card(prior, job):
+            try:
+                mounted = driver.align_card(job)
+            except MissingCardError:
+                mounted = {}
+            if reviewed_card(prior, mounted):
+                queue.pop(0)
+                lane.pop("binding_retry", None)
+                return dict(kind="review_reused", job=job, unidentified=unidentified)
         old = driver.card_exclusions.get(job_id)
         if old and any(display_name_key(old.get(k)) != display_name_key(job.get(k)) for k in ("title", "company")):
             driver.card_exclusions.pop(job_id)

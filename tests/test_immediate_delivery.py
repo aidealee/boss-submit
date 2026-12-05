@@ -1,4 +1,5 @@
 """Round-scoped early contacts, using the CLI workflow and an in-memory fake site."""
+import json
 import unittest
 from unittest.mock import patch
 
@@ -122,6 +123,46 @@ class ImmediateDelivery(unittest.TestCase):
             self.assertEqual("incomplete", self.step("read")["status"])
         self.assertEqual([], self.contacts())
         self.assertEqual("incomplete", self.state["jd_reviews"]["changed"]["status"])
+
+    def test_explicit_review_attachments_must_parse_before_saving(self):
+        self.begin(["review"])
+        self.step("read")
+        original = fixture.RoundWorkflow.approval("review")
+        original["evidence"] = {"old": "original evidence"}
+        decision = self.root / "proposal.json"
+        write_json(decision, original)
+        missing = str(self.root / "missing.json")
+        invalid = self.root / "invalid.json"
+        invalid.write_text("{", encoding="utf8")
+        for key in ("sub", "evidence"):
+            for flag, value in [(f"--{key}-file", missing), (f"--{key}-file", str(invalid)), (f"--{key}-json", "{")]:
+                with self.subTest(flag=flag, value=value), self.assertRaisesRegex(ValueError, flag):
+                    self.step("write-decision", "--decision-file", str(decision), flag, value)
+                self.assertEqual("judgment", self.state["phase"])
+                self.assertFalse(self.state.get("decision"))
+        sub_file = self.root / "sub.json"
+        write_json(sub_file, original["sub"])
+        result = self.step("write-decision", "--decision-file", str(decision), "--sub-file", str(sub_file),
+                           "--evidence-json", json.dumps({}))
+        self.assertEqual({}, result["decision"]["evidence"])
+        self.assertEqual(original["sub"], result["decision"]["sub"])
+        self.assertEqual([], self.contacts())
+
+    def test_conflicting_operation_is_quarantined_before_contact(self):
+        self.begin(["intended", "next"])
+        self.assess("intended", category=CATEGORY)
+        self.step("read")
+        args = fixture.parser().parse_args(["--work-dir", str(self.root), "--step", "decide"])
+        flow = fixture.Workflow(self.root, args)
+        operation = flow.operation_id()
+        historical = flow.ledger.record(flow.s["session_id"], {"jobId": "other"}, "failed", operation_id=operation)
+        result = self.step("decide")
+        self.assertEqual("incomplete", result["status"])
+        self.assertEqual("operation_conflict", self.state["jd_reviews"]["intended"]["code"])
+        self.assertEqual(historical, flow.ledger.get_operation(operation))
+        self.assertIsNone(self.state.get("inflight"))
+        self.assertEqual([], self.contacts())
+        self.assess("next")
 
     def test_changed_account_blocks_early_contact(self):
         self.begin(["account-check"])

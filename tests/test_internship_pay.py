@@ -80,6 +80,17 @@ class InternshipScreening(unittest.TestCase):
                 self.assertEqual("REJECT", rule_screen(job, self.profile)["verdict"])
                 self.assertIn("兼职", decision_override(job, self.profile, body, {"decision": "APPROVE"}))
 
+    def test_short_pay_uses_one_period_check_and_requires_a_positive_internship_role(self):
+        profile = normalize_profile({"min_salary_k": 5, "location_mode": "any"})
+        for pay in ("1K／天", "日薪 400 元", "400元/日", "每小时 60 元"):
+            for title, jd, expected in (("实习生导师", DUTIES, "REJECT"),
+                                        ("研究助理（实习经验优先）", DUTIES, "REJECT"),
+                                        ("实习生", "岗位性质：兼职。" + DUTIES, "REJECT"),
+                                        ("研究助理", BENEFIT + DUTIES, "REVIEW")):
+                with self.subTest(pay=pay, title=title, jd=jd):
+                    job = detail(CARD, title=title, salary=pay, jd_text=jd)
+                    self.assertEqual(expected, rule_screen(job, profile)["verdict"])
+
     def test_page_context_cannot_override_the_verified_job_description(self):
         job = detail(CARD, jd_text=DUTIES, full_text=DUTIES + "。其他职位：" + BENEFIT)
         self.assertEqual("非月薪", rule_screen(job, self.profile)["rule"])

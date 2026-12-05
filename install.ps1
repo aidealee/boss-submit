@@ -92,7 +92,7 @@ if ($package.TrimEnd('\') -eq $Destination.TrimEnd('\')) {
 # Only these distribution files are installable. Local profiles and runtime data
 # under the unpacked folder are never candidate sources.
 $payload = @(
-    'SKILL.md', 'INSTALL.md', 'README.md', 'README.en.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
+    'SKILL.md', 'INSTALL.md', 'references\round-plan.md', 'references\operations.md', 'references\dot-workers.md', 'README.md', 'README.en.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
     '.gitignore', 'install.ps1', 'installer-baseline.json', 'requirements.txt', 'user_profile.example.json',
     'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'browser.py', 'ledger.py',
     'legacy_history.py', 'reporting.py', 'storage.py', 'policy.py', 'workflow.py', 'full_jd.py', 'tiers.py', 'round_plan.py', 'round_revision.py',

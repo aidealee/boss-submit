@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import tempfile
 from collections import Counter
 from html import escape
@@ -13,7 +12,7 @@ from pathlib import Path
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
 import tiers
-from storage import Checkpoint, RunLocked, exclusive, read_json, work_dir
+from storage import Checkpoint, exclusive, read_json, work_dir
 
 
 LABELS = {
@@ -313,7 +312,7 @@ def _directions(state):
     return "".join(content)
 
 
-def write_report(data_dir, session_id="", *, target=None, state=None, plan_version="", output=None, progress=None):
+def write_report(data_dir, session_id="", *, target=None, state=None, plan_version="", output=None, progress=None, stats=None):
     root = Path(data_dir)
     path = Path(output) if output is not None else root / "投递汇总.html"
     if progress is not None:
@@ -324,24 +323,37 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
             raise ValueError("汇报输出路径与输入的进度文件相同。")
         exported = read_json(source)
         round_progress = exported.get("round_progress") if isinstance(exported, dict) else None
-        with tempfile.TemporaryDirectory(prefix="boss-submit-report-") as tmp:
-            ledger = Ledger(tmp)
-            imported = ledger._import_history(source, required=True, allow_export=True)
-            stats = ledger.stats(session_id or imported["session_id"], include_audit=False)
-        from insights import audit_summary
-        stats["audit"] = audit_summary(source.parent)
+        unified = isinstance(exported, dict) and all(key in exported for key in (
+            "session_id", "session_decisions", "cumulative", "session", "today", "unresolved_attempts", "industries"))
+        if unified:
+            # Aggregation deliberately keeps one cumulative row per job. Re-importing those
+            # rows as raw history loses other sessions' observations and unsettled operations.
+            if session_id and session_id != exported["session_id"]:
+                raise ValueError("该统一快照只含导出会话的统计。查看其他会话时请指定台账目录和 --session-id。")
+            stats = exported
+        else:
+            with tempfile.TemporaryDirectory(prefix="boss-submit-report-") as tmp:
+                ledger = Ledger(tmp)
+                imported = ledger._import_history(source, required=True, allow_export=True)
+                stats = ledger.stats(session_id or imported["session_id"], include_audit=False)
+        if "audit" not in stats:
+            from insights import audit_summary
+            stats["audit"] = audit_summary(source.parent)
         if state is None:
             state = Checkpoint(source.parent).state
+            if unified and state.get("session_id") != stats["session_id"]:
+                state = {}
     else:
         if state is None:
             state = Checkpoint(root).state
-        stats = Ledger(root).write_unified(session_id or state.get("session_id", ""))
+        if stats is None:
+            stats = Ledger(root).write_unified(session_id or state.get("session_id", ""), state=state)
         round_progress = stats.get("round_progress")
     target = target if target is not None else state.get("daily_target")
     total, today = stats["cumulative"], stats["today"]
     rows = []
     for label, scope in (("今日", "today"), ("当前会话", "session"), ("全部会话", "cumulative")):
-        rows.append([_text(label)] + [str(stats[scope][key]) for key in LABELS])
+        rows.append([_text(label)] + [_text(stats[scope][key]) for key in LABELS])
     headline = _table(["统计范围", *LABELS.values()], rows)
     if (isinstance(round_progress, dict) and type(round_progress.get("confirmed")) is int
             and type(round_progress.get("target")) is int):
@@ -356,10 +368,10 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
     ])
     split = stats["session_decisions"]
     decision_scope = "本次会话的投递台账已记录通过" if state.get("screening_mode") == "full_jd_first" else "本次会话通过"
-    paragraph = (f'{decision_scope} {split["approved"]} 个岗位，规则排除 {split["rule_rejected"]} 个，'
-                 f'语义判定排除 {split["semantic_rejected"]} 个。')
+    paragraph = (f'{decision_scope} {_text(split["approved"])} 个岗位，规则排除 {_text(split["rule_rejected"])} 个，'
+                 f'语义判定排除 {_text(split["semantic_rejected"])} 个。')
     if stats["conflicts"]:
-        paragraph += f' 有 {stats["conflicts"]} 次状态与同岗位既有记录不同，累计统计采用优先级最高的结果。'
+        paragraph += f' 有 {_text(stats["conflicts"])} 次状态与同岗位既有记录不同，累计统计采用优先级最高的结果。'
     clicks = sum(_receipt_kind(row) == "send_button" for row in stats["delivered"])
     if clicks:
         paragraph += f' 累计成功数中有 {clicks} 份按发送按钮点击计入，未观察到独立的送达确认。'
@@ -374,7 +386,7 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
                                     "detail": "运行断点保存了发送意图，等待本人核对。"}))
     industry_detail = ""
     if stats["industries"]:
-        items = "、".join(f"{_text(name)}（{count}）" for name, count in stats["industries"].items())
+        items = "、".join(f"{_text(name)}（{_text(count)}）" for name, count in stats["industries"].items())
         industry_detail = f'<p class="metadata">行业分布　{items}</p>'
     html = "".join([
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
@@ -394,26 +406,6 @@ def write_report(data_dir, session_id="", *, target=None, state=None, plan_versi
     ])
     atomic_text(path, html)
     return path
-
-
-def refresh_report_on_exit(data_dir):
-    root = Path(data_dir)
-    path = root / "投递汇总.html"
-    try:
-        timestamps = [p.stat().st_mtime_ns for name in (
-            "job_records.sqlite3", "job_records.sqlite3-wal", "serial_progress.json",
-            "boss_submit_serial_progress.json", "stream_progress.json", "rule_audit.jsonl", "decision_audit.jsonl",
-        ) if (p := root / name).is_file()]
-        if not timestamps or (path.is_file() and path.stat().st_mtime_ns >= max(timestamps)):
-            return
-        with exclusive(root, "exit-report"):
-            counts = Ledger(root, readonly=True).stats(include_audit=False)["cumulative"]
-            if counts["success"] or counts["failed"]:
-                write_report(root)
-    except RunLocked:
-        return
-    except (ValueError, OSError) as exc:
-        print(f"退出时未能更新投递汇报：{exc}", file=sys.stderr)
 
 
 def main(argv=None):

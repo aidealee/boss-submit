@@ -1,6 +1,7 @@
 """Offline native dispatch, page leases, semantic review and receipt-gated join."""
 import threading
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
@@ -57,6 +58,39 @@ class NativeSubagents(unittest.TestCase):
             rows = [self.review(ticket) for ticket in batch["tickets"]]
             self.join(batch, rows)
         self.fail("The bounded fixture sources did not reach the unified delivery queue")
+
+    def test_later_wave_reuses_completed_review_only_after_matching_the_live_card(self):
+        self.bridge.pages = {"alpha": ["shared", "low"], "beta": ["high", "shared"]}
+        self.start()
+        self.discover_all()
+        self.assertEqual(1, sum(key == "shared" for _, key in self.bridge.details))
+        self.assertEqual({"shared", "low", "high"}, set(self.state["cross_page"]["candidates"]))
+        self.assertFalse(self.bridge.contacts)
+
+    def conflicting_wave(self, keyword, change):
+        self.bridge.pages = {"alpha": ["shared"], "beta": ["shared"]}
+        self.start()
+        wave = self.step("subagent-dispatch")
+        tab = next(t["tab_id"] for t in wave["tickets"] if t["keyword"] == keyword)
+        dom = self.bridge.dom
+        def observation(tid, op, args):
+            result = dom(tid, op, args)
+            return change(result) if tid == tab and op == "detail" else result
+        with patch.object(self.bridge, "dom", side_effect=observation):
+            self.join(wave, [self.review(t) for t in wave["tickets"]])
+        plan = self.state["cross_page"]
+        self.assertEqual({"alpha", "beta"}, {s["keyword"] for s in plan["conflicts"]["shared"]})
+        self.assertNotIn("shared", plan["candidates"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_identity_failure_before_competing_approval_blocks_both_sources(self):
+        self.conflicting_wave("alpha", lambda _: {"error": "job_identity_unverified", "detail": "ambiguous identity"})
+
+    def test_identity_failure_after_competing_approval_blocks_both_sources(self):
+        self.conflicting_wave("beta", lambda _: {"error": "job_identity_unverified", "detail": "ambiguous identity"})
+
+    def test_disagreeing_full_review_fields_for_one_id_require_rechecking_both_sources(self):
+        self.conflicting_wave("beta", lambda jd: dict(jd, degree="Another requirement"))
 
     def test_real_worker_entry_overlaps_page_reads_and_joins_without_parent_review(self):
         self.start()

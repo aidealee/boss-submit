@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-05.personal.4",
-  "prompt_version": "2026-12-05.personal.4",
+  "version": "2.0.0",
+  "prompt_version": "2.0.0",
   "salary_policy": "max_basis",
   "salary_instruction": "月薪以区间上限对照 min_salary_k。整个区间低于门槛时排除，跨过门槛时可谈。门槛为零时不设金额限制。面议或未写明金额时，请阅读正文核实。",
   "evidence": {"mode": "shadow", "min_chars": {"location": 4, "function": 10, "salary": 5, "direction": 10}},

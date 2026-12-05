@@ -1,11 +1,9 @@
 """Full-JD review, ranked delivery, and explicitly matched immediate deliveries."""
 from collections import Counter
-from decimal import Decimal
-import re
 import tiers
 
 from browser import BrowserError, MissingCardError, approved_detail_matches, display_name_key
-from policy import approval_reject_reason, validate_decision, validate_full_jd_decision, validate_immediate_match
+from policy import apply_review_policy, salary_bounds, validate_full_jd_decision, validate_immediate_match
 
 
 def upgrade_checkpoint(state, ledger, *, reconciled=False):
@@ -84,18 +82,6 @@ def summary(state):
     return result
 
 
-def _explicit_monthly_upper(salary):
-    amount = r"(\d+(?:\.\d+)?)"
-    match = re.fullmatch(r"(月薪)?\s*" + amount + r"(?:\s*[-–—~至]\s*" + amount
-                         + r")?\s*([kK]|千元|元)\s*(/月|每月)?", str(salary or "").strip())
-    if not match or not (match[1] or match[5]):
-        return None
-    low, high = Decimal(match[2]), Decimal(match[3] or match[2])
-    if not 0 < low <= high:
-        return None
-    return high / 1000 if match[4] == "元" else high
-
-
 def card_match(card, rules):
     """Only an explicitly requested positive fact visible on this job's own card can exclude it."""
     facts = card.get("card_evidence") or {}
@@ -112,8 +98,8 @@ def card_match(card, rules):
             continue
         if "monthly_max_below_k" in rule:
             salary = facts.get("salary")
-            high = _explicit_monthly_upper(salary)
-            if high is None or salary != card.get("salary") or high >= Decimal(str(rule["monthly_max_below_k"])):
+            _, high = salary_bounds(salary, explicit_monthly=True)
+            if not high or salary != card.get("salary") or high >= rule["monthly_max_below_k"]:
                 continue
             evidence["salary"] = salary
         return {"reason": rule["reason"], "evidence": evidence, "rule": rule}
@@ -318,8 +304,7 @@ def read(flow):
     if delivery:
         review = state["jd_batch_reviews"][job["jobId"]]
         prior = review["jd"]
-        if (not approved_detail_matches(prior, current)
-                or any(prior.get(k) != current.get(k) for k in ("salary", "city", "location", "industry", "stage", "scale"))):
+        if not approved_detail_matches(prior, current):
             return incomplete(flow, job, "changed_jd", "发送前核对发现岗位、来源、正文或审核条件已变更，原审批已失效。")
         decision = review["decision"]
         if state["jd_batch_stage"] == "immediate":
@@ -341,24 +326,15 @@ def archive_review(flow, job, jd, decision):
     validate_full_jd_decision(decision, jd)
     validate_immediate_match(decision, jd, state.get("round_plan", {}).get("immediate_categories", {}))
     tiers.validate_decision(state, decision)
-    gate = validate_decision(decision, jd["jd_text"], profile=flow.profile, job=jd)
+    effective, gate = apply_review_policy(job, flow.profile, jd, decision)
     flow.audit(decision, gate)
+    decision = effective
     reason = decision["reason"]
-    seen = flow.ledger.seen(job["jobId"])
-    if seen and not tiers.enabled(state):
-        status, reason = "duplicate", "已读完 JD 并核查职责，历史台账已有沟通、待核对或终止记录。"
+    if flow.ledger.seen(job["jobId"]):
+        status = "duplicate"
+        reason = "已读完整 JD，台账中已有该岗位的沟通、待核对或终止记录。"
     else:
-        if decision["decision"] == "APPROVE":
-            blocked = ("取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
-                       if gate.get("forced_decision") == "REJECT" else
-                       approval_reject_reason(job, flow.profile, jd, decision))
-            if blocked:
-                reason = blocked
-                decision.update(decision="REJECT", reason=reason, automatic=True)
         status = "approved" if decision["decision"] == "APPROVE" else "rejected"
-        if seen:
-            status = "duplicate"
-            reason = "已读完整 JD，台账中已有该岗位的记录。"
     if tiers.enabled(state):
         tiers.stage(flow, job, jd, decision, status)
     review = {"status": status}

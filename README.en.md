@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 1.12.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 2.0.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -29,14 +29,14 @@ You can change requirements mid-task. Tell Dot what changed. Earlier instruction
 | --- | --- |
 | Default review | Read each distinct loaded job in the batch, assess the main duties, then process approved jobs in priority order. |
 | Search across sources by priority tier | Start with search terms for the highest tier, revise unopened terms using the jobs reviewed, and optionally inspect recommendations. By default, rank candidates when the planned sources are complete. A round can instead define when to switch search terms and when its pool of reviewed jobs is sufficient to start contacting recruiters. The checkpoint retains the unfinished scope. |
-| Search several pages in parallel | Specify the number of pages and the sources for this round. Pages read independently and keep separate checkpoints. One coordinator deduplicates candidates by job ID, ranks them, sends one at a time and verifies receipts. The default is one page. [Configuration (Chinese)](INSTALL.md#并行页面) |
-| Delegate reviews to Dot subagents | Ask for N real subagents, one per page. Each reads complete job descriptions, assesses them against the round criteria and returns its own review. The parent merges results, deduplicates jobs, ranks candidates and verifies each contact. Omitting the subagent count preserves the current mode. [Host and worker configuration](INSTALL.md#宿主分身与工单) |
+| Search several pages in parallel | Specify the number of pages and the sources for this round. Pages read independently and keep separate checkpoints. One coordinator deduplicates candidates by job ID, ranks them, sends one at a time and verifies receipts. The default is one page. [Configuration (Chinese)](references/round-plan.md#并行页面) |
+| Delegate reviews to Dot subagents | Ask for N real subagents, one per page. Each reads complete job descriptions, assesses them against the round criteria and returns its own review. The parent merges results, deduplicates jobs, ranks candidates and verifies each contact. Omitting the subagent count preserves the current mode. [Host and worker configuration](references/dot-workers.md) |
 | Optional card exclusions | Skip a description only when verified card fields satisfy an explicit exclusion for this round. Record the evidence separately. Review all other jobs by their actual employer and full duties, including matches expressed in different terms or languages. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
 If a search stays blank after bounded retries and the page has no verified end marker, the skill saves the unfinished search and continues with another term. After binding the new source, it can close a background tab it created and later reopen the saved search. User-owned tabs and pages needed to verify a delivery receipt stay open.
 
-A site acknowledgement and an observed send click are recorded separately. A target of N additional deliveries counts distinct jobs with confirmed contact. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](INSTALL.md#本轮页面筛选和跨页分档)
+A site acknowledgement and an observed send click are recorded separately. A target of N additional deliveries counts distinct jobs with confirmed contact. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
 
 ## Core files
 
@@ -47,6 +47,6 @@ A site acknowledgement and an observed send click are recorded separately. A tar
 | [plan.json](plan.json) · [page-ops.js](page-ops.js) · [browser.py](browser.py) | Local selectors, page actions and Chrome WebBridge |
 | [rules.json](rules.json) · [policy.py](policy.py) | Screening, salary parsing and decision evidence |
 | [workflow.py](workflow.py) · [ledger.py](ledger.py) · [reporting.py](reporting.py) | Scheduling, deduplication, delivery records and reports |
-| [Standalone tools](INSTALL.md#独立工具) | Read by job ID, collect cards, import history and inspect reports |
+| [Standalone tools](references/operations.md#独立工具) | Read by job ID, collect cards, import history and inspect reports |
 
 The independent implementation is released under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for attribution. Contributions are welcome via [pull request](https://github.com/aidealee/boss-submit/pulls).

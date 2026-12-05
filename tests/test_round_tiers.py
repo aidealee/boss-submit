@@ -177,15 +177,18 @@ class RoundTiers(unittest.TestCase):
         decision = {"decision": "APPROVE", "tier": "先序", "reason": "fixture", "priority": 1,
                     "sub": {"function": {"evidence": "fixture duties"}}}
         self.flow.audit = Mock()
-        self.flow.profile = {}
+        self.flow.profile = {"location_mode": "any", "min_salary_k": 10}
         self.flow.save, self.flow.next_step, self.flow.log = Mock(), Mock(), Mock()
         self.s.update(jd_batch_reviews={}, jd_batch_stage="review")
         self.s["page"]["pages_processed"] = 1
         self.s["batch"] = {"batch_num": 1}
-        with patch.object(full_jd, "validate_full_jd_decision"), patch.object(full_jd, "advance"), \
-                patch.object(full_jd, "validate_decision", return_value={}), \
-                patch.object(full_jd, "approval_reject_reason", return_value="fixture unmet requirement"):
-            full_jd.review_decision(self.flow, job, {"jd_text": "fixture duties"}, decision)
+        detail = {"jobId": "history", "ready": True, "has_more": False, "identity_basis": "panel_job_id",
+                  "jd_section_found": True, "jd_clipped": False, "jd_text": "fixture duties",
+                  "salary_decrypted": "3-5K/月"}
+        decision["sub"] = {key: {"verdict": "PASS", "evidence": detail["jd_text"]}
+                           for key in ("function", "salary", "direction")}
+        with patch.object(full_jd, "advance"):
+            full_jd.review_decision(self.flow, job, detail, decision)
         self.assertNotIn(job["jobId"], self.plan["candidates"])
 
     def test_format_only_duplicates_merge_and_conflicting_identity_requires_both_sources(self):
@@ -205,10 +208,15 @@ class RoundTiers(unittest.TestCase):
         tiers.resume(self.flow)
         self.assertEqual("tier_hold", self.s["phase"])
         self.assertIn("shared", self.plan["conflicts"])
-        read.side_effect = None
-        read.return_value = {"jobId": "shared", "account_name": "fixture", "jd_text": "Matching full text"}
+        same = {"jobId": "shared", "account_name": "fixture", "jd_text": "Matching full text"}
+        read.side_effect = [same | {"degree": "条件甲"}, same | {"degree": "条件乙"}]
         tiers.resume(self.flow)
-        self.assertEqual(3, read.call_count)
+        self.assertIn("shared", self.plan["conflicts"])
+        self.assertEqual("tier_hold", self.s["phase"])
+        read.side_effect = None
+        read.return_value = same
+        tiers.resume(self.flow)
+        self.assertEqual(5, read.call_count)
         self.assertEqual("review", self.s["jd_batch_stage"])
         self.assertNotIn("shared", self.plan["candidates"])
 

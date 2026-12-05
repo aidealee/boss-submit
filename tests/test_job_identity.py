@@ -17,6 +17,13 @@ APPROVED = dict(CARD, title="Agent ML 研发", company="示例 科技")
 
 
 class JobIdentity(unittest.TestCase):
+    def test_first_profile_binding_requires_the_complete_displayed_account(self):
+        driver = Browser()
+        with self.assertRaises(BrowserError) as err:
+            driver.check_profile({"user": "Example User Two"}, {"user_name": "Example User"})
+        self.assertEqual("account_mismatch", err.exception.code)
+        self.assertFalse(driver.expected_user)
+
     def align(self, job, *cards):
         driver = Browser()
         with patch.object(driver, "surface", return_value=list(cards)):
@@ -53,7 +60,8 @@ class JobIdentity(unittest.TestCase):
         for field, value in (("job_title", "Agent ML运维"), ("job_title", "Agent ml研发"),
                              ("company", "示例科技集团"), ("jobId", "fictional-id-2"),
                              ("account_name", "Example  User"), ("source_url", URL+"?query=x"),
-                             ("jd_text", "Analyze  ML systems."), ("company", None)):
+                             ("jd_text", "Analyze  ML systems."), ("company", None),
+                             ("experience", "Changed condition"), ("degree", "Changed condition")):
             with self.subTest(field=field, value=value):
                 self.assertFalse(approved_detail_matches(prior, dict(live, **{field: value})))
 
@@ -84,6 +92,11 @@ const run = vm.runInNewContext(fs.readFileSync('page-ops.js', 'utf8'),
 panel.dataset.jobId = job.jobId;
 const detail = () => run(plan, 'detail', job, 'chrome', false);
 const good = detail();
+title.innerText = 'AgentML研发';
+const joinedTitle = detail();
+title.innerText = 'Agent ml研发';
+const differentCase = detail();
+title.innerText = job.title;
 // Both native action decisions see the field in the mounted card at click time.
 const model = card.__vue__.$props.data, start = element(plan.words.start[0]);
 const draft = element(plan.words.draft[0]), send = element(plan.words.send[0]);
@@ -107,6 +120,8 @@ const staleSend = action('send');
 model.salaryDesc = approved.salary_decrypted;
 const validSend = action('send');
 document.children.set(s.dialog, []);
+document.children.set(s.user.split(',')[0].trim(), [element('Account X')]);
+const wrongAccount = run(plan, 'begin', {...job, expectedUser:'AccountX'}, 'chrome', false);
 document.scrollingElement = {scrollTop:0, clientHeight:80, scrollHeight:80};
 card.children.set(s.card_employer, [company]);
 card.children.set(s.card_salary, [element(model.salaryDesc)]);
@@ -132,15 +147,18 @@ const wrongTitle = detail();
 card.__vue__.$props.data.jobName = 'Agent ML运维';
 const wrongCard = detail();
 console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
-  approved.industry, staleBegin, validBegin, staleSend, validSend, clicks, confirmed, ambiguous]));
+  approved.industry, staleBegin, validBegin, staleSend, validSend, clicks, confirmed, ambiguous,
+  joinedTitle, differentCase, wrongAccount]));
 """
         result = subprocess.run(["node", "-e", fixture, json.dumps(APPROVED)], cwd=ROOT, capture_output=True, check=True)
         (good, wrong_id, wrong_company, wrong_title, wrong_card, industry, stale_begin,
-         valid_begin, stale_send, valid_send, clicks, confirmed, ambiguous) = json.loads(result.stdout)
+         valid_begin, stale_send, valid_send, clicks, confirmed, ambiguous, joined_title, different_case,
+         wrong_account) = json.loads(result.stdout)
         self.assertTrue(good["ready"])
         self.assertEqual("panel_id", good["identity_basis"])
-        for rejected in (wrong_id, wrong_company, wrong_title):
+        for rejected in (wrong_id, wrong_company, wrong_title, joined_title, different_case):
             self.assertFalse(rejected["ready"])
+        self.assertEqual("account_mismatch", wrong_account["error"])
         self.assertEqual("job_identity_unverified", wrong_card["error"])
         self.assertEqual("Fixture field at approval", industry)
         self.assertEqual(("stale_job", "stale_job"), (stale_begin["error"], stale_send["error"]))

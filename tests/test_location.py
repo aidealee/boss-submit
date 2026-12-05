@@ -85,6 +85,29 @@ class WorkLocationTests(unittest.TestCase):
         decision["sub"]["location"]["evidence"] = "工作地点为上海"
         self.assertEqual("", approval_reject_reason(job, profile, job, decision))
 
+    def test_contrary_workplace_or_unrelated_duties_cannot_certify_a_missing_city(self):
+        profile = normalize_profile({"location_mode": "target_city", "target_city": "示例甲城"})
+        duties = "负责样本的核验与登记。"
+        job = {"jobId": "fixture", "ready": True, "has_more": False, "jd_section_found": True, "jd_clipped": False,
+               "identity_basis": "panel_id", "title": "样本核验员", "jd_text": duties + "工作地点：示例乙城。"}
+        for quote in (duties, "工作地点：示例乙城"):
+            decision = {"decision": "APPROVE", "sub": {"location": {"verdict":"PASS", "evidence":quote}}}
+            with self.subTest(quote=quote):
+                self.assertIn("工作地点尚未取证", approval_reject_reason(job, profile, job, decision))
+        job["location"] = "示例甲城·样例街道"
+        decision["sub"]["location"]["evidence"] = "样例街道"
+        self.assertEqual("", approval_reject_reason(job, profile, job, decision))
+
+    def test_verified_short_city_field_satisfies_active_place_gate(self):
+        profile = {"location_mode":"target_city", "target_city":"甲城"}
+        duties = "负责库位样本的核验以及登记。"
+        job = {"jobId":"sample", "city":"甲城", "salary":"3K", "jd_text":duties, "identity_basis":"panel_id",
+               "ready":True, "has_more":False, "jd_section_found":True, "jd_clipped":False}
+        fields = {k: {"verdict":"PASS", "evidence":duties} for k in ("function","direction")}
+        fields.update(location={"verdict":"PASS","evidence":"甲城"}, salary={"verdict":"PASS","evidence":"3K"})
+        result = validate_decision({"decision":"APPROVE","sub":fields}, duties, "enforce", profile=profile, job=job)
+        self.assertTrue(result["ok"], result)
+
     def test_only_active_evidence_criteria_are_required(self):
         parts = {"function": "负责算法模型设计以及工程验证工作", "salary": "岗位实习日薪二百元",
                  "direction": "围绕算法平台开发独立维护训练工具"}

@@ -262,6 +262,19 @@ class RoundRevision(unittest.TestCase):
         self.assertEqual(revised, job["review_criteria"])
         self.assertEqual([], self.bridge.contacts)
 
+    def test_superseded_criteria_during_a_hold_reuse_the_unchanged_reviews(self):
+        self.start(goal=2)
+        self.review_sources()
+        self.bridge.unconfirmed.add("high")
+        self.contact_next("high")
+        old = self.state
+        self.patch_round(plan={"review_criteria": "Transient synthetic requirement."})
+        self.patch_round(revision=1, plan={"review_criteria": old["round_plan"].get("review_criteria")})
+        pending = self.state["pending_revision"]
+        self.assertFalse(pending["rediscover"])
+        self.assertEqual(old["jd_reviews"], self.state["jd_reviews"])
+        self.assertEqual("reconcile", self.step("status")["pending_revision"]["next"])
+
     def test_goal_change_during_native_wave_keeps_previously_joined_reviews(self):
         native.NativeSubagents.start(self)
         first = self.step("subagent-dispatch")
@@ -291,6 +304,21 @@ class LegacyDailyRevision(unittest.TestCase):
     approval = staticmethod(serial.RoundWorkflow.approval)
     contacts = serial.RoundWorkflow.contacts
     patch_round = RoundRevision.patch_round
+
+    def test_cumulative_goal_only_keeps_the_active_approval(self):
+        self.step("init")
+        self.step("confirm")
+        self.review(["early-card", "spare-card"])
+        job_id = self.step("read")["job"]["jobId"]
+        old = self.state
+        self.patch_round(round_id=old["session_id"], profile={"daily_target": old["daily_target"] + 1})
+        updated = self.state
+        self.assertEqual(old["phase"], updated["phase"])
+        self.assertEqual(old["daily_target"] + 1, updated["daily_target"])
+        self.assertEqual(old["jd_reviews"], updated["jd_reviews"])
+        self.assertEqual(old["decision"], updated["decision"])
+        self.assertEqual(job_id, updated["current_jd"]["jobId"])
+        self.assertEqual([], self.contacts())
 
     def test_serial_daily_round_counts_its_prior_receipt_when_adopting_a_round_target(self):
         self.step("init")

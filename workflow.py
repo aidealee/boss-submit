@@ -12,9 +12,9 @@ import round_revision
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
-from policy import (LABELS, approval_reject_reason, clean_keyword, decision_metadata, decision_prompt,
+from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadata, decision_prompt,
                     keyword_evaluation, parse_salary_max_k, search_city_code,
-                    startup_selfcheck, validate_decision, validate_full_jd_decision,
+                    startup_selfcheck, validate_full_jd_decision,
                     validate_immediate_match, work_city)
 from reporting import write_report
 from round_plan import configure_round
@@ -292,10 +292,11 @@ class Workflow:
         return str(write_report(self.root, self.s.get("session_id", ""), target=self.s.get("daily_target"),
                                 state=self.s, plan_version=self.plan["plan_version"]))
 
-    def target_progress(self, state=None, *, cumulative=None):
+    def target_progress(self, state=None, *, cumulative=None, confirmed=None):
         state = self.s if state is None else state
         if state.get("round_id"):
-            confirmed = self.ledger.confirmed_round_success(state["round_id"]) + state.get("legacy_round_confirmed", 0)
+            if confirmed is None:
+                confirmed = self.ledger.confirmed_round_success(state["round_id"]) + state.get("legacy_round_confirmed", 0)
             target = state["round_target"]
             return {"target_basis": "round.confirmed", "round_id": state["round_id"], "round_target": target,
                     "round_confirmed": confirmed, "remaining": max(0, target - confirmed)}
@@ -394,9 +395,10 @@ class Workflow:
                 ("finish" if self.s.get("target_met") else "人工处理后 init --ack-risk")),
                 "finished": "init"}.get(phase, "status")
 
-    def status(self):
+    def status(self, *, stats=None):
         s = self.s
-        stats = self.ledger.stats(s.get("session_id", ""))
+        if stats is None:
+            stats = self.ledger.stats(s.get("session_id", ""), include_audit=True, round_id=s.get("round_id"))
         summary = {k: s.get(k) for k in ("session_id", "date", "phase", "tab_id", "started_at",
                    "stop_reason", "stop_label", "stop_detail", "stop_at", "stop_manual", "target_met",
                        "daily_target", "direction_makeup", "current_index", "total_scrolls_all", "total_batches_all", "total_new_all")}
@@ -423,7 +425,11 @@ class Workflow:
         summary.update({key: stats[key] for key in ("today", "session", "cumulative", "conflicts", "sources")})
         if not s.get("round_id"):
             summary["remaining_today"] = max(0, (s.get("daily_target") or 0) - stats["today"]["success"])
-        summary.update(self.target_progress(cumulative=stats["cumulative"]["success"]))
+        confirmed = None
+        if s.get("round_id"):
+            progress = stats.get("round_progress")
+            confirmed = progress["confirmed"] if progress else stats["round_confirmed"] + s.get("legacy_round_confirmed", 0)
+        summary.update(self.target_progress(cumulative=stats["cumulative"]["success"], confirmed=confirmed))
         return summary
 
     def set_tab(self, info):
@@ -993,22 +999,18 @@ class Workflow:
             raise ValueError("最终决策须为 APPROVE 或 REJECT。需要补读 JD 时执行 read --reread。")
         if getattr(a, "priority", None) is not None:
             data["priority"] = a.priority
-        warnings = []
-        for key in ("sub","evidence"):
-            path, raw = getattr(a, key+"_file"), getattr(a, key+"_json")
-            parsed = None
-            if path:
+        for key in ("sub", "evidence"):
+            path, raw = getattr(a, key + "_file"), getattr(a, key + "_json")
+            if raw is not None:
                 try:
-                    parsed = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError) as exc:
-                    warnings.append(f"--{key}-file 不可读：{exc}")
-            if parsed is None and raw:
-                try:
-                    parsed = json.loads(raw)
+                    data[key] = json.loads(raw)
                 except ValueError as exc:
-                    warnings.append(f"--{key}-json 无效：{exc}")
-            if parsed:
-                data[key] = parsed
+                    raise ValueError(f"--{key}-json 无效：{exc}") from exc
+            if path is not None:
+                try:
+                    data[key] = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"--{key}-file 不可读或 JSON 无效：{exc}") from exc
         if a.decision_file and not data.get("jobId"):
             raise ValueError("决策文件缺少 jobId，无法归属到当前已读岗位。")
         if (data.get("jobId", job["jobId"]) != job["jobId"] or
@@ -1031,7 +1033,7 @@ class Workflow:
         missing = [f"sub.{key}" for key in required if not sub.get(key)] if isinstance(sub, dict) else ["sub"]
         self.s.update(decision=data, phase="decide")
         self.save()
-        return {"next": self.next_step(), "decision": data, "warnings": warnings, "missing_fields": missing,
+        return {"next": self.next_step(), "decision": data, "warnings": [], "missing_fields": missing,
                 "jd_file": str(self.cp.view_path("current_jd.json"))}
 
     def audit(self, decision, gate):
@@ -1096,6 +1098,13 @@ class Workflow:
 
     def complete(self, row):
         s = self.s
+        job = self.job()
+        intent = s.get("inflight") or {}
+        if (row["jobId"] != job["jobId"] or row["session_id"] != s["session_id"]
+                or (intent and row.get("round_id") != intent.get("round_id"))):
+            if intent:
+                raise ValueError("原操作的台账与正在核账的岗位或轮次不符，保留发送意图。")
+            return full_jd.incomplete(self, job, "operation_conflict", "原操作编号已有另一岗位或会话的记录，需核实。")
         i = s["next_index"]
         if i not in s["processed"]:
             s["processed"].append(i)
@@ -1155,24 +1164,15 @@ class Workflow:
             return full_jd.incomplete(self, job, "job_identity_unverified", "原来源身份冲突仍未解决。")
         if s["jd_batch_stage"] == "review":
             return full_jd.review_decision(self, job, jd, decision)
-        if self.ledger.seen(job["jobId"]):
-            previous = self.ledger.get_operation(self.operation_id())
-            if previous:
-                return self.complete(previous)
-            return full_jd.skip(self, job, "duplicate", "already_recorded", "本批核查后，台账已有该岗位的沟通或待核对记录。")
-        gate = validate_decision(decision, jd.get("jd_text", ""), profile=self.profile, job=jd)
-        self.audit(decision, gate)
-        if decision["decision"] == "APPROVE":
-            reason = ""
-            if self.ledger.seen(job["jobId"]):
-                reason = "重复投递拦截，已有投递记录或回执待核对"
-            elif gate.get("forced_decision") == "REJECT":
-                reason = "取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
-            else:
-                reason = approval_reject_reason(job, self.profile, jd, decision)
-            if reason:
-                decision.update(decision="REJECT", reason=reason, automatic=True)
         op = self.operation_id()
+        previous = self.ledger.get_operation(op)
+        if previous:
+            return self.complete(previous)
+        if self.ledger.seen(job["jobId"]):
+            return full_jd.skip(self, job, "duplicate", "already_recorded", "本批核查后，台账已有该岗位的沟通或待核对记录。")
+        effective, gate = apply_review_policy(job, self.profile, jd, decision)
+        self.audit(decision, gate)
+        decision = effective
         if decision["decision"] == "REJECT":
             row = self.commit(job, decision, "rejected", decision["reason"], op)
             return self.complete(row)
@@ -1286,7 +1286,7 @@ class Workflow:
                     return {"needs_user": True, "pending": pending, **self.target_progress(),
                             "instructions": "核实原沟通记录后，使用 --job-id、--operation-id、--outcome 和 --reason 登记结果。"}
                 raise ValueError("当前没有中断的发送。核对已记账的未知结果时请提供 --job-id。")
-            outstanding = [r for r in self.ledger.stats()["unresolved_attempts"] if r["jobId"] == self.args.job_id]
+            outstanding = self.ledger.unresolved_attempts(job_id=self.args.job_id)
             if self.args.operation_id:
                 outstanding = [r for r in outstanding if r["operation_id"] == self.args.operation_id]
             if len(outstanding) > 1:
@@ -1331,9 +1331,6 @@ class Workflow:
                 or (s.get("current_jd") or {}).get("jobId") != key):
             raise ValueError("发送意图、待处理岗位与原审批无法对应，保留断点等待核对。")
         if found:
-            if (found["jobId"] != key or found["session_id"] != s["session_id"]
-                    or found.get("round_id") != intent.get("round_id")):
-                raise ValueError("原操作的台账与待核对岗位或轮次不符，保留断点。")
             return self.complete(found)
         row = self.commit(job, s["decision"], self.args.outcome, self.args.reason, op, receipt={"manual":True})
         if s.get("stop_reason") == "interrupted_delivery":
@@ -1613,9 +1610,8 @@ class Workflow:
 
     def finish(self):
         s = self.s
-        path = self.report()
         if not s or s.get("inflight") or s["phase"] == "finished":
-            return {"report":path, "phase":s.get("phase"), "next":self.next_step(), **self.target_progress()}
+            return {"report":self.report(), "phase":s.get("phase"), "next":self.next_step(), **self.target_progress()}
         blocked = s["phase"] == "halted" and not s.get("target_met")
         if s.get("round_plan") and s.get("stop_reason") == "profile_changed":
             blocked = False
@@ -1637,8 +1633,9 @@ class Workflow:
             s["phase"] = "finished"
         s["finish_note"] = self.args.reason or s["stop_label"] or "任务收尾"
         self.save()
+        path = self.report()
         self.log("finish", report=path, detail=s["finish_note"])
-        return {"report":self.report(), "stop":s["stop_reason"], "page":cleanup, "phase":s["phase"],
+        return {"report":path, "stop":s["stop_reason"], "page":cleanup, "phase":s["phase"],
                 **self.target_progress()}
 
     def run(self):
@@ -1680,7 +1677,9 @@ class Workflow:
         if a.step == "import-history":
             if not a.source_dir:
                 raise ValueError("请用 --source-dir 指定旧台账目录。")
-            return self.ledger.import_history(Path(a.source_dir).expanduser().resolve())
+            result = self.ledger.import_history(Path(a.source_dir).expanduser().resolve())
+            result["report"] = self.report()
+            return result
         if a.step == "probe-read":
             if (s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}
                     and s.get("phase") in {"finished", "halted"}

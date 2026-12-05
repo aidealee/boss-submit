@@ -1,6 +1,7 @@
 """Local screening and Dot decision contract. Browser and storage are owned by the runner."""
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import unicodedata
 from calendar import monthrange
 from collections import Counter
 from datetime import date, datetime
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
@@ -86,7 +88,60 @@ def rule_status():
             "version": config["version"]}
 
 
-def startup_selfcheck():
+_OFFLINE_MODULES = {"eval", "judge_baseline", "replay", "goldset_build"}
+
+
+def _check_source(path, source):
+    critical = []
+    nodes = ast.walk(ast.parse(source, filename=str(path)))
+    for node in nodes:
+        names = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or "", *(alias.name for alias in node.names)]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            owner = node.func.value
+            if node.func.attr in ("insert", "append", "extend") and isinstance(owner, ast.Attribute) and owner.attr == "path":
+                if any(isinstance(part, ast.Constant) and isinstance(part.value, str) and
+                       "eval" in re.split(r"[/\\]", part.value) for part in ast.walk(node)):
+                    critical.append(f"{path.name} 将离线目录加入模块路径。")
+        if any(_OFFLINE_MODULES.intersection(name.split(".")) for name in names):
+            critical.append(f"{path.name} 导入了离线评估模块。")
+    return critical
+
+
+def _check_package(cache_dir):
+    """Reuse a successful import audit only when every runtime source byte still matches."""
+    from storage import read_json, write_json
+    paths = sorted([*ROOT.glob("*.py"), *(ROOT / "scripts").glob("*.py")])
+    sources = [(path, path.read_bytes()) for path in paths]
+    fingerprint = hashlib.sha256(sys.implementation.cache_tag.encode())
+    for path, source in sources:
+        fingerprint.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + hashlib.sha256(source).digest())
+    digest = fingerprint.hexdigest()
+    cache = Path(cache_dir) / ".source-audit.json" if cache_dir is not None else None
+    if cache is not None:
+        try:
+            if read_json(cache) == {"sha256": digest}:
+                return []
+        except (OSError, ValueError):
+            pass
+    critical = []
+    for path, source in sources:
+        try:
+            critical.extend(_check_source(path, source))
+        except (SyntaxError, UnicodeError, ValueError) as exc:
+            critical.append(f"{path.name} 无法检查。{exc}")
+    if cache is not None and not critical:
+        try:
+            write_json(cache, {"sha256": digest})
+        except OSError:
+            pass  # A read-only data directory can still validate the package.
+    return critical
+
+
+def startup_selfcheck(cache_dir=None):
     critical, warnings = [], []
     try:
         config, fallback = _read_rules()
@@ -106,27 +161,11 @@ def startup_selfcheck():
                 critical.append(f"{field} 缺少取证字数。")
     except (OSError, ValueError, KeyError, TypeError) as error:
         critical.append(f"无法载入基础规则。{error}")
-    offline = {"eval", "judge_baseline", "replay", "goldset_build"}
-    for path in (*ROOT.glob("*.py"), *(ROOT / "scripts").glob("*.py")):
-        try:
-            nodes = ast.walk(ast.parse(path.read_text(encoding="utf-8-sig")))
-            for node in nodes:
-                names = []
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    names = [node.module or "", *(alias.name for alias in node.names)]
-                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    owner = node.func.value
-                    if node.func.attr in ("insert", "append", "extend") and isinstance(owner, ast.Attribute) and owner.attr == "path":
-                        if any(isinstance(part, ast.Constant) and isinstance(part.value, str) and
-                               "eval" in re.split(r"[/\\]", part.value) for part in ast.walk(node)):
-                            critical.append(f"{path.name} 将离线目录加入模块路径。")
-                if any(offline.intersection(name.split(".")) for name in names):
-                    critical.append(f"{path.name} 导入了离线评估模块。")
-        except (OSError, SyntaxError, UnicodeError) as error:
-            critical.append(f"{path.name} 无法检查。{error}")
-    if any(offline.intersection(name.split(".")) for name in sys.modules):
+    try:
+        critical.extend(_check_package(cache_dir))
+    except OSError as error:
+        critical.append(f"无法读取运行源码。{error}")
+    if any(_OFFLINE_MODULES.intersection(name.split(".")) for name in sys.modules):
         critical.append("进程中已载入离线评估模块。")
     return {"ok": not critical, "critical": critical, "warnings": warnings}
 
@@ -225,9 +264,14 @@ def normalize_profile(profile, *, require_browser=True):
     return profile
 
 
-_NUMBER = r"\d+(?:\.\d+)?"
-_RANGE = re.compile(rf"({_NUMBER})\s*-\s*({_NUMBER})\s*[Kk千]")
-_AMOUNT = re.compile(rf"({_NUMBER})\s*[Kk千]")
+# Parse the entire salary field. A partial numeric match cannot establish a monthly upper bound.
+_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_PAY_UNIT = r"(?:[kK]|千元?|万元?|元)"
+_PAY_RANGE = re.compile(
+    rf"(?P<monthly>月薪)?\s*(?P<lo>{_NUMBER})\s*(?P<lo_unit>{_PAY_UNIT})?"
+    rf"(?:\s*[-–—~～至到]\s*(?P<hi>{_NUMBER})\s*(?P<hi_unit>{_PAY_UNIT})?)?"
+    r"\s*(?P<period>/\s*月|每月)?(?:\s*[·•]\s*(?P<months>\d+)\s*薪)?"
+)
 _SHORT_PAY = re.compile(r"(?:元|块|千|万|K)?\s*(?:[/／每]\s*(?:小时|时|天|日|周|次|单)|(?:小时|日|周|次|时)薪)")
 
 
@@ -235,15 +279,25 @@ def _width(text):
     return unicodedata.normalize("NFKC", str(text or ""))
 
 
-def salary_bounds(salary):
-    """Monthly salary in thousands of yuan, or (0, 0) if unknown / paid by another unit."""
-    text = str(salary or "").replace("·", " ").replace("薪", "")
-    interval = _RANGE.search(text)
-    if interval:
-        return tuple(map(float, interval.groups()))
-    amount = _AMOUNT.search(text)
-    value = float(amount[1]) if amount else 0.0
-    return value, value
+def salary_bounds(salary, *, explicit_monthly=False):
+    """Return a closed monthly range in K. Unknown units, periods or open ends yield (0, 0)."""
+    match = _PAY_RANGE.fullmatch(_width(salary).strip())
+    if not match:
+        return 0.0, 0.0
+    monthly = bool(match["monthly"] or match["period"])
+    if explicit_monthly and (not monthly or match["months"]):
+        return 0.0, 0.0
+    left = match["lo_unit"] or match["hi_unit"]
+    right = match["hi_unit"] or left
+    # Bare K/千 is the conventional BOSS monthly field. Unmarked 元/万 may refer to another period.
+    if not left or (not monthly and not match["months"] and any(u[0] not in "Kk千" for u in (left, right))):
+        return 0.0, 0.0
+    def in_thousands(amount, unit):
+        scale = {"元": Decimal("0.001"), "万": 10}.get(unit[0], 1)
+        return float(Decimal(amount.replace(",", "")) * scale)
+    low = in_thousands(match["lo"], left)
+    high = in_thousands(match["hi"] or match["lo"], right)
+    return (low, high) if 0 < low <= high and math.isfinite(high) else (0.0, 0.0)
 
 
 def parse_salary_min_k(salary):
@@ -295,27 +349,55 @@ _NON_ROLE_HEADING = re.compile(
     r"\b(?:former|previous(?:ly)?|prior|past|experience|worked|was|were|as|manage[ds]?|mentor(?:ing|ed)?)\b", re.I)
 
 
+# Qualifiers describe applicants or supervised staff, rather than the job's own employment type.
+_INCIDENTAL_INTERN = re.compile(
+    r"(?:不(?:接受|招(?:收|聘)?|考虑)|非)\s*实习(?:生|岗位|岗)?|"
+    r"(?:带教|指导|辅导|培训|管理|对接|协助|培养)\s*实习生|"
+    r"实习(?:生)?(?:经验|经历|带教|导师|辅导员|指导(?:师|老师)|培训师)")
+_NEGATED_PART_TIME = re.compile(r"(?:不(?:招收|招|接受|考虑)|非|拒绝)\s*兼职")
+
+
 def _employment_type(title, body):
-    """Use the position's own title and JD. Pay frequency and experience requirements are not role declarations."""
+    """Distinguish declarations about this position from mentions of other staff and past roles."""
     lines = body.lstrip().splitlines()
     heading = lines[0].strip() if lines else ""
     internship_heading = _INTERN_HEADING.fullmatch(heading) and not _NON_ROLE_HEADING.search(heading)
-    if "兼职" in title or _PART_TIME_ROLE.search(body) or (internship_heading and "兼职" in heading):
+    if "兼职" in _NEGATED_PART_TIME.sub("", title) or _PART_TIME_ROLE.search(body) or (internship_heading and "兼职" in heading):
         return "part_time"
     if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(body):
         return "regular"
-    if "实习" in title or _INTERN_ROLE.search(body) or internship_heading:
+    if "实习" in _INCIDENTAL_INTERN.sub("", title) or _INTERN_ROLE.search(body) or internship_heading:
         return "internship"
     return "unknown"
 
 
+def _short_pay(salary):
+    value = _width(salary)
+    return bool(_SHORT_PAY.search(value) or any(unit in value for unit in rules()["non_monthly"]))
+
+
 def _part_time(job, jd=""):
-    title = _width(job.get("title"))
+    title = _width(job.get("job_title") or job.get("title"))
     kind = _employment_type(title, _width(jd or job.get("jd_text")))
     if kind == "internship":
         return False
-    return (kind == "part_time" or bool(_hit(title, rules()["part_time_words"]))
-            or bool(_SHORT_PAY.search(_width(job.get("salary")))))
+    return (kind == "part_time" or bool(_hit(_NEGATED_PART_TIME.sub("", title), rules()["part_time_words"]))
+            or _short_pay(job.get("salary_decrypted") or job.get("salary")))
+
+
+def _workplaces(profile):
+    city = work_city(profile)
+    return [city, *profile.get("location_allow", rules()["location_allow"])] if city else []
+
+
+def _workplace_quote(job, profile, quote):
+    """A missing city field needs a source explicitly connecting the job to an allowed place."""
+    places = [_normal(place) for place in _workplaces(profile)]
+    address = _normal(job.get("location"))
+    body = _normal(job.get("jd_text"))
+    quote = _normal(quote)
+    return bool(quote and (quote in body and any(place in quote for place in places)
+                           or quote in address and any(place in address for place in places)))
 
 
 def _inconsistent_city(title, allowed):
@@ -366,11 +448,8 @@ def rule_screen(job, profile):
     title = str(job.get("job_title") or title)
     salary = str(job.get("salary_decrypted") or salary)
     kind = _employment_type(_width(title), jd)
-    # A title advertising both an internship and part-time work keeps its prior part-time checks.
-    internship = kind == "internship" or (kind == "part_time" and "实习" in title)
-    part_time = internship and kind == "part_time"
-    non_monthly = any(unit in salary for unit in r["non_monthly"])
-    if non_monthly and not internship:
+    internship = kind == "internship"
+    if _short_pay(salary) and not internship:
         return reject("非月薪", salary)
     pt_allowed = profile.get("part_time_policy", {}).get("allowed")
     if kind == "part_time" and pt_allowed is False:
@@ -379,7 +458,8 @@ def rule_screen(job, profile):
     if kind == "part_time" and pt_allowed is True and _employment_type("", jd) == "part_time":
         base_exclude = [word for word in base_exclude if word != "兼职"]
     for name, value, words in (
-        ("标题硬排除", title, base_exclude + (profile.get("t_exclude") or [])),
+        ("标题硬排除", _NEGATED_PART_TIME.sub("", title), base_exclude),
+        ("标题硬排除", title, profile.get("t_exclude") or []),
         ("画像黑名单", title, profile.get("black_title") or []),
     ):
         word = _hit(value, words)
@@ -397,7 +477,7 @@ def rule_screen(job, profile):
         word = _hit(f"{company} {title}", r["education"])
         if word:
             return reject("培训机构排除", word)
-    allowed = [target, *profile.get("location_allow", r["location_allow"])] if target else []
+    allowed = _workplaces(profile)
     if allowed and city and not _hit(city, allowed):
         return reject("城市不符", city)
     named = _inconsistent_city(title, allowed) if allowed else ""
@@ -405,8 +485,6 @@ def rule_screen(job, profile):
         return reject("城市不符", named)
     if target and not city:
         return review("地点未取证", "须从详情核实实际工作地点")
-    if part_time:
-        return review("兼职待核", "核对本轮明确指定的兼职要求")
     threshold = profile.get("min_salary_k", 0)
     lo, hi = salary_bounds(salary)
     if threshold and lo and hi and hi < threshold:
@@ -431,8 +509,8 @@ def approval_reject_reason(job, profile, jd, decision):
     if result["verdict"] == "REJECT":
         return result["reason"]
     if result["rule"] == "地点未取证":
-        quoted = _normal(((decision.get("sub") or {}).get("location") or {}).get("evidence") or "")
-        if not quoted or not any(quoted in _normal(text) for text in (body, details.get("location") or "")):
+        quoted = ((decision.get("sub") or {}).get("location") or {}).get("evidence")
+        if not _workplace_quote(details, profile, quoted):
             return "工作地点尚未取证，请核对本岗实际地址或完整 JD 中的驻场要求。"
     return decision_override(details, profile, body, decision)
 
@@ -444,9 +522,9 @@ def decision_prompt(profile):
     mins = r["evidence"]["min_chars"]
     city = work_city(profile)
     fields.update(target_city=city, location_mode=location_mode(profile))
-    allowed = [city, *profile.get("location_allow", r["location_allow"])] if city else []
+    allowed = _workplaces(profile)
     location_rule = ("地点：本轮可接受的实际工作地点为" + "、".join(allowed)
-                     + "。核对岗位地址和 JD 明示的驻场要求。缺少地点记 UNKNOWN。" if city else
+                     + "。核对岗位地址和 JD 明示的驻场要求。岗位未标明城市时，引文须能从岗位地址或正文定位到可接受的工作地。缺少地点记 UNKNOWN。" if city else
                      "地点：本轮工作地点不限。异地、驻场或未写地址均不触发地点排除；sub.location 填 PASS，允许 evidence 为空。")
     schema = {name: {"verdict": "PASS | REJECT | UNKNOWN", "evidence": "一段连续原文或空串"} for name in LABELS}
     return "\n".join([
@@ -585,7 +663,10 @@ def validate_decision(decision, jd_text, mode=None, *, profile=None, job=None):
             hit = bool(normalized) and (normalized in content or field_pay_quote or
                                         (key == "location" and any(normalized in text for text in address)))
             length, minimum = len(normalized), config["min_chars"][key]
-            ok = hit and (length >= minimum or field_pay_quote)
+            field_place_quote = (key == "location" and job and complete_review_detail(job)
+                                 and normalized in address and profile is not None
+                                 and any(_normal(place) in normalized for place in _workplaces(profile)))
+            ok = hit and (length >= minimum or field_pay_quote or bool(field_place_quote))
             report[key] = {"label": label, "verdict": verdict, "evidence_len": length, "hit": hit, "ok": ok}
             if name == "APPROVE":
                 complete = complete and ok
@@ -603,6 +684,18 @@ def validate_decision(decision, jd_text, mode=None, *, profile=None, job=None):
     return {"ok": ok, "mode": selected, "evidence_ok": complete, "errors": errors, "warnings": warnings,
             "forced_decision": None if ok else "REJECT", "sub_report": report,
             "prompt_version": data.get("prompt_version", "")}
+
+
+def apply_review_policy(job, profile, jd, decision):
+    """Evaluate a proposal identically when staging and before sending; keep the original for audit."""
+    gate = validate_decision(decision, jd["jd_text"], profile=profile, job=jd)
+    effective = dict(decision)
+    if decision["decision"] == "APPROVE":
+        reason = ("取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
+                  if gate["forced_decision"] == "REJECT" else approval_reject_reason(job, profile, jd, decision))
+        if reason:
+            effective.update(decision="REJECT", reason=reason, automatic=True)
+    return effective, gate
 
 
 def _company_old_enough(text, today, minimum):

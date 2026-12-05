@@ -134,13 +134,15 @@ def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expec
             if (not bound_url or bound_url != driver.expected_url or
                     (source_tab_id is not None and (type(source_tab_id) is not int or source_tab_id != driver.tab_id))):
                 raise BrowserError("wrong_landing", "审批来源与活动串行断点绑定的标签或列表不一致")
+        if data.get("pending_page"):
+            raise BrowserError("page_filter_unverified", "当前来源尚未绑定，请先从串行断点恢复筛选。")
         try:
-            current = driver.resume()
+            current = flow.check_current_page()
         except BrowserError as exc:
             if not repair or exc.code!="stale_page":
                 raise
             target = data.get("target_page")
-            if not target or data.get("pending_page"):
+            if not target:
                 raise BrowserError("stale_page", "待绑定或旧格式来源需通过串行 resume 恢复") from exc
             keyword = target.get("keyword", data.get("page", {}).get("current_keyword")) or None
             current = flow.recover_bound_source(target, keyword, target.get("applied_filters") or flow.page_filters(keyword))
@@ -156,7 +158,7 @@ def page(args, root, *, repair=False, source_url=None, source_tab_id=None, expec
                 if not repair or exc.code != "stale_page":
                     raise
                 current = driver.open(p)
-    verify_list_profile(driver, current, p)
+        verify_list_profile(driver, current, p)
     clear_location_stop(root, held)
     return driver, current
 

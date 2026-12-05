@@ -158,7 +158,7 @@
     account = header.match(/(?:你好|欢迎)[，,\s]+([^\n，,。!！]{1,16})(?:[\n，,。!！]|$)/)?.[1]?.trim() || "";
   }
   const city = text(first(s.city));
-  if (job.expectedUser && (account || !["inspect","filter_state"].includes(op)) && compact(account)!==compact(job.expectedUser)) {
+  if (job.expectedUser && (account || !["inspect","filter_state"].includes(op)) && account!==job.expectedUser) {
     return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
   }
   // Resolve a filter by its group and exact accessible label. Job cards and
@@ -393,10 +393,18 @@
     return failure("job_identity_unverified", "当前卡片的岗位 ID 与标题、公司未能同时核实");
   }
   const target = sameId.find(row => row.info.page_order === job.page_order) || sameId[0];
-  const titleGroup = cards.filter(row => compact(row.info.title) === compact(target.info.title));
+  if (op === "locate") {
+    if (dialogs.length) return failure("selector_broken", "当前有对话框遮挡岗位卡片，需先确认其内容");
+    const before = target.el.getBoundingClientRect();
+    target.el.scrollIntoView({block:"center",behavior:"instant"});
+    const after = target.el.getBoundingClientRect();
+    return {moved: before.top !== after.top || before.left !== after.left};
+  }
+  const titleKey = displayNameKey(target.info.title);
+  const titleGroup = cards.filter(row => displayNameKey(row.info.title) === titleKey);
   const duplicateTitle = new Set(titleGroup.map(row => row.info.jobId)).size > 1;
   const panels = all(s.panels).filter(visible);
-  const titled = panels.filter(el => compact(text(first(s.panel_title, el))) === compact(target.info.title));
+  const titled = panels.filter(el => displayNameKey(text(first(s.panel_title, el))) === titleKey);
   const scopeWithBody = titled.filter(el => first(s.body, el));
   const scopes = scopeWithBody.length ? scopeWithBody : titled;
   const leaves = scopes.filter(el => !scopes.some(child => child !== el && el.contains(child)));
@@ -423,7 +431,7 @@
   }
   const identities = leaves.map(panelIdentity);
   const compatible = identities.filter(p => (!p.ids.size || p.ids.size === 1 && p.ids.has(jobId)) &&
-    (!p.company || !target.info.company || compact(p.company) === compact(target.info.company)));
+    (!p.company || !target.info.company || displayNameKey(p.company) === displayNameKey(target.info.company)));
   const bound = compatible.filter(p => p.ids.has(jobId));
   const pool = bound.length ? bound : compatible;
   const candidate = pool.length === 1 ? pool[0] : null;
@@ -433,7 +441,12 @@
   const panelText = text(panel);
   // Custom templates can expose the JD as plain panel text after a section heading.
   // Keep action labels out of the comparison so receipt-button changes are harmless.
-  const lines = panelText.split("\n").map(plain).filter(Boolean);
+  const beforeRelated = values => {
+    const index = values.findIndex(line=>/^(?:相似职位|推荐职位)[：:]?$/.test(line.trim()));
+    return index < 0 ? values : values.slice(0, index);
+  };
+  const panelLines = panelText.split("\n").map(plain).filter(Boolean);
+  const lines = beforeRelated(panelLines);
   const heading = lines.findIndex(line=>w.jd_headings.includes(line.replace(/[：:]$/,"")));
   const controls = new Set([...w.start,...w.contacted,...w.expand,...w.send,...w.stay]);
   const metadata = new Set([target.info.title,target.info.salary,target.info.company,target.info.city,
@@ -442,11 +455,14 @@
   let jd = "";
   let descriptionNodes = [];
   if (panel) {
-    const candidates = all(s.body,panel).filter(visible);
+    const primaryText = lines.join("\n");
+    const candidates = all(s.body,panel).filter(node=>visible(node) &&
+      (lines === panelLines || primaryText.includes(text(node).split("\n").map(plain).filter(Boolean).join("\n"))));
     descriptionNodes = candidates.filter(node=>!candidates.some(parent=>parent!==node && parent.contains(node)));
     const beforeFooter = values => {
+      values = beforeRelated(values);
       const lastHeading = values.findLastIndex(line=>w.jd_headings.includes(line.trim().replace(/[：:]$/,"")));
-      const end = values.findIndex((line,i)=>i > lastHeading && /^(?:公司介绍|公司信息|工商信息|工作地址|相似职位|推荐职位)[：:]?$/.test(line.trim()));
+      const end = values.findIndex((line,i)=>i > lastHeading && /^(?:公司介绍|公司信息|工商信息|工作地址)[：:]?$/.test(line.trim()));
       return end < 0 ? values : values.slice(0,end);
     };
     const bodyText = beforeFooter(descriptionNodes.map(text).filter(Boolean).join("\n").split("\n")).join("\n");
@@ -459,11 +475,10 @@
       jd = bodyText;
     }
   }
-  if (op === "locate" || op === "select") {
+  if (op === "select") {
     const baseline = {title:panelTitle || "",body:jd || ""};
     if (dialogs.length) return failure("selector_broken", "当前有对话框遮挡岗位卡片，需先确认其内容");
-    if (op === "locate") target.el.scrollIntoView({block:"center",behavior:"instant"});
-    else target.el.click();
+    target.el.click();
     return baseline;
   }
   const buttonInPanel = panel && first(s.start_chat,panel);
@@ -478,10 +493,10 @@
   const panelCompany = candidate?.company;
   const activeIds = new Set(cards.filter(row => [row.el,row.wrapper].some(el => el.matches(s.active_card))).map(row => row.info.jobId));
   const selected = activeIds.size === 1 && activeIds.has(jobId);
-  const sameTitle = Boolean(panelTitle && compact(panelTitle)===compact(target.info.title));
-  const sameCompany = Boolean(panelCompany && target.info.company && compact(panelCompany)===compact(target.info.company));
+  const sameTitle = Boolean(panelTitle && displayNameKey(panelTitle)===titleKey);
+  const sameCompany = Boolean(panelCompany && target.info.company && displayNameKey(panelCompany)===displayNameKey(target.info.company));
   const sameEmployer = titleGroup.filter(c => !sameCompany || !c.info.company ||
-    compact(c.info.company)===compact(target.info.company));
+    displayNameKey(c.info.company)===displayNameKey(target.info.company));
   const matches = new Set(sameEmployer.map(c=>c.info.jobId));
   const reportedPay = panel && compact(decode(text(first(s.panel_salary, panel))));
   const reportedArea = panel && compact(text(first(s.panel_city, panel)));
@@ -551,25 +566,29 @@
   }
   const verifiedFields = () => {
     const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
+    const tags = values(s.panel_tags,panel);
     return {job_title:panelTitle, company:panelCompany || target.info.company,
+      experience:tags.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
+      degree:tags.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
       salary:rawSalary, salary_decrypted:decode(rawSalary), city:text(first(s.panel_city,panel)) || target.info.city,
       location:target.info.location, industry:target.info.industry, stage:target.info.stage, scale:target.info.scale};
   };
   if (op==="detail") {
-    const fields = values(s.panel_tags,panel);
     const boss = first(s.panel_boss,panel);
     const details = verifiedFields();
-    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(panelText),account_name:account,
+    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),account_name:account,
       jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),
-      ...details,experience:fields.find(t=>/经验|[0-9一二三五十]+年/.test(t))||target.info.experience,
-      degree:fields.find(t=>/大专|本科|硕士|博士|中专|学历|高中/.test(t))||target.info.degree,
+      ...details,
       boss_name:boss ? text(first(s.panel_boss_name,boss)) || text(boss).split("\n")[0] : "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""};
   }
   if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
   if ((op==="begin" || op==="send") && job.approvedFields) {
     const current = verifiedFields();
-    if (!Object.entries(job.approvedFields).every(([key,value]) => compact(current[key])===compact(value))) {
+    if (!Object.entries(job.approvedFields).every(([key,value]) => {
+      if (key === "job_title" || key === "company") return displayNameKey(current[key]) === displayNameKey(value);
+      return plain(current[key]) === plain(value);
+    })) {
       return failure("stale_job","原审批使用的岗位字段已变化，需重新核查");
     }
   }

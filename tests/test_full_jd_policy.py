@@ -1,7 +1,7 @@
 """Offline checks for full-description screening and the original card policy."""
 import unittest
 
-from policy import (approval_reject_reason, decision_prompt, normalize_profile, rule_screen, validate_decision,
+from policy import (approval_reject_reason, apply_review_policy, salary_bounds, decision_prompt, normalize_profile, rule_screen, validate_decision,
                     validate_full_jd_decision)
 
 
@@ -63,6 +63,30 @@ class FullJobDescriptionPolicy(unittest.TestCase):
         self.assertEqual("", approval_reject_reason(job, self.profile, intern, self.decision))
         part_time = intern | {"jd_text": "岗位性质：兼职。\n" + intern["jd_text"]}
         self.assertIn("非月薪", approval_reject_reason(job, self.profile, part_time, self.decision))
+
+    def test_monthly_range_uses_both_bounds_and_an_explicit_period_when_required(self):
+        for value, bounds in (("8K–15K·13薪", (8, 15)), ("８千至１．５万／月", (8, 15)),
+                              ("8,000–15,000元/月", (8, 15)), ("1K/天", (0, 0)),
+                              ("20万元/年", (0, 0)), ("8K以上", (0, 0)), ("15–8K", (0, 0))):
+            with self.subTest(value=value):
+                self.assertEqual(bounds, salary_bounds(value))
+        self.assertEqual((0, 0), salary_bounds("8K–15K", explicit_monthly=True))
+        self.assertEqual((8, 15), salary_bounds("月薪 8K–15K", explicit_monthly=True))
+        self.assertEqual((0, 0), salary_bounds("月薪 8K–15K·13薪", explicit_monthly=True))
+        for value, rule in (("8K–15K", "薪资可谈"), ("8-11K/月", "薪资门槛"), ("8K以上", "薪资待核")):
+            with self.subTest(value=value):
+                job = self.card | self.detail | {"salary_decrypted": value}
+                self.assertEqual(rule, rule_screen(job, self.profile)["rule"])
+
+    def test_policy_returns_effective_result_without_overwriting_reviewers_decision(self):
+        jd = self.card | self.detail | {"salary_decrypted": "8K–11K/月"}
+        submitted = self.decision | {"reason": "Fixture duties aligned.", "sub": {
+            key: {"verdict": "PASS", "evidence": self.duties} for key in ("salary", "direction", "function")}}
+        result, audit = apply_review_policy(self.card, self.profile, jd, submitted)
+        self.assertEqual("APPROVE", submitted["decision"])
+        self.assertTrue(audit["ok"])
+        self.assertEqual("REJECT", result["decision"])
+        self.assertIn("薪资门槛", result["reason"])
 
     def test_both_decisions_require_a_contiguous_duties_quote(self):
         jd = self.detail | {"jd_text": self.card["title"] + "\n" + self.duties}

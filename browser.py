@@ -54,17 +54,24 @@ def display_name_key(value):
     return re.sub(r"(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])", "", " ".join(value.split()))
 
 
-def approved_detail_matches(prior, current):
-    for field in ("jobId", "account_name", "source_url", "source_tab_id", "jd_text", "company", "job_title"):
+REVIEW_FIELDS = ("salary", "city", "location", "industry", "stage", "scale", "degree", "experience")
+
+
+def same_reviewed_job(prior, current):
+    """Compare the job and decision inputs across two independently verified sources."""
+    for field in ("jobId", "account_name", "jd_text", "company", "job_title"):
         expected = prior.get(field)
-        if not expected:
-            continue
         actual = current.get(field)
         if field in ("job_title", "company"):
             expected, actual = display_name_key(expected), display_name_key(actual)
         if expected != actual:
             return False
-    return True
+    return all(prior.get(field) == current.get(field) for field in REVIEW_FIELDS)
+
+
+def approved_detail_matches(prior, current):
+    return (all(not prior.get(field) or prior[field] == current.get(field) for field in ("source_url", "source_tab_id"))
+            and same_reviewed_job(prior, current))
 
 
 def search_url(plan, profile, keyword):
@@ -720,7 +727,7 @@ class Browser:
         expected = str(profile.get("user_name") or "").strip()
         if not user:
             raise BrowserError("auth_fail","职位页没有可核实的登录账号")
-        if (self.expected_user and user != self.expected_user) or (expected and expected not in user and user not in expected):
+        if (self.expected_user and user != self.expected_user) or (expected and user != expected):
             raise BrowserError("account_mismatch","Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
         self.expected_user = user
         # A recommendation label describes the user's current BOSS intent. Only a
@@ -1226,7 +1233,7 @@ class Browser:
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
         while True:
             detail = self._op("detail",job)
-            if detail.get("ready") and not (expanded and detail.get("has_more")):
+            if detail.get("ready") and not (expanded and (detail.get("has_more") or detail.get("jd_clipped"))):
                 return detail
             if time.monotonic()>=deadline:
                 if detail.get("identity_unverified"):
@@ -1235,21 +1242,21 @@ class Browser:
             time.sleep(self.timing["panel_poll_seconds"])
 
     def _open_detail(self, job):
-        self._verified_page(require_cards=True)
-        self._op("locate",job)
-        time.sleep(self.timing["locate_wait_seconds"])
+        # align_card verified this list. Both subsequent DOM operations check
+        # the current account, URL, filters and ID on the assigned tab again.
+        located = self._op("locate",job)
+        if located.get("moved") is not False:
+            time.sleep(self.timing["locate_wait_seconds"])
         before = self._op("select",job)
         arg = dict(job, before=before)
         detail = self._wait_detail(arg)
-        arg["expectedJD"] = detail["jd_text"]
-        expansion = self._op("expand", arg)
-        if expansion.get("identity_unverified"):
-            raise BrowserError("job_identity_unverified","展开详情前已不能核实原岗位")
-        if detail.get("has_more") and not expansion.get("expanded"):
+        if detail.get("has_more"):
+            expansion = self._op("expand", dict(arg, expectedJD=detail["jd_text"]))
+            if expansion.get("identity_unverified"):
+                raise BrowserError("job_identity_unverified","展开详情前已不能核实原岗位")
             detail = self._wait_detail(arg, expanded=True)
-        elif expansion.get("expanded"):
-            time.sleep(self.timing["panel_poll_seconds"])
-            detail = self._wait_detail(dict(job,before=before), expanded=True)
+        elif detail.get("jd_clipped"):
+            detail = self._wait_detail(arg, expanded=True)
         return dict(detail, source_tab_id=self.tab_id)
 
     def read_complete(self, job):
@@ -1341,7 +1348,7 @@ class Browser:
             raise BrowserError("incomplete_jd", "发送前缺少原审批岗位的完整详情证据")
         arg = dict(job, expectedJD=jd["jd_text"], expectedUser=jd.get("account_name",""))
         # Use the decoded salary on both sides, including when the page uses its icon font.
-        fields = {k: jd[k] for k in ("city", "location", "industry", "stage", "scale") if jd.get(k)}
+        fields = {k: jd[k] for k in ("job_title", "company", *REVIEW_FIELDS) if k in jd and k != "salary"}
         if jd.get("salary_decrypted") or jd.get("salary"):
             fields["salary_decrypted"] = jd.get("salary_decrypted") or jd["salary"]
         arg["approvedFields"] = {**fields, **jd.get("immediate_fields", {})}

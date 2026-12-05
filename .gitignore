@@ -38,3 +38,4 @@ __pycache__/
 *.log
 *.zip
 .boss-submit.install.json
+.source-audit.json

@@ -43,6 +43,8 @@ def run(args, directory):
     if args.action == "status":
         return page
     if args.action == "reset":
+        if active:
+            check_stop(directory)
         reset = blank_page()
         if active:
             # The in-flight queue still refers to this tab, keyword and success baseline.
@@ -61,6 +63,7 @@ def run(args, directory):
                              location_mode=getattr(args, "location_mode", None))
     args.profile_binding = binding
     profile = load_run_profile(binding, require_browser=args.action == "navigate")
+    held = check_stop(directory) if args.action == "navigate" or (active and args.action == "add-keyword") else None
     if args.action in ("add-keyword", "navigate"):
         remember_profile(directory, "keyword-" + args.action, binding)
     if args.action in ("evaluate", "next-keyword"):
@@ -79,7 +82,6 @@ def run(args, directory):
     code = search_city_code(profile)
     if args.city and code and args.city != code:
         raise ValueError("--city 与当前画像城市编码不匹配。")
-    held = check_stop(directory)
     if active:
         from scripts.serial_loop import parser
         from workflow import Workflow

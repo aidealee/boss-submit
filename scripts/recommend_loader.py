@@ -19,7 +19,10 @@ def collect(args, root):
     state = cli.read_json(path,{})
     if not isinstance(state,dict):
         raise ValueError("推荐页采集断点格式无效")
-    expected_user = state.get("account_name") or cli.Checkpoint(root).state.get("account_name") or ""
+    task_user = cli.Checkpoint(root).state.get("account_name")
+    if task_user and state.get("account_name") and task_user != state["account_name"] and not args.reset:
+        raise cli.BrowserError("account_mismatch", "推荐页采集断点与任务账号不一致，请核对原账号与数据目录。")
+    expected_user = task_user or state.get("account_name") or ""
     saved = state.get("profile_binding") or {}
     if args.reset or (state and (state.get("city_code") != code or
                                  (saved and saved.get("profile_hash") != args.profile_binding["profile_hash"]))):
@@ -29,8 +32,12 @@ def collect(args, root):
     driver.expected_user = expected_user
     if state.get("borrowed"):
         driver.borrowed_tab = driver.tab_id
-    if state.get("batch",{}).get("exhausted") and not held and saved:
+    batch = state.get("batch", {})
+    if batch.get("exhausted") and batch.get("exhaust_verified") and not held and saved:
         return summary(state, path)
+    if (batch.get("exhausted") and not batch.get("exhaust_verified")) or state.get("paused_reason"):
+        batch.update(exhausted=False, scroll_budget_start=batch.get("total_scrolls", 0))
+        state.pop("paused_reason", None)
     if state:
         try:
             page = driver.resume()
@@ -51,7 +58,14 @@ def collect(args, root):
     ledger = cli.Ledger(root)
     seen = set(state["seen_ids"])
     while not state["batch"].get("exhausted"):
-        result = driver.collect(seen,state["batch"])
+        try:
+            result = driver.collect(seen, state["batch"])
+        except cli.BrowserError as exc:
+            if exc.code != "empty_list":
+                raise
+            state["paused_reason"] = exc.code
+            cli.write_json(path, state)
+            break
         ledger.cache_surface(cli.with_salary(result["new_jobs"]))
         seen.update(str(row["jobId"]) for row in result["new_jobs"])
         batch = result["state"]
@@ -63,13 +77,21 @@ def collect(args, root):
         completed = count > 0 and (count >= size or batch.get("exhausted", False))
         batch.update(batch_num=previous["batch_num"] + int(completed), total_extracted=extracted,
                      total_cards=len(result["jobs"]), new_count=count, open_batch_count=0 if completed else count)
-        state.update(seen_ids=sorted(seen),batch=batch)
+        if batch.get("exhausted") and not batch.get("exhaust_verified"):
+            batch["exhausted"] = False
+            state["paused_reason"] = batch.get("exhaust_reason") or "page_end_unverified"
+        state.update(seen_ids=sorted(seen), batch=batch)
         cli.write_json(path,state)
+        if state.get("paused_reason"):
+            break
     return summary(state,path)
 
 
 def summary(state, path):
-    return {"ok":True,"progress":str(path),**state["batch"]}
+    result = {"ok": True, "progress": str(path), **state["batch"]}
+    if state.get("paused_reason"):
+        result.update(source_status="unfinished", reason=state["paused_reason"])
+    return result
 
 
 if __name__ == "__main__":

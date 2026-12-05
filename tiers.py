@@ -2,7 +2,7 @@
 from copy import deepcopy
 from decimal import Decimal, ROUND_CEILING
 
-from browser import BrowserError, display_name_key
+from browser import BrowserError, display_name_key, same_reviewed_job
 from ledger import is_confirmed_delivery
 from round_plan import ordered_names
 
@@ -189,9 +189,11 @@ def trigger(flow, kind, reason=None):
                                      (remaining is not None and remaining > 0 and capacity >= remaining))
         if not enough():
             return False
-        for key, candidate in plan["candidates"].items():
-            if candidate["status"] == "ready" and key not in plan["conflicts"] and flow.ledger.seen(key):
-                ready[candidate["tier"]] -= 1
+        jobs = plan["candidates"]
+        previously_contacted = flow.ledger.seen_job_ids(
+            key for key, job in jobs.items() if job["status"] == "ready" and key not in plan["conflicts"])
+        for key in previously_contacted:
+            ready[jobs[key]["tier"]] -= 1
         if not enough():
             return False
         if not flow.target_progress()["remaining"]:
@@ -364,9 +366,12 @@ def advance(flow):
     if state.get("inflight") or state.get("phase") == "halted":
         return
     confirmed = flow.ledger.confirmed_job_ids()
+    pending_by_tier = {tier: [] for tier in plan["tiers"]}
     for key, candidate in plan["candidates"].items():
         if key in confirmed:
             candidate.update(status="confirmed", reason="")
+        elif candidate["status"] != "confirmed":
+            pending_by_tier[candidate["tier"]].append(candidate)
     if not flow.target_progress()["remaining"]:
         state.update(phase="tier_done", jd_batch_stage="done", next_index=0)
         plan["blockers"] = []
@@ -379,13 +384,13 @@ def advance(flow):
                for item in state.get("jd_reviews", {}).values()
                if item["status"] == "incomplete" and item.get("jobId") not in plan["candidates"]
                and item.get("jobId") not in plan["conflicts"]]
-    unknown.extend({"kind": "identity_conflict", "jobId": key, "reason": "不同来源的相同岗位 ID 对应冲突的职位名或公司。",
+    unknown.extend({"kind": "identity_conflict", "jobId": key, "reason": "不同来源的相同岗位 ID 对应冲突的身份或审核资料。",
                     "sources": [s["source_url"] for s in sources]} for key, sources in plan["conflicts"].items())
     plan.update(blockers=[], current_tier=None)
     allowed = ([plan["tiers"][0], *plan["discovery_policy"]["start_delivery_when"].get("fill_tiers", [])]
                if early else plan["tiers"])
     for tier in plan["tiers"]:
-        pending = [c for c in plan["candidates"].values() if c["tier"] == tier and c["status"] != "confirmed"]
+        pending = pending_by_tier[tier]
         if tier not in allowed:
             if pending:
                 # Reopen discovery before crossing an uncleared intervening tier
@@ -395,12 +400,11 @@ def advance(flow):
         if not pending and not unknown:
             continue
         plan["current_tier"] = tier
-        ready = sorted((c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"]),
-                       key=(lambda c: (c["priority"], c["job"]["jobId"])) if state.get("parallel") else
-                           (lambda c: c["priority"]))
-        if ready:
+        eligible = (c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"])
+        rank = (lambda c: (c["priority"], c["job"]["jobId"])) if state.get("parallel") else (lambda c: c["priority"])
+        candidate = min(eligible, key=rank, default=None)
+        if candidate is not None:
             # The operation ID is keyed by job, independent of this transient queue index.
-            candidate = ready[0]
             state.update(phase="queue", jd_batch_stage="delivery", queue=[candidate["job"]],
                          jd_batch_reviews={candidate["job"]["jobId"]: candidate}, processed=[],
                          next_index=1, current_index=0, jd_delivery_order=[1], current_jd=None, decision=None)
@@ -464,11 +468,11 @@ def resume(flow):
                         raise
                     blocker["reason"] = str(exc)
                     break
-                evidence.append((jd["jobId"], jd["account_name"], jd["jd_text"], jd.get("salary_decrypted") or jd.get("salary")))
+                evidence.append(dict(jd, salary=jd.get("salary_decrypted") or jd.get("salary")))
             if len(evidence) != len(sources):
                 continue
-            if len(set(evidence)) != 1:
-                blocker["reason"] = "各来源重新读取的岗位、账号、JD 或薪资仍不一致。"
+            if any(not same_reviewed_job(evidence[0], item) for item in evidence[1:]):
+                blocker["reason"] = "各来源重新读取的岗位、账号、职责或审核字段仍不一致。"
                 continue
             del plan["conflicts"][key]
             plan["candidates"].pop(key, None)

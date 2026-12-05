@@ -1,9 +1,7 @@
 """Windows CLI for Dot and the independent boss-submit skill."""
 import argparse
-import atexit
 import json
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -13,7 +11,7 @@ sys.dont_write_bytecode = True
 from browser import BrowserError
 from ledger import Ledger
 from policy import startup_selfcheck
-from reporting import refresh_report_on_exit
+from reporting import write_report
 from storage import RunLocked, exclusive, work_dir
 from workflow import Workflow
 
@@ -65,6 +63,59 @@ def parser():
     return p
 
 
+# Options that change a decision or scope must never be silently ignored by a different step.
+OPTION_STEPS = {
+    "revision_file": ("revise-round",), "round_plan": ("init",), "screening_mode": ("init",),
+    "additional": ("init",), "ack_risk": ("init",), "index": ("read", "write-decision", "decide"),
+    "priority": ("write-decision",), "decision": ("write-decision",), "decision_file": ("write-decision",),
+    "evidence_json": ("write-decision",), "evidence_file": ("write-decision",),
+    "sub_json": ("write-decision",), "sub_file": ("write-decision",),
+    "reason": ("write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "subagent-cancel", "finish"),
+    "job_id": ("reconcile", "resume"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
+    "wave_id": ("subagent-inbox",), "agents_file": ("subagent-register", "subagent-join"),
+    "keywords_file": ("set-keywords",), "groups_file": ("evolve", "confirm"),
+    "keyword": ("probe-read", "navigate-search", "add-keyword", "revisit-source", "evolve"),
+    "direction_makeup": ("confirm",), "direction": ("add-keyword",), "reread": ("read",),
+    "include_terminal": ("reset-failed",), "source_dir": ("import-history",),
+}
+REQUIRED_INPUT = {"revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-register": "agents_file",
+                  "subagent-join": "agents_file", "set-keywords": "keywords_file", "import-history": "source_dir"}
+
+
+def validate_options(args):
+    for name, steps in OPTION_STEPS.items():
+        value = getattr(args, name)
+        if value is not None and value is not False and value != "" and args.step not in steps:
+            option = "--" + name.replace("_", "-")
+            raise ValueError(f"{option} 仅用于 {', '.join(steps)}。当前步骤 {args.step} 尚未执行。")
+    required = REQUIRED_INPUT.get(args.step)
+    if required and not getattr(args, required):
+        raise ValueError(f"{args.step} 需要 --{required.replace('_', '-')}。")
+    for name in ("index", "priority", "additional"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            raise ValueError(f"--{name} 需要正整数。")
+    if args.decision_file and (args.decision or args.reason):
+        raise ValueError("请在决策文件中提供 decision 和 reason，或直接使用命令行决策。")
+    for key in ("sub", "evidence"):
+        if getattr(args, key + "_file") and getattr(args, key + "_json"):
+            raise ValueError(f"--{key}-file 和 --{key}-json 只接受一种输入。")
+
+
+def status_snapshot(directory, args):
+    if directory.is_dir():
+        try:
+            with exclusive(directory, step="status"):
+                flow = Workflow(directory, args)
+                stats = Ledger(directory).write_unified(flow.s.get("session_id", ""), state=flow.s)
+                write_report(directory, state=flow.s, stats=stats, plan_version=flow.plan["plan_version"])
+            return flow, flow.status(stats=stats)
+        except RunLocked:
+            pass  # A reader can inspect the last committed snapshot during an active step.
+    flow = Workflow(directory, args)
+    return flow, flow.status()
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -72,56 +123,21 @@ def main():
     args = parser().parse_args()
     flow = None
     try:
+        validate_options(args)
         directory = work_dir(args.work_dir)
-        if (args.step == "revise-round") != (args.revision_file is not None):
-            raise ValueError("revise-round 需要 --revision-file，其他步骤不能使用该参数。")
-        if args.round_plan is not None and args.step != "init":
-            raise ValueError("--round-plan 仅用于 init；后续步骤沿用本轮计划。")
-        if args.screening_mode and args.step != "init":
-            raise ValueError("旧版完整 JD 启动参数只适用于 init。")
-        if args.index is not None and (args.step not in {"read", "write-decision", "decide"} or args.index < 1):
-            raise ValueError("--index 只能指定当前读岗或决策的正整数序号。")
-        if args.job_id and args.step not in {"reconcile", "resume"}:
-            raise ValueError("--job-id 用于核账或选择受阻的待重核岗位。")
-        if (args.step == "subagent-inbox") != bool(args.wave_id):
-            raise ValueError("subagent-inbox 需要 --wave-id，其他步骤不能指定该参数。")
-        if (args.step in {"subagent-join", "subagent-register"}) != (args.agents_file is not None):
-            raise ValueError("subagent-register 和 subagent-join 需要 --agents-file，其他步骤不能使用该参数。")
-        if (args.step == "set-keywords") != (args.keywords_file is not None):
-            raise ValueError("set-keywords 需要 --keywords-file，其他步骤不能使用该参数。")
-        if args.priority is not None and (args.step != "write-decision" or args.priority < 1):
-            raise ValueError("--priority 用于 write-decision，需要一个正整数。")
-        if args.additional is not None and (args.step != "init" or args.additional <= 0):
-            raise ValueError("--additional 只用于 init，需要一个正整数。")
-        if args.ack_risk and args.step != "init":
-            raise ValueError("--ack-risk 仅用于 init。")
-        if args.reread and args.step != "read":
-            raise ValueError("--reread 仅用于 read。")
-        if args.include_terminal and args.step != "reset-failed":
-            raise ValueError("--include-terminal 仅用于 reset-failed。")
-        if args.step == "status" and directory.is_dir():
-            atexit.register(refresh_report_on_exit, directory)
-            try:
-                with exclusive(directory, step="status"):
-                    current = Workflow(directory, args)
-                    Ledger(directory).write_unified(current.s.get("session_id", ""), stream=False)
-            except RunLocked:
-                pass  # Readers can still inspect the committed snapshot during an active step.
-        operational = {"init", "revise-round", "confirm", "resume", "parallel-discover", "next-batch", "build-queue", "read", "decide",
-                       "write-decision", "evolve", "add-keyword", "navigate-search", "reconcile",
-                       "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register",
-                       "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "reset-failed", "import-history", "finish"}
-        if args.step in operational:
-            check = startup_selfcheck()
-            if check["critical"]:
-                raise ValueError("启动自检失败：" + "；".join(map(str, check["critical"])))
-            if check["warnings"]:
-                print("启动自检：" + "；".join(map(str, check["warnings"])), file=sys.stderr)
-            atexit.register(refresh_report_on_exit, directory)
-        guard = nullcontext() if args.step in {"status", "probe-read"} else exclusive(directory, step=args.step)
-        with guard:
-            flow = Workflow(directory, args)
-            result = flow.run()
+        if args.step == "status":
+            flow, result = status_snapshot(directory, args)
+        else:
+            with exclusive(directory, step=args.step):
+                if args.step not in {"setup", "doctor", "probe-read", "rules", "rule-stats", "cache",
+                                     "plan-status", "subagent-inbox"}:
+                    check = startup_selfcheck(cache_dir=directory)
+                    if check["critical"]:
+                        raise ValueError("启动自检失败：" + "；".join(check["critical"]))
+                    if check["warnings"]:
+                        print("启动自检：" + "；".join(check["warnings"]), file=sys.stderr)
+                flow = Workflow(directory, args)
+                result = flow.run()
         code = result.get("code")
         blocked = code and code != "target_reached"
         payload = {"ok":not bool(blocked), "data":result}
