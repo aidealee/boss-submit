@@ -20,7 +20,7 @@ from workflow import Workflow
 STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
          "init", "confirm", "resume", "next-batch", "build-queue", "read", "write-decision",
          "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
-         "set-keywords", "seal-discovery", "import-history", "finish", "status")
+         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "status")
 
 
 def parser():
@@ -99,7 +99,7 @@ def main():
                 pass  # Readers can still inspect the committed snapshot during an active step.
         operational = {"init", "confirm", "resume", "next-batch", "build-queue", "read", "decide",
                        "write-decision", "evolve", "add-keyword", "navigate-search", "reconcile",
-                       "set-keywords", "seal-discovery", "reset-failed", "import-history", "finish"}
+                       "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "reset-failed", "import-history", "finish"}
         if args.step in operational:
             check = startup_selfcheck()
             if check["critical"]:

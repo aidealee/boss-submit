@@ -107,6 +107,20 @@ const staleSend = action('send');
 model.salaryDesc = approved.salary_decrypted;
 const validSend = action('send');
 document.children.set(s.dialog, []);
+document.scrollingElement = {scrollTop:0, clientHeight:80, scrollHeight:80};
+card.children.set(s.card_employer, [company]);
+card.children.set(s.card_salary, [element(model.salaryDesc)]);
+card.children.set(s.card_city, [element('Fixture City')]);
+model.cityName = 'Fixture City';
+model.jobDegree = 'Visible degree';
+card.children.set(s.card_tags, [element('Visible degree')]);
+const facts = () => run(plan, 'cards', {...job, cardEvidence:true}, 'chrome', false).jobs[0].card_evidence;
+const confirmed = facts();
+model.brandName = 'Changed employer';
+model.cityName = 'Unshown city';
+card.children.set(s.card_salary, [element('Different')]);
+const ambiguous = facts();
+model.brandName = company.innerText;
 panel.dataset.jobId = 'unrelated-id';
 const wrongId = detail();
 panel.dataset.jobId = job.jobId;
@@ -118,11 +132,11 @@ const wrongTitle = detail();
 card.__vue__.$props.data.jobName = 'Agent ML运维';
 const wrongCard = detail();
 console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
-  approved.industry, staleBegin, validBegin, staleSend, validSend, clicks]));
+  approved.industry, staleBegin, validBegin, staleSend, validSend, clicks, confirmed, ambiguous]));
 """
         result = subprocess.run(["node", "-e", fixture, json.dumps(APPROVED)], cwd=ROOT, capture_output=True, check=True)
         (good, wrong_id, wrong_company, wrong_title, wrong_card, industry, stale_begin,
-         valid_begin, stale_send, valid_send, clicks) = json.loads(result.stdout)
+         valid_begin, stale_send, valid_send, clicks, confirmed, ambiguous) = json.loads(result.stdout)
         self.assertTrue(good["ready"])
         self.assertEqual("panel_id", good["identity_basis"])
         for rejected in (wrong_id, wrong_company, wrong_title):
@@ -132,3 +146,5 @@ console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
         self.assertEqual(("stale_job", "stale_job"), (stale_begin["error"], stale_send["error"]))
         self.assertTrue(valid_begin["clicked"] and valid_send["clicked"])
         self.assertEqual(["begin", "send"], clicks)
+        self.assertEqual({"company": CARD["company"], "salary": "10-12K", "degree": "Visible degree", "city": "Fixture City"}, confirmed)
+        self.assertEqual({"degree": "Visible degree"}, ambiguous)

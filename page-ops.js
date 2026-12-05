@@ -120,6 +120,25 @@
       const tags = values(s.card_tags, row);
       const salary = decode(model.salaryDesc || text(first(s.card_salary, row)));
       const city = plain(model.cityName) || locationText.split(/[·\s]/)[0];
+      let cardEvidence;
+      if (op === "cards" && job.cardEvidence) {
+        cardEvidence = {};
+        // A recruiter name, an inferred city, a hidden model value or a search term
+        // cannot certify an exclusion. Use the mounted card's own displayed facts.
+        const employer = text(first(s.card_employer, row));
+        const modelEmployer = plain(model.brandName);
+        if (employer && (!modelEmployer || employer === modelEmployer)) cardEvidence.company = employer;
+        const modelCity = plain(model.cityName);
+        if (modelCity && (locationText === modelCity || locationText.startsWith(modelCity + "·"))) cardEvidence.city = modelCity;
+        const displayedPay = decode(text(first(s.card_salary, row)));
+        if (displayedPay && displayedPay === salary) cardEvidence.salary = displayedPay;
+        const labels = new Set([...text(row).split(/[\n·|｜]+/), ...all(s.card_tags, row).filter(visible).map(text)].map(plain));
+        for (const [field, raw] of Object.entries({industry:model.brandIndustry, stage:model.brandStageName,
+          scale:model.brandScaleName, degree:model.jobDegree, experience:model.jobExperience})) {
+          const value = plain(raw);
+          if (value && labels.has(value)) cardEvidence[field] = value;
+        }
+      }
       wrappers.push(el);
       byId.set(id,wrappers);
       records.push({el:row, wrapper:el, info:{
@@ -128,7 +147,7 @@
         industry:plain(model.brandIndustry), stage:plain(model.brandStageName), scale:plain(model.brandScaleName),
         welfare:Array.isArray(model.welfareList) ? model.welfareList.join("|") : "",
         degree:plain(model.jobDegree), experience:plain(model.jobExperience),
-        online:Boolean(model.bossOnline), page_order:records.length
+        online:Boolean(model.bossOnline), page_order:records.length, ...(cardEvidence ? {card_evidence:cardEvidence} : {})
       }});
     }
     return records;

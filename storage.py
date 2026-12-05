@@ -104,7 +104,10 @@ def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True,
     if override is None and not fresh and inherited.get("location_mode_override") is not None:
         override = inherited["location_mode_override"]
         inherited_sha = inherited.get("profile_sha256")
-    return {"data_dir": str(root), "run_directory": run_directory, "profile_path": str(path), "profile_source": origin,
+    prior_goal = {}
+    if state.get("phase") not in (None, "finished") and state.get("daily_target") and state.get("profile_hash"):
+        prior_goal = {"saved_target": state["daily_target"], "saved_profile_hash": state["profile_hash"]}
+    return {**prior_goal, "data_dir": str(root), "run_directory": run_directory, "profile_path": str(path), "profile_source": origin,
             "location_mode_override": override, "override_profile_sha256": inherited_sha, "profile_loaded": False}
 
 
@@ -134,7 +137,16 @@ def load_run_profile(source, *, require_browser=True):
         profile = normalize_profile(original, require_browser=require_browser)
     except ValueError as exc:
         raise ValueError(f"本轮画像 {path}（{source['profile_source']}）无效：{exc}") from exc
-    canonical = json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    def canonical_bytes(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # Older releases inserted a target into the effective profile. Restore only an
+    # already recorded target whose entire profile still matches that checkpoint.
+    if "daily_target" not in original and source.get("saved_target"):
+        previous = dict(profile, daily_target=source["saved_target"])
+        variants = (previous, dict(previous, screening_mode="card_first"), dict(previous, screening_mode="full_jd_first"))
+        if any(hashlib.sha256(canonical_bytes(v)).hexdigest() == source["saved_profile_hash"] for v in variants):
+            profile = previous
+    canonical = canonical_bytes(profile)
     source.update(profile_loaded=True, loaded_at=now().isoformat(), location_mode=location_mode(profile),
                   screening_mode="full_jd_first",
                   location_mode_source=mode_source,

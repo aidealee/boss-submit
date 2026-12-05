@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "plan_version": "2026.11.26b-local.10",
+  "plan_version": "2026.11.26b-local.11",
   "runtime": "page-ops.js",
   "operations": ["inspect", "filter_state", "filter_choose", "cards", "scroll", "restore_list", "locate", "select", "detail", "expand", "inspect_delivery", "begin", "send", "stay", "dismiss"],
   "urls": {
@@ -44,6 +44,7 @@
     "card_title": ".job-name, .job-title, .job-card-left h3",
     "card_salary": ".job-salary, .salary",
     "card_company": ".company-name, .boss-name, .company-info .name, .brand-name",
+    "card_employer": ".company-name, .company-info .name, .brand-name",
     "card_city": ".company-location, .job-area, .job-area-wrapper",
     "card_tags": ".tag-list li, .job-labels span",
     "active_card": ".active, .selected, .is-active, [aria-selected='true']",

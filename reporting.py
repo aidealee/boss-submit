@@ -168,8 +168,16 @@ def _jd_review(state):
                         ((_text(item.get("title") or "未取得标题"), _text(item.get("company")),
                           _text(item.get("jobId") or "未核实"), _text(item.get("reason")),
                           _text(item.get("code")), _text(item.get("source_url"))) for item in incomplete))
+    exclusions = state.get("card_exclusions", {})
+    cards = ""
+    if exclusions:
+        records = _table(("岗位 ID", "岗位", "实际雇主", "名片原文", "本轮排除依据", "来源列表"),
+                         ((_text(row["jobId"]), _text(row["title"]), _text(row["company"]),
+                           _text("；".join(f"{k} = {v}" for k, v in row["evidence"].items())),
+                           _text(row["reason"]), _text(row["source_url"])) for row in exclusions.values()))
+        cards = f"<details><summary>名片明确排除，未读 JD（{len(exclusions)}）</summary>{records}</details>"
     return (f"<section><h2>完整 JD 核查（当前会话）</h2>{batch_status}{summary}"
-            f"<h3>未完成核查（{len(incomplete)}）</h3>{detail}</section>")
+            f"<h3>未完成核查（{len(incomplete)}）</h3>{detail}{cards}</section>")
 
 
 def _cross_page(state):
@@ -178,15 +186,41 @@ def _cross_page(state):
     progress = tiers.summary(state)
     counts = _table(("本轮档位", "符合条件", "已确认送达（含历史）"),
                     ((_text(row["tier"]), _text(row["eligible"]), _text(row["confirmed"])) for row in progress["tiers"]))
-    scope = [("", "推荐页"), *((k, k) for k in progress["planned_keywords"])]
-    pages = _table(("本轮页面", "核查进度"),
-                   ((_text(label), "已核实页尾" if key in progress["finished_pages"] else "尚未核完") for key, label in scope))
+    scope = [("", "推荐页")] if progress["include_recommendation"] else []
+    scope.extend((word, word) for word in progress["planned_keywords"])
+    paused = {s["keyword"]: s for s in progress.get("unfinished_sources", [])}
+    rows = []
+    for key, label in scope:
+        if key in progress["finished_pages"]:
+            phase = "已核实页尾"
+        elif key in paused:
+            phase = f'已保存断点，当前窗口待处理 {len(paused[key]["pending_job_ids"])} 个岗位，来源尚未核完'
+        elif key in progress.get("pending_keywords", []):
+            phase = "尚未打开"
+        else:
+            phase = "尚未核完"
+        rows.append((_text(label), phase))
+    pages = _table(("本轮页面", "核查进度"), rows)
+    events = progress.get("condition_events", [])
+    transitions = ""
+    if events:
+        actions = {"switch": "按条件换词", "deliver": "转入投递", "revisit": "恢复暂缓来源"}
+        entries = []
+        for event in events:
+            observed = event.get("counts", {})
+            reason = event.get("reason") or ""
+            if reason == "numeric_threshold":
+                reason = "达到本轮数值条件"
+            entries.append((_text(actions.get(event["action"], event["action"])), _text(event.get("keyword") or "推荐页"),
+                            _text(reason), _text(observed.get("no_new_top", "—")),
+                            _text("、".join(f"{tier} {n}" for tier, n in event.get("ready_by_tier", {}).items()) or "—")))
+        transitions = _table(("调度动作", "来源", "触发依据", "连续无新增首档", "当时可投"), entries)
     blocked = ""
     if progress["blockers"]:
         blocked = _table(("待核岗位或页面", "阻塞原因"), (
             (_text(item.get("jobId") or item.get("keyword") or "来源列表"), _text(item["reason"]))
             for item in progress["blockers"]))
-    return f"<section><h2>跨页分档投递</h2>{pages}{counts}{blocked}</section>"
+    return f"<section><h2>跨页分档投递</h2>{pages}{counts}{transitions}{blocked}</section>"
 
 
 def _audit(audit):

@@ -375,6 +375,8 @@ class Browser:
         if name not in self.plan["operations"] or self.tab_id is None:
             raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
         parameters = dict(arg or {})
+        if name == "cards" and getattr(self, "card_screening", False):
+            parameters["cardEvidence"] = True
         configuring = name in {"filter_state", "filter_choose"}
         if self.expected_url and not configuring:
             parameters["expectedUrl"] = self.expected_url
@@ -1049,7 +1051,10 @@ class Browser:
 
     def surface(self):
         self.list_page()
-        return [dict(card, source_tab_id=self.tab_id) for card in self._op("cards")["jobs"]]
+        observation = self._op("cards")
+        if getattr(self, "card_screening", False):
+            self._check_bound_account(observation.get("account_name"))
+        return [dict(card, source_tab_id=self.tab_id) for card in observation["jobs"]]
 
     def list_page(self):
         return self._verified_page(require_cards=True,allow_empty=True)
@@ -1069,7 +1074,12 @@ class Browser:
             raise BrowserError("wrong_landing","当前岗位卡的来源与登记的职位页不一致")
         if any(job.get(k) and display_name_key(job[k]) != display_name_key(match.get(k)) for k in ("title", "company")):
             raise BrowserError("job_identity_unverified","该 ID 的职位或公司与登记的卡片不一致")
-        return {**job, **match, "page_index":match["page_order"]+1}
+        aligned = {**job, **match, "page_index":match["page_order"]+1}
+        if getattr(self, "card_screening", False):
+            aligned["card_evidence"] = {
+                k: v for k, v in match.get("card_evidence", {}).items()
+                if all(row.get("card_evidence", {}).get(k) == v for row in same_id)}
+        return aligned
 
     def _check_bound_account(self, actual):
         if not actual or not self.expected_user:
@@ -1097,10 +1107,17 @@ class Browser:
             if not source or source != self._page_key(self.expected_url):
                 raise BrowserError("wrong_landing", "采集窗口与本轮绑定的职位列表不一致")
             pending = {}
+            changed = {}
             for card in obs["jobs"]:
                 key = str(card["jobId"])
                 if key not in seen and key not in pending:
                     pending[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
+                elif key in seen:
+                    prior = getattr(self, "card_exclusions", {}).get(key)
+                    if prior and (card.get("card_evidence", {}).get("company") != prior["company"]
+                                  or any(display_name_key(card.get(k)) != display_name_key(prior[k]) for k in ("title", "company"))
+                                  or any(card.get("card_evidence", {}).get(k) != v for k, v in prior["evidence"].items())):
+                        changed[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
             # These keys identify repeated observations only; they are never used to select or contact jobs.
             occurrences = {}
             for item in obs.get("unidentified", []):
@@ -1117,7 +1134,7 @@ class Browser:
             # Opening a recycled card for final review can move the list backwards.
             # Review anything new there first, then continue from the saved collection cursor.
             if frontier is not None and obs["position"] != frontier:
-                if pending:
+                if pending or changed:
                     reason = ""
                     break
                 self._op("restore_list", {"source_url": source, "position": frontier})
@@ -1132,7 +1149,7 @@ class Browser:
                       obs.get("end") if obs.get("end") and obs.get("at_end") else
                       "达到单页滚动上限" if total >= timing["max_total_scrolls"] else
                       "连续滚动没有新增" if stable >= timing["stable_threshold"] else "")
-            if pending or reason:
+            if pending or changed or reason:
                 break
             if not obs["jobs"] and not obs.get("unidentified"):
                 empty_reads += 1
@@ -1154,7 +1171,7 @@ class Browser:
         if obs.get("virtual"):
             state["virtualized"] = True
         jobs = list(pending.values())
-        return {"jobs": jobs, "new_jobs": jobs, "unidentified": unidentified, "state": state}
+        return {"jobs": jobs, "new_jobs": jobs, "changed_cards": list(changed.values()), "unidentified": unidentified, "state": state}
 
     def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]

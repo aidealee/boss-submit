@@ -1,5 +1,6 @@
 """A round-scoped catalog of reviewed jobs and receipt-gated delivery tiers."""
 from copy import deepcopy
+from decimal import Decimal, ROUND_CEILING
 
 from browser import BrowserError, display_name_key
 from ledger import is_confirmed_delivery
@@ -52,6 +53,7 @@ def next_source(state, *, exclude=None):
     """Return a keyword, an empty string for recommendations, or None if exhausted."""
     plan = state["cross_page"]
     finished = set(plan["finished_pages"])
+    finished.update(plan.get("deferred_keywords", {}))
     finished.add(exclude)
     sources = _sources(plan)
     if adaptive(state):
@@ -68,7 +70,7 @@ def set_pending_keywords(state, ordered):
     """Atomically replace only the unopened keyword suffix during discovery."""
     plan = state.get("cross_page") or {}
     if (not adaptive(state) or plan.get("discovery_sealed") or plan.get("retry") or state.get("inflight")
-            or state.get("pending_page") or state.get("phase") not in {
+            or plan.get("early_delivery") or state.get("pending_page") or state.get("phase") not in {
                 "opening", "confirm", "batch", "build", "queue", "judgment", "decide", "tier_next_page", "tier_discovery"}):
         raise ValueError("当前阶段无法调整待搜索关键词，请先完成页面核验或恢复原断点。")
     new_keywords = ordered_names(ordered, "待搜索关键词")
@@ -95,6 +97,129 @@ def validate_decision(state, decision):
     if enabled(state) and decision.get("decision") == "APPROVE":
         if decision.get("tier") not in state["cross_page"]["tiers"]:
             raise ValueError("跨页投递的批准项须填写本轮已声明的 tier。")
+
+
+def note_screened(state, key, *, card=False, new_top=False):
+    """Increment once per distinct, conclusively screened job for this round."""
+    plan = state.get("cross_page")
+    if not plan or not plan.get("discovery_policy") or plan.get("retry"):
+        return
+    inspected = plan.setdefault("condition_ids", {})
+    keyword = state["page"]["current_keyword"]
+    stats = plan.setdefault("condition_counts", {}).setdefault(keyword, {"full_jd": 0, "card": 0, "no_new_top": 0})
+    previous = inspected.get(key)
+    if previous == "full_jd" or (card and previous):
+        return
+    kind = "card" if card else "full_jd"
+    inspected[key] = kind
+    stats[kind] += 1
+    basis = plan["discovery_policy"].get("switch_count_basis", "screened")
+    if new_top:
+        stats["no_new_top"] = 0
+    elif (basis == "screened" and not previous) or (basis == "full_jd" and not card):
+        stats["no_new_top"] += 1
+
+
+def at_review_boundary(state):
+    plan = state.get("cross_page") or {}
+    return (adaptive(state) and plan.get("discovery_policy") and not plan.get("discovery_sealed")
+            and not plan.get("early_delivery") and not plan.get("retry") and not state.get("inflight")
+            and not state.get("pending_page") and (
+                state["phase"] in {"tier_discovery", "tier_next_page"} or
+                (state["phase"] in {"queue", "batch"} and
+                 state.get("jd_batch_stage") in {None, "review", "collect_more", "verify_window", "done"})))
+
+
+def _ready_counts(state):
+    plan = state["cross_page"]
+    counts = dict.fromkeys(plan["tiers"], 0)
+    for key, candidate in plan["candidates"].items():
+        if candidate["status"] == "ready" and key not in plan["conflicts"]:
+            counts[candidate["tier"]] += 1
+    return counts
+
+
+def trigger(flow, kind, reason=None):
+    """Persist this boundary before switching lists or replacing the live queue for a delivery wave."""
+    state, plan = flow.s, flow.s["cross_page"]
+    policy = plan["discovery_policy"]
+    kw = state["page"]["current_keyword"]
+    observed = dict(plan.get("condition_counts", {}).get(kw, {}))
+    rule = policy.get("start_delivery_when") or {}
+    if kind == "deliver" and (not rule or ("condition" in rule and not reason)):
+        return False
+    if kind == "switch":
+        if not kw or state["phase"] not in {"batch", "queue"}:
+            return False
+        if reason:
+            if "switch_when" not in policy:
+                return False
+        elif "switch_after_no_new_top" not in policy or observed.get("no_new_top", 0) < policy["switch_after_no_new_top"]:
+            return False
+    ready = _ready_counts(state)
+    if kind == "deliver":
+        allowed = [plan["tiers"][0], *rule.get("fill_tiers", [])]
+        # Excluding an intermediate tier from an early wave does not authorize
+        # passing outstanding candidates in that tier to get to lower ones.
+        for level, tier in enumerate(plan["tiers"]):
+            if tier not in allowed and any(c["tier"] == tier and c["status"] != "confirmed"
+                                           for c in plan["candidates"].values()):
+                allowed = [t for t in allowed if t in plan["tiers"][:level]]
+                break
+        if not sum(ready[t] for t in allowed):
+            return False
+        # A historical record may have arrived since staging. Count only candidates
+        # that remain uncontacted when a threshold could actually be satisfied.
+        needed = rule.get("top_ready_count")
+        if "top_ready_percent" in rule:
+            scaled = Decimal(str(rule["top_ready_percent"])) * state["round_target"] / 100
+            needed = int(scaled.to_integral_value(rounding=ROUND_CEILING))
+        # Once an authorized numeric wave ran short, gather enough reviewed
+        # candidates to cover the remaining slots before starting another wave.
+        remaining = None
+        if needed is not None and plan.get("delivery_waves"):
+            remaining = flow.target_progress()["remaining"]
+        def enough():
+            capacity = sum(ready[t] for t in allowed)
+            return capacity > 0 and (needed is None or ready[allowed[0]] >= needed or
+                                     (remaining is not None and remaining > 0 and capacity >= remaining))
+        if not enough():
+            return False
+        for key, candidate in plan["candidates"].items():
+            if candidate["status"] == "ready" and key not in plan["conflicts"] and flow.ledger.seen(key):
+                ready[candidate["tier"]] -= 1
+        if not enough():
+            return False
+        if not flow.target_progress()["remaining"]:
+            return False
+    page = state["page"]
+    source_number = page.get("source_number", page.get("pages_processed"))
+    incomplete = sum(row.get("page") == source_number and row.get("status") == "incomplete"
+                     for row in state.get("jd_reviews", {}).values())
+    loaded = len(state.get("seen_ids", []))
+    if kind == "switch" and reason and not (observed or incomplete or loaded):
+        return False
+    event = {"action": kind, "keyword": kw, "reason": reason or "numeric_threshold",
+             "counts": observed, "ready_by_tier": ready, "round_target": state["round_target"],
+             "loaded_distinct_on_source": loaded, "incomplete_on_source": incomplete}
+    if state["phase"] in {"batch", "queue"}:
+        flow.park_source()
+    plan.setdefault("condition_events", []).append(event)
+    if kind == "deliver":
+        plan["delivery_waves"] = plan.get("delivery_waves", 0) + 1
+        plan["early_delivery"] = event
+        advance(flow)
+    else:
+        plan.setdefault("deferred_keywords", {})[kw] = event
+        state["phase"] = "tier_next_page" if next_source(state) is not None else "tier_discovery"
+    return True
+
+
+def break_discovery(flow):
+    if at_review_boundary(flow.s):
+        # A qualified pool can be contacted without spending another window on a new keyword.
+        return trigger(flow, "deliver") or trigger(flow, "switch")
+    return False
 
 
 def operation_id(state, job_id):
@@ -132,6 +257,8 @@ def conflicting_card(state, prior, card):
 def stage(flow, job, jd, decision, status):
     plan = flow.s["cross_page"]
     key = job["jobId"]
+    note_screened(flow.s, key, new_top=(status == "approved" and decision.get("tier") == plan["tiers"][0]
+                                        and key not in plan["conflicts"]))
     plan["unread"].pop(key, None)
     if decision["decision"] != "APPROVE":
         plan["candidates"].pop(key, None)
@@ -211,7 +338,8 @@ def advance(flow):
         state.update(phase="tier_done", jd_batch_stage="done", next_index=0)
         plan["blockers"] = []
         return
-    if (set(plan["finished_pages"]) != set(_sources(plan)) or plan.get("parked_sources")
+    early = plan.get("early_delivery")
+    if not early and (set(plan["finished_pages"]) != set(_sources(plan)) or plan.get("parked_sources")
             or (adaptive(state) and not plan["discovery_sealed"])):
         return
     unknown = [{"kind": "review", "jobId": item.get("jobId"), "reason": item["reason"]}
@@ -221,8 +349,16 @@ def advance(flow):
     unknown.extend({"kind": "identity_conflict", "jobId": key, "reason": "不同来源的相同岗位 ID 对应冲突的职位名或公司。",
                     "sources": [s["source_url"] for s in sources]} for key, sources in plan["conflicts"].items())
     plan.update(blockers=[], current_tier=None)
+    allowed = ([plan["tiers"][0], *plan["discovery_policy"]["start_delivery_when"].get("fill_tiers", [])]
+               if early else plan["tiers"])
     for tier in plan["tiers"]:
         pending = [c for c in plan["candidates"].values() if c["tier"] == tier and c["status"] != "confirmed"]
+        if tier not in allowed:
+            if pending:
+                # Reopen discovery before crossing an uncleared intervening tier
+                # which the caller has not authorized for early delivery.
+                break
+            continue
         if not pending and not unknown:
             continue
         plan["current_tier"] = tier
@@ -238,6 +374,12 @@ def advance(flow):
         blockers = [{"kind": c["status"], "jobId": c["job"]["jobId"], "reason": c["reason"],
                      "operation_id": c.get("operation_id")} for c in pending if c["job"]["jobId"] not in plan["conflicts"]]
         _hold(state, unknown + blockers)
+        return
+    if early:
+        del plan["early_delivery"]
+        plan["current_tier"] = None
+        state.update(phase="tier_next_page" if next_source(state) is not None else "tier_discovery",
+                     jd_batch_stage="done", next_index=0, current_index=0, current_jd=None, decision=None)
         return
     state.update(phase="tier_done", jd_batch_stage="done", next_index=0, current_index=0, decision=None, current_jd=None)
 
@@ -349,6 +491,12 @@ def _source_results(state):
     by_url = {source["url"]: source.get("keyword") or "" for source in state.get("source_tabs", {}).values()}
     rows = {kw: {"keyword": kw, "reviewed": 0, "incomplete": 0, "tier_matches": dict.fromkeys(plan["tiers"], 0)}
             for kw in _sources(plan) if kw in opened}
+    if state.get("round_plan", {}).get("card_exclusions"):
+        for row in rows.values():
+            row["card_excluded"] = 0
+        for observation in state.get("card_exclusions", {}).values():
+            if observation["keyword"] in rows:
+                rows[observation["keyword"]]["card_excluded"] += 1
     for key, review in state.get("jd_reviews", {}).items():
         candidate = plan["candidates"].get(key) or {}
         origin = review.get("review_source") or plan["unread"].get(key) or candidate
@@ -383,4 +531,12 @@ def summary(state):
         info.update(discovery_sealed=plan["discovery_sealed"], pending_keywords=pending_keywords(state),
                     next_source=next_source(state, exclude=exclude), parked_sources=list(plan.get("parked_sources", {})),
                     source_results=_source_results(state))
+    if plan.get("discovery_policy"):
+        info.update(condition_counts=plan.get("condition_counts", {}), condition_events=plan.get("condition_events", []),
+                    ready_by_tier=_ready_counts(state), early_delivery=plan.get("early_delivery"),
+                    deferred_keywords=list(plan.get("deferred_keywords", {})),
+                    unfinished_sources=[{"keyword": kw, "phase": snap.get("phase", "batch"),
+                                         "pending_job_ids": [j["jobId"] for j in snap["progress"]["queue"]
+                                            if j["jobId"] not in snap["progress"]["jd_batch_reviews"]]}
+                                        for kw, snap in plan.get("parked_sources", {}).items()])
     return info

@@ -8,7 +8,7 @@
   "target_city": "",
   "city_code": "",
   "min_salary_k": 0,
-  "daily_target": 100,
+  "daily_target": null,
   "session_name": "boss-submit",
   "prefer": [],
   "avoid": [],
@@ -17,13 +17,7 @@
   "search_keywords": [],
   "insurance_forbidden": false,
   "part_time_policy": {
-    "allowed": true,
-    "hurdle": "兼职岗位须同时满足以下三项，信息不足则不投。",
-    "requirements": [
-      "核心方向明确相符",
-      "雇主已成立至少五年",
-      "雇主有可信的企业性质、融资或百人规模依据"
-    ]
+    "allowed": true
   },
   "anon_company_forbidden": false,
   "anon_company_rule": "排除用某公司、某集团、某大型企业或知名公司等模糊称呼代替真实雇主身份的招聘。",

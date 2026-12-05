@@ -1,5 +1,6 @@
 """Read caller-supplied page filters and priority tiers for a single run."""
 import json
+import math
 import re
 from pathlib import Path
 
@@ -48,10 +49,77 @@ def _filter_list(items, reserved):
     return result
 
 
+def _discovery_policy(spec, tiers):
+    result = {}
+    if "switch_after_no_new_top" in spec:
+        count = spec["switch_after_no_new_top"]
+        if type(count) is not int or count < 1 or "switch_when" in spec:
+            raise ValueError("换词条件须为一种明确条件；连续未新增首档的岗位数须为正整数。")
+        result["switch_after_no_new_top"] = count
+    if "switch_count_basis" in spec:
+        if "switch_after_no_new_top" not in result or spec["switch_count_basis"] not in ("screened", "full_jd"):
+            raise ValueError("数值换词条件的 switch_count_basis 应为 screened 或 full_jd。")
+        result["switch_count_basis"] = spec["switch_count_basis"]
+    if "switch_when" in spec:
+        result["switch_when"] = _text(spec["switch_when"], "本轮换词条件")
+    if "start_delivery_when" in spec:
+        data = spec["start_delivery_when"]
+        _fields(data, ("top_ready_count", "top_ready_percent", "condition", "fill_tiers"), "提前转投条件")
+        thresholds = set(data) - {"fill_tiers"}
+        if len(thresholds) != 1:
+            raise ValueError("转投须指定一种本轮要求的条件。")
+        rule = dict(data)
+        if "condition" in data:
+            rule["condition"] = _text(data["condition"], "转投条件")
+        if "top_ready_count" in data and (type(data["top_ready_count"]) is not int or data["top_ready_count"] < 1):
+            raise ValueError("可投首档岗位数须为正整数。")
+        if "top_ready_percent" in data and (type(data["top_ready_percent"]) not in (float, int) or
+                                             not 0 < data["top_ready_percent"] <= 100):
+            raise ValueError("可投首档占本轮目标的百分数须大于零且不大于一百。")
+        if "fill_tiers" in data:
+            fill = ordered_names(data["fill_tiers"], "fill_tiers")
+            if fill != [t for t in tiers[1:] if t in fill]:
+                raise ValueError("提前补足档位须按已声明的后续档位顺序排列。")
+            rule["fill_tiers"] = fill
+        result["start_delivery_when"] = rule
+    if result and spec.get("source_strategy") == "fixed":
+        raise ValueError("本轮换词或提前转投条件使用自适应来源调度。")
+    return result
+
+
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
-    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories"), "本轮计划")
+    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria"), "本轮计划")
     result = {}
+    if "review_criteria" in value:
+        criteria = value["review_criteria"]
+        if not isinstance(criteria, str) or not criteria.strip():
+            raise ValueError("review_criteria 须为本轮筛选与分档要求的非空文本。")
+        result["review_criteria"] = criteria
+    if "card_exclusions" in value:
+        items = value["card_exclusions"]
+        if not isinstance(items, list):
+            raise ValueError("card_exclusions 须为本轮明确授权的名片排除条件数组。")
+        rules = []
+        for item in items:
+            _fields(item, ("reason", "equals_any", "monthly_max_below_k"), "名片排除规则")
+            rule = {"reason": _text(item.get("reason"), "名片排除依据")}
+            if "equals_any" in item:
+                fields = item["equals_any"]
+                _fields(fields, ("company", "city", "industry", "stage", "scale", "degree", "experience"), "名片精确字段")
+                rule["equals_any"] = {field: ordered_names(values, field) for field, values in fields.items()}
+                if not fields or not all(rule["equals_any"].values()):
+                    raise ValueError("每个名片精确条件须明确列出至少一个完整值。")
+            if "monthly_max_below_k" in item:
+                threshold = item["monthly_max_below_k"]
+                if type(threshold) not in (int, float) or threshold <= 0 or (isinstance(threshold, float) and not math.isfinite(threshold)):
+                    raise ValueError("monthly_max_below_k 须为正的有限数，单位为千元/月。")
+                rule["monthly_max_below_k"] = threshold
+            if len(rule) == 1:
+                raise ValueError("名片排除规则缺少可验证的条件。")
+            rules.append(rule)
+        if rules:
+            result["card_exclusions"] = rules
     if "immediate_categories" in value:
         categories = value["immediate_categories"]
         if not isinstance(categories, dict):
@@ -72,11 +140,13 @@ def validate_round_plan(value):
         result["page_filters"] = {page: _filter_list(items, reserved) for page, items in by_page.items()}
     if "cross_page_priority" in value:
         spec = value["cross_page_priority"]
-        _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation"), "cross_page_priority")
+        _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
+                       "switch_count_basis", "switch_when", "start_delivery_when"), "cross_page_priority")
         tiers = ordered_names(spec.get("tiers"), "tiers")
         if not tiers:
             raise ValueError("请提供本轮投递档位，按优先顺序排列。")
         priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords"), "keywords")}
+        priority.update(_discovery_policy(spec, tiers))
         # Leave omitted fields absent so reloading an existing round file can
         # still match its pre-upgrade checkpoint exactly.
         if "source_strategy" in spec:

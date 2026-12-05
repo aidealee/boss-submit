@@ -3,13 +3,13 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from browser import Browser, BrowserError, load_local_plan, search_url
-from policy import decision_prompt, location_mode, normalize_profile, rule_screen, validate_decision
+from policy import approval_reject_reason, decision_prompt, location_mode, normalize_profile, rule_screen, rules, validate_decision
 
 
 class WorkLocationTests(unittest.TestCase):
@@ -54,6 +54,36 @@ class WorkLocationTests(unittest.TestCase):
         self.assertEqual(rule_screen(onsite, shanghai)["rule"], "城市不符")
         for card in (job, dict(job, city="北京"), onsite):
             self.assertNotIn(rule_screen(card, any_city)["rule"], {"地点未取证", "城市不符", "非月薪"})
+
+    def test_extra_workplaces_must_be_declared_and_can_override_local_rule_file(self):
+        job = {"jobId": "fixture", "ready": True, "has_more": False, "jd_section_found": True, "jd_clipped": False,
+               "identity_basis": "panel_id", "title": "工程师", "company": "示例公司", "jd_text": "负责示例任务。",
+               "city": "香港", "salary": "15-20K"}
+        single = normalize_profile({"target_city": "上海"})
+        self.assertNotIn("location_allow", single)
+        self.assertEqual("城市不符", rule_screen(job, single)["rule"])
+        self.assertNotIn("香港", decision_prompt(single))
+        extra = normalize_profile(dict(single, location_allow=[" 香港 ", "香港"]))
+        self.assertEqual(["香港"], extra["location_allow"])
+        self.assertNotEqual("城市不符", rule_screen(job, extra)["rule"])
+        self.assertIn("上海、香港", decision_prompt(extra))
+        with patch("policy.rules", return_value={**rules(), "location_allow": ["香港"]}):
+            self.assertNotEqual("城市不符", rule_screen(job, single)["rule"])
+            self.assertEqual("城市不符", rule_screen(job, dict(single, location_allow=[]))["rule"])
+        for invalid in ("上海", [""], [None], None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_profile(dict(single, location_allow=invalid))
+
+    def test_title_does_not_waive_missing_workplace_evidence(self):
+        profile = normalize_profile({"target_city": "上海"})
+        job = {"jobId": "fixture", "ready": True, "has_more": False, "jd_section_found": True, "jd_clipped": False,
+               "identity_basis": "panel_id", "title": "工程师（驻外）", "jd_text": "负责示例任务，工作地点为上海。",
+               "company": "示例公司", "salary": "15-20K"}
+        self.assertEqual("地点未取证", rule_screen(job, profile)["rule"])
+        decision = {"decision": "APPROVE", "sub": {"location": {"verdict": "PASS", "evidence": "工程师（驻外）"}}}
+        self.assertIn("工作地点尚未取证", approval_reject_reason(job, profile, job, decision))
+        decision["sub"]["location"]["evidence"] = "工作地点为上海"
+        self.assertEqual("", approval_reject_reason(job, profile, job, decision))
 
     def test_only_active_evidence_criteria_are_required(self):
         parts = {"function": "负责算法模型设计以及工程验证工作", "salary": "岗位实习日薪二百元",

@@ -169,7 +169,7 @@ class RoundWorkflow(unittest.TestCase):
             "tiers": [FIRST, LATER], "keywords": [QUERY], "source_strategy": "fixed"}}
         self.criteria = self.root / "criteria.json"
         write_json(self.criteria, self.plan)
-        write_json(self.root / "user_profile.json", {"location_mode": "any"})
+        write_json(self.root / "user_profile.json", {"location_mode": "any", "daily_target": 12})
         for setup in (patch.dict(os.environ, {"BOSS_SUBMIT_PROFILE": ""}),
                       patch("workflow.Browser", side_effect=self.site.driver)):
             setup.start()
@@ -199,6 +199,49 @@ class RoundWorkflow(unittest.TestCase):
         self.assertEqual("confirm", result["next"])
         self.assertEqual(QUERY, self.state["target_page"]["keyword"])
         self.assertEqual([], self.contacts())
+
+    def test_unbound_decision_file_cannot_inherit_the_current_job_id(self):
+        self.start()
+        self.step("next-batch")
+        self.step("build-queue")
+        job = self.step("read")["job"]
+        decision = self.approval(job["jobId"])
+        del decision["jobId"]
+        path = self.root / "proposal.json"
+        write_json(path, decision)
+        with self.assertRaisesRegex(ValueError, "jobId"):
+            self.step("write-decision", "--decision-file", str(path))
+        self.assertEqual("judgment", self.state["phase"])
+        self.assertEqual([], self.contacts())
+
+    def test_unspecified_target_is_not_invented_and_old_checkpoint_keeps_its_target(self):
+        profile_path = self.root / "user_profile.json"
+        write_json(profile_path, {"location_mode": "any"})
+        with self.assertRaisesRegex(ValueError, "additional"):
+            self.step("init")
+        self.assertEqual([], self.site.events)
+        # Simulate an older effective target already saved with its profile hash.
+        write_json(profile_path, {"location_mode": "any", "daily_target": 12})
+        self.step("init")
+        saved = self.state
+        write_json(profile_path, {"location_mode": "any"})
+        self.assertEqual("confirm", self.step("resume")["next"])
+        self.assertEqual((saved["session_id"], 12), (self.state["session_id"], self.state["daily_target"]))
+
+    def test_html_shows_unfinished_search_scope_and_escapes_transition_evidence(self):
+        import tiers
+        from reporting import _cross_page
+        plan = tiers.new([FIRST, LATER], [QUERY, "unopened"], adaptive=True, include_recommendation=False)
+        plan.update(discovery_policy={"switch_when": "fixture"},
+                    condition_events=[{"action": "switch", "keyword": QUERY, "reason": "<observed>",
+                                       "counts": {"no_new_top": 1}, "ready_by_tier": {FIRST: 0}}],
+                    parked_sources={QUERY: {"phase": "queue", "progress": {
+                        "queue": [{"jobId": "remaining"}], "jd_batch_reviews": {}}}})
+        html = _cross_page({"cross_page": plan, "page": {"page_type": "search", "current_keyword": QUERY}})
+        self.assertNotIn("推荐页", html)
+        self.assertNotIn("已核实页尾", html)
+        for field in ("待处理 1 个岗位", "尚未打开", "按条件换词", "&lt;observed&gt;"):
+            self.assertIn(field, html)
 
     def review_card(self, key):
         result = self.step("read")

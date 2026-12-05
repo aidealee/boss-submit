@@ -1,8 +1,10 @@
 """Full-JD review, ranked delivery, and explicitly matched immediate deliveries."""
 from collections import Counter
+from decimal import Decimal
+import re
 import tiers
 
-from browser import BrowserError, approved_detail_matches
+from browser import BrowserError, MissingCardError, approved_detail_matches, display_name_key
 from policy import approval_reject_reason, validate_decision, validate_full_jd_decision, validate_immediate_match
 
 
@@ -70,9 +72,66 @@ def advance_after_attempt(flow):
 def summary(state):
     reviews = state.get("jd_reviews", {}).values()
     counts = Counter(row["status"] for row in reviews)
-    return {"stage": state.get("jd_batch_stage"), "counts": dict(counts),
+    result = {"stage": state.get("jd_batch_stage"), "counts": dict(counts),
             "incomplete": [row for row in reviews if row["status"] == "incomplete"],
             "delivery_order": state.get("jd_delivery_order", [])}
+    if state.get("round_plan", {}).get("card_exclusions"):
+        result["card_excluded"] = len(state.get("card_exclusions", {}))
+    return result
+
+
+def _explicit_monthly_upper(salary):
+    amount = r"(\d+(?:\.\d+)?)"
+    match = re.fullmatch(r"(月薪)?\s*" + amount + r"(?:\s*[-–—~至]\s*" + amount
+                         + r")?\s*([kK]|千元|元)\s*(/月|每月)?", str(salary or "").strip())
+    if not match or not (match[1] or match[5]):
+        return None
+    low, high = Decimal(match[2]), Decimal(match[3] or match[2])
+    if not 0 < low <= high:
+        return None
+    return high / 1000 if match[4] == "元" else high
+
+
+def card_match(card, rules):
+    """Only an explicitly requested positive fact visible on this job's own card can exclude it."""
+    facts = card.get("card_evidence") or {}
+    if not card.get("jobId") or not card.get("title") or not facts.get("company") or facts["company"] != card.get("company"):
+        return None
+    if any(marker in value for value in (facts["company"], card["title"]) for marker in ("…", "...")):
+        return None
+    for rule in rules:
+        checks = rule.get("equals_any", {})
+        evidence = {field: facts[field] for field, values in checks.items()
+                    if facts.get(field) in values and facts[field] == card.get(field)
+                    and "…" not in facts[field] and "..." not in facts[field]}
+        if len(evidence) != len(checks):
+            continue
+        if "monthly_max_below_k" in rule:
+            salary = facts.get("salary")
+            high = _explicit_monthly_upper(salary)
+            if high is None or salary != card.get("salary") or high >= Decimal(str(rule["monthly_max_below_k"])):
+                continue
+            evidence["salary"] = salary
+        return {"reason": rule["reason"], "evidence": evidence, "rule": rule}
+    return None
+
+
+def _exclude_from_card(flow, job, match):
+    s = flow.s
+    key = job["jobId"]
+    exclusions = s.setdefault("card_exclusions", {})
+    if key not in exclusions:
+        row = {k: job[k] for k in ("jobId", "title", "company", "source_url", "source_tab_id")}
+        row.update(match, keyword=s["page"]["current_keyword"], page=page_number(s), batch=s["batch"]["batch_num"])
+        if tiers.enabled(s):
+            row["review_source"] = tiers.review_source(s, job)
+        exclusions[key] = row
+    flow.log("card_excluded", jobId=key, keyword=s["page"]["current_keyword"], source_url=job["source_url"], **match)
+    s["jd_batch_reviews"][key] = {"status": "card_excluded"}
+    tiers.note_screened(s, key, card=True)
+    advance(flow)
+    flow.save()
+    return {"status": "card_excluded", "jobId": key, **match, "jd_read": False, "next": flow.next_step()}
 
 
 def record(flow, key, job, status, reason, *, code="", priority=None, duties=None):
@@ -95,6 +154,24 @@ def build_queue(flow):
     seen = {job["jobId"] for job in queue}
     for card in state["window"]:
         key = card["jobId"]
+        old = state.get("card_exclusions", {}).get(key)
+        if old and any(display_name_key(old[k]) != display_name_key(card[k]) for k in ("title", "company") if card.get(k)):
+            del state["card_exclusions"][key]
+            if tiers.enabled(state):
+                tiers.conflicting_card(state, old, card)
+            record(flow, key, card, "incomplete", "此 ID 的名称或雇主与既有名片不一致，需核查岗位身份。",
+                   code="job_identity_unverified")
+            reviews[key]["card_identity_conflict"] = True
+            if key in state["jd_batch_reviews"]:
+                state["jd_batch_reviews"][key] = {"status": "incomplete"}
+            continue
+        if (reviews.get(key) or {}).get("card_identity_conflict"):
+            continue
+        if old and key in seen and state["jd_batch_reviews"].get(key, {}).get("status") == "card_excluded":
+            index = next(i for i, previous in enumerate(queue) if previous["jobId"] == key)
+            queue[index] = dict(card, page_index=index + 1)
+            del state["jd_batch_reviews"][key]
+            continue
         if tiers.enabled(state) and tiers.conflicting_card(state, reviews.get(key), card):
             continue
         if key in seen:
@@ -111,6 +188,16 @@ def build_queue(flow):
 
 
 def advance(flow, *, observed_window=False):
+    # A transition can replace the active queue only after the previous review
+    # has been staged and the next resumable position has been established.
+    evaluating = (flow.s.get("jd_batch_stage") == "review" and tiers.enabled(flow.s)
+                  and not flow.s["cross_page"].get("retry"))
+    _advance(flow, observed_window=observed_window)
+    if evaluating:
+        tiers.break_discovery(flow)
+
+
+def _advance(flow, *, observed_window):
     state = flow.s
     queue, batch = state["queue"], state["jd_batch_reviews"]
     if tiers.enabled(state) and state["jd_batch_stage"] == "delivery":
@@ -119,6 +206,14 @@ def advance(flow, *, observed_window=False):
     if state["jd_batch_stage"] == "review":
         for index, job in enumerate(queue, 1):
             if job["jobId"] not in batch:
+                # While a window was parked another source may have completed
+                # this same ID. Reuse only the verified identity and verdict.
+                prior = state.get("jd_reviews", {}).get(job["jobId"])
+                if (tiers.enabled(state) and not state["cross_page"].get("retry") and prior
+                        and prior.get("page") != page_number(state)):
+                    if tiers.conflicting_card(state, prior, job) or prior["status"] != "incomplete":
+                        batch[job["jobId"]] = {"status": "reviewed_elsewhere"}
+                        continue
                 state.update(next_index=index, phase="queue")
                 return
         if tiers.enabled(state) and state["cross_page"].get("retry"):
@@ -165,6 +260,8 @@ def skip(flow, job, status, code, detail):
 
 
 def incomplete(flow, job, code, detail):
+    if flow.s.get("card_exclusions", {}).pop(job["jobId"], None):
+        flow.log("card_exclusion_reopened", jobId=job["jobId"], source_url=job.get("source_url"))
     return skip(flow, job, "incomplete", code, detail)
 
 
@@ -183,7 +280,23 @@ def read(flow):
             source = plan["candidates"][job["jobId"]] if delivery else plan.get("retry")
             if source:
                 flow.restore_candidate_source(source)
-        jd = flow.browser().read_complete(job)
+        driver = flow.browser()
+        rules = state.get("round_plan", {}).get("card_exclusions", [])
+        if rules and not delivery and job["jobId"] not in state.get("jd_reviews", {}):
+            match = card_match(job, rules)
+            previous = state.get("card_exclusions", {}).get(job["jobId"])
+            if previous and match and (previous["rule"] != match["rule"] or previous["evidence"] != match["evidence"]):
+                match = None
+            if match and job.get("source_tab_id") == driver.tab_id and job.get("source_url") == driver.expected_url:
+                try:
+                    current_card = driver.align_card(job)
+                except MissingCardError:
+                    current_card = {}  # The full reader can restore the saved scroll position.
+                if card_match(current_card, rules) == match:
+                    return _exclude_from_card(flow, current_card, match)
+            if state.get("card_exclusions", {}).pop(job["jobId"], None):
+                flow.log("card_exclusion_reopened", jobId=job["jobId"], source_url=job["source_url"])
+        jd = driver.read_complete(job)
     except BrowserError as exc:
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
             return incomplete(flow, job, exc.code, exc)
