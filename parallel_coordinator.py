@@ -4,9 +4,10 @@ from contextvars import copy_context
 from copy import deepcopy
 from threading import Event
 
-from browser import BrowserError, same_reviewed_job
+from browser import BrowserError, review_fingerprint, same_reviewed_job
 import full_jd
 import parallel_lanes
+from round_plan import recommendation_keys, source_query
 import tiers
 from storage import check_stop_requested
 
@@ -32,6 +33,8 @@ def next_step(state):
     if phase == "parallel_discovery":
         return "parallel-discover"
     if phase == "parallel_wait":
+        if state["cross_page"].get("recommendation_only"):
+            return "revisit-source"
         if state["cross_page"].get("deferred_keywords"):
             return "revisit-source / set-keywords" if tiers.adaptive(state) else "revisit-source"
         return "set-keywords / seal-discovery"
@@ -80,6 +83,9 @@ def summary(state):
         native = {"subagent_count": state["round_plan"]["subagent_count"],
                   "agents": dict(pool.get("registered_agents") or pool.get("agents", {})), "wave_id": wave.get("id"),
                   "assigned_slots": [t["slot"] for t in wave.get("tickets", [])]}
+    if (state["cross_page"].get("recommendation_only") or len(recommendation_keys(state["round_plan"])) > 1):
+        from insights import recommendation_coverage
+        native["recommendation_coverage"] = recommendation_coverage(state)
     return {**native, "parallel_pages": state["round_plan"]["parallel_pages"],
             "safety_incidents": list(_incidents(pool)),
             "pending_review_ids": list(pool.get("pending_reviews", {})),
@@ -128,11 +134,11 @@ def _params(flow, lane):
 def _sources(state):
     plan = state["cross_page"]
     sources = list(plan["keywords"])
-    if plan.get("include_recommendation", True):
-        if tiers.adaptive(state):
-            sources.append("")
-        else:
-            sources.insert(0, "")
+    recs = recommendation_keys(plan)
+    if tiers.adaptive(state):
+        sources.extend(recs)
+    else:
+        sources[:0] = recs
     return sources
 
 
@@ -148,7 +154,7 @@ def _select(flow, lane):
     """Restore the coordinator's cursor to the exact source of the observation."""
     s, target = flow.s, lane.get("target")
     kw = lane["keyword"]
-    s["page"].update(page_type="search" if kw else "recommend", current_keyword=kw, source_number=lane["number"])
+    s["page"].update(page_type="search" if source_query(kw, s["round_plan"]) else "recommend", current_keyword=kw, source_number=lane["number"])
     s["batch"] = {"batch_num": 0, **lane.get("batch", {})}
     s["seen_ids"] = list(lane.get("seen_ids", []))
     if not target:
@@ -213,7 +219,7 @@ def _unavailable(flow, lane, code, reason):
 def _check_switch(flow, lane):
     kw, plan = lane["keyword"], flow.s["cross_page"]
     rule = plan.get("discovery_policy", {}).get("switch_after_no_new_top")
-    if (kw and rule and lane["status"] == "active" and
+    if (source_query(kw, plan) and rule and lane["status"] == "active" and
             plan.get("condition_counts", {}).get(kw, {}).get("no_new_top", 0) >= rule):
         _park(flow, lane, "switch_threshold", "本轮指定的连续核查换词条件已达到。")
 
@@ -227,7 +233,7 @@ def _merge(flow, lane, event):
         # without assigning a synthetic job ID that could ever be contacted.
         key = f'unidentified:{lane["number"]}:{observation["observation_key"]}'
         if key not in s.get("jd_reviews", {}):
-            full_jd.record(flow, key, dict(observation, source_url=lane["target"]["url"]),
+            full_jd.record(flow, key, dict(observation, source_url=lane["target"]["url"], source_tab_id=lane["target"]["tab_id"]),
                            "incomplete", observation["reason"], code="job_identity_unverified")
     if kind == "exhausted":
         lane["status"] = "exhausted"
@@ -257,9 +263,17 @@ def _merge(flow, lane, event):
                      or prior and prior.get("code") == "job_identity_unverified")
     earlier_jd = (pool["pending_reviews"].get(key) or plan["candidates"].get(key) or {}).get("jd")
     changed_details = kind == "jd" and earlier_jd and not same_reviewed_job(earlier_jd, event["jd"])
-    if (unresolved_id or changed_details) and origin and origin["source_url"] != source["source_url"]:
+    signature = None
+    if kind == "jd" and len(recommendation_keys(plan)) > 1:
+        signature = review_fingerprint(event["jd"])
+        if not earlier_jd and prior and prior.get("status") in {"rejected", "duplicate"}:
+            # A different or unprovable full JD on a second tab must not silently
+            # inherit an old rejection just because both tabs still report the same ID.
+            changed_details = prior.get("jd_fingerprint") != signature
+    address = (source["source_tab_id"], source["source_url"])
+    if (unresolved_id or changed_details) and origin and (origin["source_tab_id"], origin["source_url"]) != address:
         sightings = plan["conflicts"].setdefault(key, [origin])
-        if all(item["source_url"] != source["source_url"] for item in sightings):
+        if all((item["source_tab_id"], item["source_url"]) != address for item in sightings):
             sightings.append(source)
     if tiers.conflicting_card(s, prior, job):
         pool["pending_reviews"].pop(key, None)
@@ -303,6 +317,8 @@ def _merge(flow, lane, event):
         jd = {**job, **event["jd"], "surface_info": job, "index": 1}
         jd["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
         pool["pending_reviews"][key] = {"jd": jd, "review_source": source}
+        if signature:
+            pool["pending_reviews"][key]["jd_fingerprint"] = signature
     else:
         raise ValueError("无效的并行页面读取结果：" + kind)
 
@@ -333,6 +349,9 @@ def _schedule(flow):
         return
     if _work(s):
         return
+    if (plan.get("recommendation_only") and not plan.get("deferred_keywords")
+            and all(kw in plan["finished_pages"] for kw in _sources(s))):
+        plan["discovery_sealed"] = True
     if not plan.get("deferred_keywords") and (not tiers.adaptive(s) or plan.get("discovery_sealed")):
         tiers.advance(flow)
     else:
@@ -343,7 +362,9 @@ def after_review(flow):
     """Remove exactly the decision committed by the locked coordinator, then expose the next snapshot."""
     s = flow.s
     job = s["queue"][s["next_index"] - 1]
-    s["parallel"]["pending_reviews"].pop(job["jobId"], None)
+    snapshot = s["parallel"]["pending_reviews"].pop(job["jobId"], {})
+    if snapshot.get("jd_fingerprint"):
+        s["jd_reviews"][job["jobId"]]["jd_fingerprint"] = snapshot["jd_fingerprint"]
     _check_switch(flow, s["parallel"]["lanes"][s["page"]["current_keyword"]])
     _schedule(flow)
 
@@ -444,7 +465,7 @@ def prepare_sources(flow, keywords):
         if kw not in lanes:
             s["page"]["pages_processed"] += 1
             lanes[kw] = dict(keyword=kw, status="active", number=s["page"]["pages_processed"])
-            if kw:
+            if source_query(kw, s["round_plan"]):
                 s["page"]["tried_keywords"].append(kw)
                 s["page"]["keyword_runs"].append(dict(keyword=kw, exhausted=False, delivered=0,
                         direction=next((g for g, words in s["page"]["direction_groups"].items() if kw in words), "")))
@@ -475,7 +496,7 @@ def accept_observation(flow, keyword, cursor, observation):
     s["total_scrolls_all"] += max(0, new_batch.get("total_scrolls", 0) - old_batch.get("total_scrolls", 0))
     s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
     new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
-    s["total_new_all"] += len(new_ids)
+    tiers.count_new_discoveries(s, new_ids)
     # The list window was already cached when its jobs entered pending. Append
     # only newly observed or changed surfaces, including changes to an existing ID.
     previous = {j["jobId"]: j for j in old.get("pending", [])}
@@ -488,9 +509,11 @@ def accept_observation(flow, keyword, cursor, observation):
     if observation["kind"] in {"jd", "review_reused", "card_excluded", "incomplete"}:
         counts = cursor.setdefault("reader_events", {})
         kind = observation["kind"]
-        counts[kind] = counts.get(kind, 0) + 1
+        counts[kind] = counts.get(kind, 0) + 1 + len(observation.get("reused_jobs", ()))
     lanes[keyword] = cursor
     _merge(flow, cursor, observation)
+    for job in observation.get("reused_jobs", ()):
+        _merge(flow, cursor, {"kind": "review_reused", "job": job})
 
 
 def discover(flow):
@@ -521,8 +544,15 @@ def discover(flow):
         reviews = dict(s.get("jd_reviews", {}))
         with ThreadPoolExecutor(max_workers=len(ready)) as workers:
             futures = {}
+            claimed = {}
             for kw in ready:
                 cursor = deepcopy(lanes[kw])
+                if len(recommendation_keys(s["round_plan"])) > 1:
+                    if not parallel_lanes.prepare_reader_work(cursor, s, claimed):
+                        continue
+                    claim = parallel_lanes.claim_card(cursor)
+                    if claim:
+                        claimed[claim["jobId"]] = claim
                 future = workers.submit(copy_context().run, parallel_lanes.advance_lane, cursor,
                                         **_params(flow, cursor), stop_event=stop, reviews=reviews)
                 futures[future] = kw, cursor
@@ -561,17 +591,28 @@ def finish_cleanup(flow, *, retired_only=False):
                 and not lane["target"].get("released") and lane["target"].get("tab_id") not in leased_tabs]
     if not retiring:
         return {"closed": []}
-    protected = {row.get("source_url") for row in flow.ledger.unresolved_round_attempts(s["round_id"])}
-    protected.update(src.get("source_url") for sources in s["cross_page"]["conflicts"].values() for src in sources)
-    for key, candidate in s["cross_page"]["candidates"].items():
+    protected = list(flow.ledger.unresolved_round_attempts(s["round_id"]))
+    cross_page = s["cross_page"]
+    protected.extend(src for sources in cross_page["conflicts"].values() for src in sources)
+    multiple_feeds = len(recommendation_keys(cross_page)) > 1
+    for key, candidate in cross_page["candidates"].items():
         if candidate["status"] == "unconfirmed" and flow.ledger.reviewable_contacts(key):
-            protected.add(candidate["source_url"])
-    if None in protected:
+            protected.append(candidate)
+        elif retired_only and multiple_feeds and candidate["status"] in {"ready", "incomplete"}:
+            # Reopening a personalized recommendation URL can yield an entirely different feed.
+            if source_query(candidate["keyword"], cross_page) is None:
+                protected.append(candidate)
+    if retired_only and multiple_feeds:
+        protected.extend(src for src in cross_page.get("unread", {}).values()
+                         if source_query(src["keyword"], cross_page) is None)
+    if any(not row.get("source_url") for row in protected):
         return {"closed": []}
     closed, errors = [], []
     for lane in retiring:
         kw, target = lane["keyword"], lane["target"]
-        if target.get("url") in protected:
+        if any(row["source_url"] == target["url"] and (
+                str(row.get("source_tab_id")) not in s.get("source_tabs", {})
+                or row["source_tab_id"] == target["tab_id"]) for row in protected):
             continue
         try:
             released = parallel_lanes.close_lane(lane, account=s["account_name"], daemon_url=flow.args.daemon_url,
@@ -639,7 +680,7 @@ def dispatch(flow):
     if step == "evolve" and phase == "parallel_discovery":
         kw = args.keyword.strip()
         lane = s["parallel"]["lanes"].get(kw)
-        if (not kw or not lane or lane["status"] != "active" or not args.reason.strip()
+        if (not source_query(kw, s["round_plan"]) or not lane or lane["status"] != "active" or not args.reason.strip()
                 or not s["cross_page"].get("discovery_policy", {}).get("switch_when")
                 or not lane.get("seen_ids")):
             raise ValueError("需指明在核查的关键词，并给出本轮自定义换词条件已满足的依据。")

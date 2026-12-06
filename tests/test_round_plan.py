@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from round_plan import configure_round, load_round_plan, validate_round_plan
+from round_plan import configure_round, load_round_plan, recommendation_keys, source_label, source_query, validate_round_plan
+import tiers
 from scripts.serial_loop import parser
 
 
@@ -66,6 +67,56 @@ class RoundPlanTests(unittest.TestCase):
                        {"include_recommendation": 1}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 validate_round_plan({"cross_page_priority": {**self.priority, **fields}})
+
+    def test_independent_recommendation_sources_use_declared_count_and_no_browser_query(self):
+        filters = {"recommend": [{"group": "Profile", "value": "Selected intention"},
+                                 {"group": "Type", "value": "Selected type"}]}
+        for n in (1, 2, 4):
+            with self.subTest(n=n):
+                plan = validate_round_plan({"subagent_count": n, "page_filters": filters,
+                                            "cross_page_priority": {"recommendation_only": True}})
+                self.assertEqual(plan, validate_round_plan(plan))
+                cross = tiers.from_scope(plan["cross_page_priority"])
+                self.assertFalse(tiers.adaptive({"cross_page": cross}))
+                keys = recommendation_keys(cross)
+                self.assertEqual(["", *(f"@recommend/{i}" for i in range(2, n + 1))], keys)
+                self.assertEqual(keys, recommendation_keys(plan))
+                self.assertEqual(n, len(set(keys)))
+                self.assertTrue(all(source_query(key, plan) is None for key in keys))
+                self.assertEqual(f"推荐页 {n}", source_label(keys[-1], cross))
+                self.assertEqual([], cross["keywords"])
+
+    def test_search_labels_remain_searches_and_mixed_sources_have_stable_order(self):
+        filters = {"recommend": [{"group": "Example", "value": "Value"}]}
+        old = validate_round_plan({"subagent_count": 1, "cross_page_priority": {"keywords": ["@recommend/2"]}})
+        self.assertEqual("@recommend/2", source_query("@recommend/2", old))
+        scope = {"keywords": ["term"], "recommendation_pages": 2}
+        plan = validate_round_plan({"subagent_count": 3, "page_filters": filters, "cross_page_priority": scope})
+        cross = tiers.from_scope(plan["cross_page_priority"])
+        state = {"cross_page": cross, "phase": "opening"}
+        self.assertEqual("term", tiers.next_source(state))
+        cross["finished_pages"].append("term")
+        self.assertEqual("", tiers.next_source(state))
+        self.assertEqual("@recommend/2", tiers.next_source(state, exclude=""))
+        with self.assertRaisesRegex(ValueError, "重名"):
+            tiers.set_pending_keywords(state, ["@recommend/2"])
+
+    def test_recommendation_plan_fails_closed_on_conflicting_sources_or_missing_filters(self):
+        filters = {"recommend": [{"group": "Example", "value": "Value"}]}
+        for spec in ({"recommendation_pages": 0}, {"recommendation_pages": 3}, {"recommendation_pages": True},
+                     {"recommendation_pages": 2, "keywords": ["@recommend/2"]},
+                     {"recommendation_only": True, "keywords": ["term"]},
+                     {"recommendation_only": True, "include_recommendation": False},
+                     {"recommendation_only": True, "recommendation_pages": 1},
+                     {"recommendation_only": True, "switch_when": "criterion"}):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                validate_round_plan({"subagent_count": 2, "page_filters": filters, "cross_page_priority": spec})
+        with self.assertRaisesRegex(ValueError, "page_filters.recommend"):
+            validate_round_plan({"subagent_count": 2, "cross_page_priority": {"recommendation_only": True}})
+        scope = {"recommendation_only": True, "source_strategy": "adaptive"}
+        plan = validate_round_plan({"subagent_count": 2, "page_filters": filters, "cross_page_priority": scope})
+        with self.assertRaisesRegex(ValueError, "只刷推荐页"):
+            tiers.set_pending_keywords({"cross_page": tiers.from_scope(plan["cross_page_priority"]), "phase": "opening"}, ["term"])
 
     def test_omitted_plan_uses_normal_mode_and_resume_never_reloads_input(self):
         args = parser().parse_args(["--step", "init"])

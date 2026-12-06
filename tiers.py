@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_CEILING
 
 from browser import BrowserError, display_name_key, same_reviewed_job
 from ledger import is_confirmed_delivery
-from round_plan import ordered_names
+from round_plan import ordered_names, recommendation_keys, source_query
 
 
 def new(tier_order, keywords, *, adaptive=False, include_recommendation=True):
@@ -19,6 +19,44 @@ def new(tier_order, keywords, *, adaptive=False, include_recommendation=True):
     return plan
 
 
+def from_scope(scope):
+    """Install source identity and the delivery policy together for both init and revision."""
+    adaptive_default = not scope.get("recommendation_only") or "start_delivery_when" in scope
+    plan = new(scope["tiers"], scope["keywords"], include_recommendation=scope.get("include_recommendation", True),
+               adaptive=scope.get("source_strategy", "adaptive" if adaptive_default else "fixed") == "adaptive")
+    for field in ("recommendation_pages", "recommendation_only"):
+        if field in scope:
+            plan[field] = scope[field]
+    policy = {key: scope[key] for key in ("switch_after_no_new_top", "switch_count_basis",
+                                          "switch_when", "start_delivery_when") if key in scope}
+    if policy:
+        plan["discovery_policy"] = policy
+    return plan
+
+
+def count_new_discoveries(state, job_ids):
+    """New-style rounds keep the distinct-ID denominator across lanes and criteria revisions."""
+    index = state.get("round_discovered_ids")
+    if index is None:
+        state["total_new_all"] += len(job_ids)
+        return
+    before = len(index)
+    index.update(dict.fromkeys(job_ids, True))
+    state["total_new_all"] += len(index) - before
+
+
+def observed_ids(state):
+    """Seed a migrated round only from its own observed sources and reviewed jobs."""
+    ids = set(state.get("round_discovered_ids", ()))
+    ids.update(state.get("seen_ids", ()))
+    for lane in state.get("parallel", {}).get("lanes", {}).values():
+        ids.update(lane.get("seen_ids", ()))
+    for snapshot in state.get("cross_page", {}).get("parked_sources", {}).values():
+        ids.update(snapshot.get("progress", {}).get("seen_ids", ()))
+    ids.update(row["jobId"] for row in state.get("jd_reviews", {}).values() if row.get("jobId"))
+    return dict.fromkeys(sorted(ids), True)
+
+
 def enabled(state):
     return isinstance(state.get("cross_page"), dict)
 
@@ -29,7 +67,7 @@ def adaptive(state):
 
 
 def _sources(plan):
-    return [*plan["keywords"], ""] if plan.get("include_recommendation", True) else list(plan["keywords"])
+    return [*plan["keywords"], *recommendation_keys(plan)]
 
 
 def _opened_sources(state):
@@ -51,7 +89,7 @@ def pending_keywords(state):
 
 
 def next_source(state, *, exclude=None):
-    """Return a keyword, an empty string for recommendations, or None if exhausted."""
+    """Return the next logical source key or None when every source is accounted for."""
     plan = state["cross_page"]
     finished = set(plan["finished_pages"])
     finished.update(plan.get("deferred_keywords", {}))
@@ -61,9 +99,9 @@ def next_source(state, *, exclude=None):
         opened = _opened_sources(state)
         # Search unexplored terms first, then revisit unfinished search
         # sources. Recommendations supplement the keyword queue.
-        sources.sort(key=lambda kw: (not kw, kw in opened))
+        sources.sort(key=lambda key: (source_query(key, plan) is None, key in opened))
     else:
-        sources.sort(key=bool)
+        sources.sort(key=lambda key: source_query(key, plan) is not None)
     return next((source for source in sources if source not in finished), None)
 
 
@@ -75,7 +113,11 @@ def set_pending_keywords(state, ordered):
                 "opening", "confirm", "batch", "build", "queue", "judgment", "decide", "tier_next_page", "tier_discovery",
                 "parallel_discovery", "parallel_wait"}):
         raise ValueError("当前阶段无法调整待搜索关键词，请先完成页面核验或恢复原断点。")
+    if plan.get("recommendation_only"):
+        raise ValueError("本轮只刷推荐页。")
     new_keywords = ordered_names(ordered, "待搜索关键词")
+    if set(new_keywords).intersection(recommendation_keys(plan)):
+        raise ValueError("搜索词与本轮推荐页标识重名。")
     opened = _opened_sources(state)
     if any(keyword in opened for keyword in new_keywords):
         raise ValueError("新队列只填写尚未打开的关键词；已打开、挂起和已查完的来源将保留。")
@@ -153,7 +195,7 @@ def trigger(flow, kind, reason=None, *, check_only=False):
     if kind == "deliver" and (not rule or ("condition" in rule and not reason)):
         return False
     if kind == "switch":
-        if not kw or state["phase"] not in {"batch", "queue"}:
+        if source_query(kw, plan) is None or state["phase"] not in {"batch", "queue"}:
             return False
         if reason:
             if "switch_when" not in policy:
@@ -355,6 +397,9 @@ def end_window(flow):
     if next_source(state) is not None:
         state["phase"] = "tier_next_page"
         return
+    if (adaptive(state) and plan.get("recommendation_only") and not plan.get("deferred_keywords")
+            and set(plan["finished_pages"]) == set(_sources(plan))):
+        plan["discovery_sealed"] = True
     if plan.get("deferred_keywords") or (adaptive(state) and not plan["discovery_sealed"]):
         state["phase"] = "tier_discovery"
         return
@@ -531,7 +576,11 @@ def _source_results(state):
     """Attribute each current JD verdict and tier match to its verified review source once."""
     plan = state["cross_page"]
     opened = _opened_sources(state)
-    by_url = {source["url"]: source.get("keyword") or "" for source in state.get("source_tabs", {}).values()}
+    # Older rows have no review_source. Attribute them only to a unique tab or URL.
+    by_url = {}
+    tabs = state.get("source_tabs", {})
+    for source in tabs.values():
+        by_url.setdefault(source["url"], set()).add(source.get("keyword") or "")
     rows = {kw: {"keyword": kw, "reviewed": 0, "incomplete": 0, "tier_matches": dict.fromkeys(plan["tiers"], 0)}
             for kw in _sources(plan) if kw in opened}
     if state.get("round_plan", {}).get("card_exclusions"):
@@ -543,7 +592,16 @@ def _source_results(state):
     for key, review in state.get("jd_reviews", {}).items():
         candidate = plan["candidates"].get(key) or {}
         origin = review.get("review_source") or plan["unread"].get(key) or candidate
-        keyword = origin.get("keyword") if origin else by_url.get(review.get("source_url"))
+        if not origin:
+            origin = tabs.get(str(review.get("source_tab_id"))) or {}
+            if origin.get("url") != review.get("source_url"):
+                origin = {}
+        keyword = origin.get("keyword") or ""
+        if not origin:
+            fallback = by_url.get(review.get("source_url"), set())
+            if len(fallback) != 1:
+                continue
+            keyword = next(iter(fallback))
         if keyword not in rows:
             continue
         row = rows[keyword]

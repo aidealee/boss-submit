@@ -24,7 +24,7 @@
 | `tiers` | 按投递顺序排列的档名。批准项须填写其中的 `tier` 和正整数 `priority`。 |
 | `keywords` | 按本轮最高档职责选定的起始词。执行 AI 可采用用户指定的词，或根据本轮条件拟词。 |
 | `include_recommendation` | 默认 `true`，将推荐页作为补充来源。`false` 表示只查关键词页。 |
-| `source_strategy` | 新计划默认 `adaptive`，先开首个搜索词。显式 `fixed` 沿用固定词表和来源顺序。包含推荐页时先查推荐。 |
+| `source_strategy` | 含搜索词的新计划默认 `adaptive`，先开首个搜索词。`fixed` 使用固定来源顺序，包含推荐页时先查推荐。仅推荐模式按指定页数工作。 |
 
 ### 并行页面
 
@@ -38,6 +38,29 @@
 
 - 更新尚未开启的词用 `set-keywords --keywords-file 文件`。满足自定义换词条件时，用 `evolve --keyword 原词 --reason 依据` 指明对应页面；有新依据可用 `revisit-source --keyword 原词 --reason 依据` 恢复。
 - 没有提前发送条件时，所有来源核清后统一排序，自适应计划还要用 `seal-discovery` 确认检索范围。若当轮明确指定了即时类别或提前转投条件，协调入口会先汇总并审核本组已经读到的 JD，再处理符合条件的候选。遇到缺少页尾证据、未核实身份或回执时，按 `next` 续查或核账。
+
+### 多个推荐页
+
+用户要求「N 个分身只刷推荐页」时，填顶层 `subagent_count` 和 `cross_page_priority.recommendation_only: true`。推荐页数量自动等于 N。`page_filters.recommend` 需列出本轮要求的全部筛选项。省略 `keywords`，画像中的历史搜索词也不会启动搜索。以下是三分身示例，执行时按当轮替换人数、筛选值与审核条件。
+
+```json
+{
+  "subagent_count": 3,
+  "page_filters": {
+    "recommend": [
+      {"group": "<求职意向控件名称>", "value": "<本轮意向职位及城市>"},
+      {"group": "<用工类型控件名称>", "value": "<本轮指定类型>"}
+    ]
+  },
+  "cross_page_priority": {"recommendation_only": true}
+}
+```
+
+同时检索关键词和推荐页时，保留 `keywords`，用 `cross_page_priority.recommendation_pages` 指定推荐来源数。混合模式沿用本轮来源顺序，自适应检索优先派发关键词。每个推荐来源绑定独立标签、账号和该页实际选中的筛选。各分身在自己的页面读取岗位，主 Agent 合并同一 ID 的审核。身份或可影响审核的字段冲突时保留来源供复核。开投条件和档序沿用本轮计划。
+
+`parallel.recommendation_coverage` 和 HTML 报告给出各推荐页的不同岗位数、仅该页出现的岗位数，以及按页码依次合并后的新增数。`unique_ids` 是所有推荐页的并集，`overlapping_ids` 只数出现在至少两页的不同 ID，`extra_vs_first` 是所有推荐页合并后比第一页多覆盖的不同岗位数。同页反复出现的卡片只算一次。这些数字反映已观察窗口的覆盖，完整 JD 审核和确认送达另行计数。若平台给各页相同的岗位，按实际数字汇报。
+
+返回 `revisit-source` 时，先看目标页暂停的原因。现场有新的续查依据时，使用 `revisit-source --reason "依据"` 恢复推荐页 1；恢复其他页时，加上 `--keyword` 和该页在 `pages[].source_key` 中的原值。该参数只用于定位保存的来源。
 
 ### 调整搜索词与切页
 

@@ -5,6 +5,32 @@ from collections import Counter
 from pathlib import Path
 
 from policy import rules
+from round_plan import recommendation_keys
+
+
+def recommendation_coverage(state):
+    """Compare ID sets on the planned recommendation tabs in page-number order."""
+    scope = state.get("cross_page") or {}
+    keys = recommendation_keys(scope)
+    if not scope.get("recommendation_only") and len(keys) < 2:
+        return None
+    lanes = state.get("parallel", {}).get("lanes", {})
+    by_page = [set(lanes.get(key, {}).get("seen_ids", ())) for key in keys]
+    if scope.get("recommendation_only") and len(keys) == 1 and not lanes:
+        # A single recommendation source can also run without a native worker pool.
+        by_page[0].update(state.get("seen_ids", ()))
+        parked = scope.get("parked_sources", {}).get("", {}).get("progress", {})
+        by_page[0].update(parked.get("seen_ids", ()))
+    occurrences = Counter(job_id for ids in by_page for job_id in ids)
+    earlier, pages = set(), []
+    for page, (key, ids) in enumerate(zip(keys, by_page), 1):
+        pages.append({"page": page, "source_key": key, "distinct": len(ids),
+                      "exclusive": sum(occurrences[job_id] == 1 for job_id in ids),
+                      "new_vs_previous": len(ids - earlier)})
+        earlier.update(ids)
+    return {"pages": pages, "sum_page_ids": sum(map(len, by_page)), "unique_ids": len(occurrences),
+            "overlapping_ids": sum(n > 1 for n in occurrences.values()),
+            "extra_vs_first": len(occurrences) - len(by_page[0]) if by_page else 0}
 
 
 def _read_rows(path, kind, invalid, failed):

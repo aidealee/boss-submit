@@ -58,16 +58,22 @@ def display_name_key(value):
 REVIEW_FIELDS = ("salary", "city", "location", "industry", "stage", "scale", "degree", "experience")
 
 
+def _review_fields(detail):
+    return (detail.get("jobId"), detail.get("account_name"), detail.get("jd_text"),
+            display_name_key(detail.get("company")), display_name_key(detail.get("job_title")),
+            *(detail.get(field) for field in REVIEW_FIELDS))
+
+
 def same_reviewed_job(prior, current):
     """Compare the job and decision inputs across two independently verified sources."""
-    for field in ("jobId", "account_name", "jd_text", "company", "job_title"):
-        expected = prior.get(field)
-        actual = current.get(field)
-        if field in ("job_title", "company"):
-            expected, actual = display_name_key(expected), display_name_key(actual)
-        if expected != actual:
-            return False
-    return all(prior.get(field) == current.get(field) for field in REVIEW_FIELDS)
+    return _review_fields(prior) == _review_fields(current)
+
+
+def review_fingerprint(detail):
+    # Rejected jobs have no candidate snapshot. Preserve the same comparison contract
+    # without retaining a second full copy of every rejected job description.
+    data = json.dumps(_review_fields(detail), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def approved_detail_matches(prior, current):

@@ -127,6 +127,8 @@ def _exclude_from_card(flow, job, match):
 def record(flow, key, job, status, reason, *, code="", priority=None, duties=None):
     state = flow.s
     row = {name: job.get(name) for name in ("jobId", "title", "company", "source_url")}
+    if job.get("source_tab_id") is not None:
+        row["source_tab_id"] = job["source_tab_id"]
     row.update(status=status, reason=reason, code=code, priority=priority,
                page=page_number(state), batch=state["batch"]["batch_num"])
     if duties:

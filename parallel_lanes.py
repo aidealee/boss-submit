@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 from browser import Browser, BrowserError, MissingCardError, REVIEW_FIELDS, display_name_key, search_url
 from full_jd import card_match
 from policy import parse_salary_max_k
+from round_plan import recommendation_keys, source_query
 
 
 GLOBAL_STOPS = {"auth_fail", "account_mismatch", "risk_control", "comm_limit", "daily_limit"}
@@ -106,7 +107,8 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
         inventory.pop("unchanged", None)
         if scan_foreground:
             inventory["owned"], _ = _snapshot_tabs(driver)
-        return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory)
+        return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory,
+                        source_query(lane["keyword"], plan))
     except BrowserError as exc:
         inventory.clear()
         localized = _page_error(driver, lane, exc)
@@ -115,8 +117,7 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
         raise localized from exc
 
 
-def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory):
-    keyword = lane["keyword"] or None
+def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory, keyword):
     prior = lane.get("target") or {}
     base = prior.get("url") or (search_url(driver.plan, profile, keyword) if keyword else driver.plan["urls"]["recommend"])
     pending = lane.get("pending_filter") or {}
@@ -183,7 +184,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
                 inventory["owned"] = driver._command("list_tabs").get("tabs", [])
             tab = next((row for row in inventory["owned"] if row.get("tabId") == driver.tab_id and
                         (row.get("borrowed") is False or driver.borrowed_tab == driver.tab_id)), None)
-            if tab and driver._page_key(tab.get("url")) == base and _route(driver, tab["url"], keyword) == base:
+            if tab and driver._page_key(tab.get("url")) == base and _route(driver, tab["url"], keyword, stored=True) == base:
                 inventory["unchanged"] = known_account
                 return prior
         inventory.clear()
@@ -239,12 +240,14 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
             info = driver._verified_page(require_cards=True, allow_empty=True, search_shell=bool(keyword))
             driver.check_profile(info, profile, search=bool(keyword))
     driver._check_bound_account(info.get("user"))
-    url = _route(driver, info.get("url") or info.get("target_url"), keyword)
+    url = _route(driver, info.get("url") or info.get("target_url"), keyword, stored=bool(prior or saved_filters))
     if info.get("tabId") != driver.tab_id or (prior or not saved_filters) and url != base:
         raise BrowserError("wrong_landing", "重新绑定时无法确认原列表、筛选或标签编号")
-    target = dict(session=session, tab_id=driver.tab_id, url=url, keyword=keyword,
+    target = dict(session=session, tab_id=driver.tab_id, url=url, keyword=lane["keyword"] or None,
                   applied_filters=info.get("applied_filters") or saved_filters,
                   borrowed=driver.borrowed_tab == driver.tab_id)
+    if lane["keyword"] and keyword is None:
+        target["source_kind"] = "recommend"
     if not target["borrowed"] and (driver.created_tab_id == driver.tab_id or
             prior.get("created_in_round") == round_id and prior.get("tab_id") == driver.tab_id):
         target["created_in_round"] = round_id
@@ -286,7 +289,9 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
             page["reopen_source_tab"] = tid
         return page
     driver._check_challenge_urls(live)
-    keyword = lane["keyword"] or None
+    keyword = source_query(lane["keyword"], plan)
+    if marker.get("source_kind") in {"recommend", "search"}:
+        keyword = lane["keyword"] if marker["source_kind"] == "search" else None
     if tid != intended:
         # This was an already-visible BOSS challenge blocking a new source.
         # Observe exactly that tab without navigating or borrowing its page for discovery.
@@ -309,7 +314,7 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
 def claim_card(lane):
     """Share only the known next card's comparison fields with the coordinator."""
     pending = lane.get("pending") or []
-    if not pending:
+    if not pending or lane.get("scan_ahead"):
         return None
     job = pending[0]
     if not job.get("jobId") or job["jobId"] in lane.get("force_full_ids", ()):
@@ -348,6 +353,71 @@ def reviewed_card(review, job):
     return _same_surface((review.get("review_source") or {}).get("job") or {}, job)
 
 
+def prepare_reader_work(cursor, state, claimed):
+    """Choose one distinct review or advance an overlapping feed, keeping every pending card."""
+    scope = state["round_plan"]
+    sources = recommendation_keys(scope)
+    key = cursor["keyword"]
+    if key not in sources or len(sources) < 2:
+        prefer_unclaimed_card(cursor, claimed)
+        return True
+    pending = cursor.get("pending") or []
+    if not pending or cursor.get("force_full_ids"):
+        return True
+    peers = state["parallel"]["lanes"]
+    reviews = state.get("jd_reviews", {})
+    # An earlier live reader can cover identical copies. Free this feed to discover its next
+    # window while that peer works. A parked reader cannot provide coverage.
+    earlier = {}
+    for other in sources[:sources.index(key)]:
+        lane = peers.get(other) or {}
+        if lane.get("status") == "active":
+            for card in lane.get("pending", ()):
+                earlier.setdefault(card["jobId"], []).append(card)
+    choices = []
+    reusable = []
+    for i, job in enumerate(pending):
+        jid = job["jobId"]
+        if reviewed_card(reviews.get(jid), job):
+            reusable.append(i)
+        elif not _same_surface(claimed.get(jid, {}), job):
+            covered = any(_same_surface(copy, job) for copy in earlier.get(jid, ()))
+            choices.append((covered, i))
+    best = min(choices) if choices else None
+    if best and not best[0]:
+        pending.insert(0, pending.pop(best[1]))
+        return True
+    if (not cursor.get("batch", {}).get("exhausted") and not reusable
+            and cursor.get("last_overlap_frontier") != len(cursor.get("seen_ids", ()))):
+        cursor["scan_ahead"] = True
+        return True
+    if best or reusable:
+        index = best[1] if best else reusable[0]
+        pending.insert(0, pending.pop(index))
+        return True
+    # All queued IDs are being read on other leased tabs. The pump will refill this
+    # slot after their receipts or a local failure, retaining this page and its cursor.
+    return False
+
+
+def _mounted_repeats(driver, queue, reviews, forced):
+    eligible = [job for job in queue if job["jobId"] not in forced and reviewed_card(reviews.get(job["jobId"]), job)]
+    if len(eligible) < 2 or eligible[0] != queue[0]:
+        return []
+    mounted = {}
+    for card in driver.surface():
+        mounted.setdefault(card["jobId"], []).append(card)
+    matched = []
+    for job in eligible:
+        rows = mounted.get(job["jobId"]) or []
+        # Leave ambiguous, moved or absent cards for the ordinary identified reader.
+        if rows and all(card.get("source_url") == job["source_url"] and
+                        card["source_tab_id"] == job["source_tab_id"] and reviewed_card(reviews[job["jobId"]], card)
+                        for card in rows):
+            matched.append(job)
+    return matched
+
+
 def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None,
                  worker_tab=None, reviews=None):
     """One concurrent, non-sending step on a single explicit tab. The caller atomically merges its event."""
@@ -360,7 +430,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if worker_tab != driver.tab_id:
             raise BrowserError("wrong_landing", "分身工单与来源标签不一致")
         driver.review_tab = worker_tab
-    _route(driver, driver.expected_url, lane["keyword"], stored=True)
+    _route(driver, driver.expected_url, source_query(lane["keyword"], plan), stored=True)
     driver.discovery_stop = stop_event
     driver.before_discovery_action = lambda: _snapshot_tabs(driver)
     rules = plan.get("card_exclusions") or []
@@ -370,10 +440,19 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     seen = lane.setdefault("seen_ids", [])
     forced = lane.get("force_full_ids", [])
     unidentified = []
+    recommendation_pool = (len(recommendation_keys(plan)) > 1 and source_query(lane["keyword"], plan) is None)
+    scan_ahead = lane.pop("scan_ahead", False)
     try:
-        if not queue:
+        if not queue or scan_ahead:
             previous = lane.get("batch", {})
-            result = driver.collect(seen, previous)
+            if scan_ahead:
+                lane["last_overlap_frontier"] = len(set(seen))
+            try:
+                result = driver.collect(seen, previous)
+            except BrowserError as exc:
+                if scan_ahead and queue and exc.code == "empty_list":
+                    return {"kind": "window"}
+                raise
             new = result["new_jobs"]
             jobs = [*new, *result.get("changed_cards", [])]
             for job in jobs:
@@ -386,8 +465,17 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
             seen.extend(job["jobId"] for job in new)
             batch = lane["batch"] = dict(result["state"], batch_num=previous.get("batch_num", 0) + 1,
                                          total_cards=len(jobs), total_extracted=len(seen))
-            queue.extend(jobs)
+            if scan_ahead:
+                queued = {item["jobId"]: item for item in queue}
+                queued.update((item["jobId"], item) for item in jobs)
+                queue[:] = queued.values()
+            else:
+                queue.extend(jobs)
             unidentified = result.get("unidentified", [])
+            if recommendation_pool and queue:
+                # Publish this mounted window before opening a card. Other slots can now
+                # claim different IDs, even when every recommendation URL and card is identical.
+                return dict(kind="window", unidentified=unidentified)
             if not queue:
                 detail = batch.get("exhaust_reason") or "仍无明确结束证据"
                 if batch.get("exhaust_verified"):
@@ -404,6 +492,13 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         job_id = job["jobId"]
         prior = (reviews or {}).get(job_id)
         if job_id not in forced and reviewed_card(prior, job):
+            if recommendation_pool:
+                repeats = _mounted_repeats(driver, queue, reviews or {}, forced)
+                if repeats:
+                    keys = {item["jobId"] for item in repeats}
+                    queue[:] = [item for item in queue if item["jobId"] not in keys]
+                    lane.pop("binding_retry", None)
+                    return dict(kind="review_reused", job=repeats[0], reused_jobs=repeats[1:], unidentified=unidentified)
             try:
                 mounted = driver.align_card(job)
             except MissingCardError:

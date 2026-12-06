@@ -19,7 +19,7 @@ from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadat
                     startup_selfcheck, validate_full_jd_decision,
                     validate_immediate_match, work_city)
 from reporting import write_report
-from round_plan import configure_round
+from round_plan import configure_round, source_query
 from storage import (Checkpoint, StopRequested, append_log, check_stop_requested, clear_location_stop,
                      is_location_stop, legacy_account_unverified, load_run_profile, lock_info, now, profile_source,
                      read_json, recheckable_profile_stop, write_json)
@@ -146,8 +146,9 @@ class Workflow:
     def check_current_page(self):
         driver = self.browser()
         target = self.s.get("target_page") or {}
-        keyword = target.get("keyword", self.s.get("page", {}).get("current_keyword")) or None
-        filters = target.get("applied_filters") or self.page_filters(keyword)
+        key = target.get("keyword", self.s.get("page", {}).get("current_keyword"))
+        keyword = self.binding_query(key, target)
+        filters = target.get("applied_filters") or self.page_filters(key)
         try:
             if filters:
                 page = driver.restore_filters(self.profile, keyword, filters, source_url=self.expected_url())
@@ -158,18 +159,20 @@ class Workflow:
         except BrowserError as exc:
             if exc.code != "stale_page" or self.args.step not in {"resume", "init"} or not target:
                 raise
-            page = self.recover_bound_source(target, keyword, filters)
+            page = self.recover_bound_source(target, key, filters)
         is_search = bool(keyword) if self.s.get("round_plan") else self.s.get("page", {}).get("page_type") == "search"
         driver.check_profile(page, self.profile, search=is_search)
         self.location_rechecked()
         return page
 
-    def recover_bound_source(self, source, keyword, filters):
+    def recover_bound_source(self, source, source_key, filters):
         """Restore the exact list and its working references only after a fresh account/filter check."""
         s, driver = self.s, self.browser()
         old_id, url = source["tab_id"], source["url"]
-        if (s.get("inflight") or not s.get("account_name") or source.get("session") != s.get("bridge_session")
-                or not driver._page_key(url)):
+        keyword = self.binding_query(source_key, source)
+        if (("keyword" in source and (source["keyword"] or "") != (source_key or ""))
+                or s.get("inflight") or not s.get("account_name")
+                or source.get("session") != s.get("bridge_session") or not driver._page_key(url)):
             raise BrowserError("stale_page", "断点无法确认原来源、账号或发送状态")
         pending = s.setdefault("reopening_sources", {})
         marker = pending.get(str(old_id))
@@ -246,7 +249,7 @@ class Workflow:
                 s[phase_key] = "queue"
         del pending[str(old_id)]
         self.cp.save()
-        self.log("restore_missing_tab", old_tab=old_id, new_tab=new_id, keyword=keyword)
+        self.log("restore_missing_tab", old_tab=old_id, new_tab=new_id, keyword=source_key)
         return dict(page, borrowed=bool(borrowed), restored_source=True)
 
     def expected_url(self):
@@ -440,6 +443,8 @@ class Workflow:
         if phase == "tier_next_page":
             return "evolve"
         if phase == "tier_discovery":
+            if self.s["cross_page"].get("recommendation_only"):
+                return "revisit-source" if self.s["cross_page"].get("deferred_keywords") else "seal-discovery"
             if self.s["cross_page"].get("deferred_keywords"):
                 return "set-keywords / revisit-source" if tiers.adaptive(self.s) else "revisit-source"
             return "set-keywords / seal-discovery"
@@ -524,14 +529,24 @@ class Workflow:
             self.s["target_page"] = {"url": info["target_url"], "session": self.s["bridge_session"],
                                      "tab_id": self.s["tab_id"]}
 
+    def binding_query(self, key, binding=None):
+        kind = (binding or {}).get("source_kind")
+        if kind == "recommend":
+            return None
+        if kind == "search":
+            return key
+        return source_query(key, self.s.get("cross_page") or self.s.get("round_plan", {}))
+
     def page_filters(self, keyword):
-        page = "search" if keyword else "recommend"
+        page = "search" if self.binding_query(keyword) is not None else "recommend"
         return self.s.get("round_plan", {}).get("page_filters", {}).get(page, [])
 
-    def bind_planned_page(self, info, keyword):
+    def bind_planned_page(self, info, keyword, *, source_kind=None):
         self.set_tab(info)
         target = self.s["target_page"]
         target.update(keyword=keyword, applied_filters=info.get("applied_filters") or self.page_filters(keyword))
+        if source_kind or keyword and self.binding_query(keyword) is None:
+            target["source_kind"] = source_kind or "recommend"
         sources = self.s.setdefault("source_tabs", {})
         previous = sources.get(str(info["tabId"]), {})
         if (tiers.enabled(self.s) and self.s.get("round_id") and not self.s["borrowed_tab"] and
@@ -587,14 +602,15 @@ class Workflow:
         source = self.s.get("source_tabs", {}).get(str(tab_id))
         if (not source or source["session"] != self.s["bridge_session"] or
                 session != source["session"] or source.get("tab_id") != tab_id or
-                source["url"] != url or source.get("keyword") != keyword):
+                source["url"] != url or (source.get("keyword") or "") != (keyword or "")):
             raise BrowserError("wrong_landing", "来源缺少与原标签、关键词和最终筛选地址一致的绑定。")
         if not account or account != self.s.get("account_name"):
             raise BrowserError("account_mismatch", "原来源登记的账号与本轮账号不符。")
         if source.get("released"):
             return self.recover_bound_source(source, keyword, source.get("applied_filters") or [])
         try:
-            info = driver.return_to_source(self.profile, keyword, source["url"], tab_id,
+            query = self.binding_query(keyword, source)
+            info = driver.return_to_source(self.profile, query, source["url"], tab_id,
                                            page_filters=source.get("applied_filters"))
         except BrowserError as exc:
             if exc.code != "stale_page":
@@ -611,7 +627,8 @@ class Workflow:
         keyword = candidate.get("keyword") or None
         info = self._return_to_binding(candidate["source_tab_id"], candidate["source_url"],
                                        candidate["bridge_session"], candidate.get("account_name"), keyword)
-        self.bind_planned_page(info, keyword)
+        binding = self.s["source_tabs"].get(str(info["tabId"]), {})
+        self.bind_planned_page(info, keyword, source_kind=binding.get("source_kind"))
         self.save()
         if info["tabId"] != previous_tab:
             self.release_idle_searches()
@@ -648,7 +665,12 @@ class Workflow:
             self.release_idle_searches()
             return {"page": info, "next": self.next_step(), **self.target_progress()}
         driver = self.browser()
+        query = self.binding_query(keyword)
         filters = self.page_filters(keyword)
+        # In a recommendation pool every reviewer needs an independently opened list.
+        scope = self.s.get("cross_page", {})
+        owned_recommend = query is None and (scope.get("recommendation_pages", 1) > 1 or scope.get("recommendation_only"))
+        open_options = {"prefer_current": False} if owned_recommend else {}
         if parallel.enabled(self.s) and self.s.get("parallel_bootstrap_deferred") and not self.s.get("parallel"):
             # A previous source is still waiting for a local repair. Open an
             # independently owned page without selecting or navigating that tab.
@@ -681,23 +703,23 @@ class Workflow:
                     driver.pending_filter_page = partial
                     required = partial.get("applied_filters") or filters
                     try:
-                        info = driver.restore_filters(self.profile, keyword, required, source_url=partial["base_url"])
+                        info = driver.restore_filters(self.profile, query, required, source_url=partial["base_url"])
                     except BrowserError as exc:
                         if exc.code != "stale_page" or self.s.get("inflight"):
                             raise
                         driver.recover_list_tab(partial["tabId"], partial["base_url"], pending_filters=required,
-                                                keyword=keyword)
+                                                keyword=query)
                         if driver.tab_id == partial["tabId"]:
                             driver.pending_filter_page = partial
                         else:
                             driver._filter_checkpoint(partial["base_url"], required)
-                        info = driver.restore_filters(self.profile, keyword, required, source_url=partial["base_url"])
+                        info = driver.restore_filters(self.profile, query, required, source_url=partial["base_url"])
                 else:
-                    info = driver.open(self.profile, keyword, page_filters=filters)
+                    info = driver.open(self.profile, query, page_filters=filters, **open_options)
             finally:
                 driver.on_filter_pending = None
         else:
-            info = driver.open(self.profile, keyword)
+            info = driver.open(self.profile, query, **open_options)
         self.location_rechecked()
         if planned:
             self.bind_planned_page(info, keyword)
@@ -707,7 +729,7 @@ class Workflow:
         self.s["account_name"] = info.get("user") or self.s.get("account_name", "")
         p = self.s["page"]
         first_source = p["pages_processed"] == 0 or self.s.get("source_confirmation_pending")
-        p.update(page_type="search" if keyword else "recommend", current_keyword=keyword or "",
+        p.update(page_type="search" if query is not None else "recommend", current_keyword=keyword or "",
                  pages_processed=p["pages_processed"] + 1,
                  page_start_delivered=self.ledger.stats(self.s["session_id"])["cumulative"]["success"])
         if tiers.enabled(self.s):
@@ -716,7 +738,7 @@ class Workflow:
                       seen_ids=[], page_done_ids=[], processed=[], current_jd=None, decision=None,
                       current_index=0, next_index=1)
         self.s.update(jd_batch_stage=None, jd_batch_loaded=0, jd_batch_reviews={}, jd_delivery_order=[])
-        if keyword:
+        if query is not None:
             p["tried_keywords"].append(keyword)
             groups = p.get("direction_groups") or {}
             direction = next((g for g, words in groups.items() if keyword in words), "")
@@ -832,13 +854,9 @@ class Workflow:
             state["round_plan"] = self.requested_plan
             scope = self.requested_plan.get("cross_page_priority")
             if scope:
-                state["cross_page"] = tiers.new(scope["tiers"], scope["keywords"],
-                                                adaptive=scope.get("source_strategy", "adaptive") == "adaptive",
-                                                include_recommendation=scope.get("include_recommendation", True))
-                policy = {k: scope[k] for k in ("switch_after_no_new_top", "switch_count_basis",
-                          "switch_when", "start_delivery_when") if k in scope}
-                if policy:
-                    state["cross_page"]["discovery_policy"] = policy
+                state["cross_page"] = tiers.from_scope(scope)
+                if "recommendation_pages" in scope:
+                    state["round_discovered_ids"] = {}
         if keep_round and not self.requested_plan:
             state.update(round_id=s["round_id"], round_target=s["round_target"])
         elif additional is not None:
@@ -987,11 +1005,15 @@ class Workflow:
         for item in result.get("unidentified", []):
             key = "unidentified:" + str(full_jd.page_number(s)) + ":" + item["observation_key"]
             if key not in s.get("jd_reviews", {}):
-                full_jd.record(self, key, dict(item, source_url=source_url), "incomplete", item["reason"],
+                full_jd.record(self, key, dict(item, source_url=source_url, source_tab_id=s["tab_id"]),
+                               "incomplete", item["reason"],
                                code="job_identity_unverified")
         s["total_scrolls_all"] += max(0,batch["total_scrolls"] - old["total_scrolls"])
         s["total_batches_all"] += int(not extending)
-        s["total_new_all"] += len(new)
+        if "round_discovered_ids" in s:
+            tiers.count_new_discoveries(s, new_ids)
+        else:
+            s["total_new_all"] += len(new)
         s.update(window=jobs, next_index=1, current_index=0,
                  decision=None, current_jd=None, phase="build" if jobs else "evolve")
         if not jobs:
@@ -1766,6 +1788,9 @@ class Workflow:
     def run(self):
         check_stop_requested()
         a, s = self.args, self.s
+        if (s.get("cross_page", {}).get("recommendation_only")
+                and a.step in {"set-keywords", "add-keyword", "navigate-search"}):
+            raise ValueError("本轮只刷推荐页。修改来源范围请先修订本轮计划。")
         if a.step == "end-round":
             return round_lifecycle.end(self)
         if a.step == "init" and (getattr(a, "new_round", False) or s.get("phase") == "finished"):

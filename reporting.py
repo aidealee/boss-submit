@@ -11,6 +11,8 @@ from pathlib import Path
 
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
+from insights import recommendation_coverage
+from round_plan import recommendation_keys, source_label
 import tiers
 from storage import Checkpoint, exclusive, read_json, work_dir
 
@@ -121,9 +123,14 @@ def _status(state, plan_version):
     stop = state.get("stop") or {}
     if not isinstance(stop, dict):
         stop = {}
+    key = page.get("current_keyword")
+    scope = state.get("cross_page") or {}
+    source = ("关键词", key)
+    if page.get("page_type") == "recommend" and scope.get("recommendation_pages", 1) > 1:
+        source = ("推荐来源", source_label(key, scope))
     fields = [
         ("本地指令包", plan_version), ("运行阶段", state.get("phase")),
-        ("页面", page.get("page_type")), ("关键词", page.get("current_keyword")),
+        ("页面", page.get("page_type")), source,
         ("已处理页面", page.get("pages_processed")), ("批次", batch.get("batch_num")),
         ("当前页卡片", batch.get("total_cards")), ("当前页已采集", batch.get("total_extracted")),
         ("当前页滚动", batch.get("total_scrolls")), ("本次停止采集原因", batch.get("exhaust_reason")),
@@ -185,7 +192,9 @@ def _cross_page(state):
     progress = tiers.summary(state)
     counts = _table(("本轮档位", "符合条件", "已确认送达（含历史）"),
                     ((_text(row["tier"]), _text(row["eligible"]), _text(row["confirmed"])) for row in progress["tiers"]))
-    scope = [("", "推荐页")] if progress["include_recommendation"] else []
+    plan = state["cross_page"]
+    keys = recommendation_keys(plan)
+    scope = [(key, source_label(key, plan) if len(keys) > 1 else "推荐页") for key in keys]
     scope.extend((word, word) for word in progress["planned_keywords"])
     paused = {s["keyword"]: s for s in progress.get("unfinished_sources", [])}
     rows = []
@@ -208,6 +217,14 @@ def _cross_page(state):
         rows.append(row)
     columns = ("本轮页面", "核查进度", "本页已发现岗位", "本页待处理名片") if lanes else ("本轮页面", "核查进度")
     pages = _table(columns, rows)
+    coverage = recommendation_coverage(state)
+    if coverage:
+        pages += (f'<h3>推荐页覆盖</h3><p>各推荐页岗位数合计 {coverage["sum_page_ids"]}，'
+                  f'合并后共 {coverage["unique_ids"]} 个不同岗位。其中 {coverage["overlapping_ids"]} 个出现在多页，'
+                  f'其余页面比第 1 页多覆盖 {coverage["extra_vs_first"]} 个岗位。</p>')
+        pages += _table(("推荐页", "页内不同岗位", "仅此页出现", "相比前面各页新增"),
+                        ((str(row["page"]), str(row["distinct"]), str(row["exclusive"]), str(row["new_vs_previous"]))
+                         for row in coverage["pages"]))
     events = progress.get("condition_events", [])
     transitions = ""
     if events:
@@ -218,14 +235,14 @@ def _cross_page(state):
             reason = event.get("reason") or ""
             if reason == "numeric_threshold":
                 reason = "达到本轮数值条件"
-            entries.append((_text(actions.get(event["action"], event["action"])), _text(event.get("keyword") or "推荐页"),
+            entries.append((_text(actions.get(event["action"], event["action"])), _text(source_label(event.get("keyword"), plan)),
                             _text(reason), _text(observed.get("no_new_top", "—")),
                             _text("、".join(f"{tier} {n}" for tier, n in event.get("ready_by_tier", {}).items()) or "—")))
         transitions = _table(("调度动作", "来源", "触发依据", "连续无新增首档", "当时可投"), entries)
     blocked = ""
     if progress["blockers"]:
         blocked = _table(("待核岗位或页面", "阻塞原因"), (
-            (_text(item.get("jobId") or item.get("keyword") or "来源列表"), _text(item["reason"]))
+            (_text(item.get("jobId") or (source_label(item["keyword"], plan) if "keyword" in item else "来源列表")), _text(item["reason"]))
             for item in progress["blockers"]))
     return f"<section><h2>跨页分档投递</h2>{pages}{counts}{transitions}{blocked}</section>"
 

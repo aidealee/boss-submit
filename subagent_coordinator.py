@@ -91,14 +91,16 @@ def dispatch(flow):
     starting = not pool.get("agents") and not pool.get("replacing_agents")
     if not assignments or (starting and len(assignments) != count):
         if starting and not retry:
-            return {"next": "set-keywords / revisit-source", "required_sources": count,
+            return {"next": "revisit-source" if plan.get("recommendation_only") else "set-keywords / revisit-source",
+                    "required_sources": count,
                     "available_sources": len(assignments), "detail": "开局需要足够的不同来源，为每个宿主分身绑定一个页面。"}
         pages._schedule(flow)
         flow.save()
         return pages._result(flow)
     ready = pages.prepare_sources(flow, assignments.values())
     if starting and len(ready) < count:
-        return {"next": "subagent-dispatch / set-keywords / revisit-source", "required_sources": count,
+        return {"next": ("subagent-dispatch / revisit-source" if plan.get("recommendation_only")
+                         else "subagent-dispatch / set-keywords / revisit-source"), "required_sources": count,
                 "available_sources": len(ready), "detail": "部分来源尚未核实。请按各路原因恢复或补充本轮允许的来源。",
                 "parallel": pages.summary(s)}
     if not ready:
@@ -122,8 +124,8 @@ def dispatch(flow):
         if retry:
             cursor["pending"] = [deepcopy(retry["job"])]
             cursor["force_full_ids"] = [retry["job"]["jobId"]]
-        else:
-            parallel_lanes.prefer_unclaimed_card(cursor, claimed)
+        elif not parallel_lanes.prepare_reader_work(cursor, s, claimed):
+            continue
         identities = {**pool.get("agents", {}), **pool.get("registered_agents", {})}
         ticket = workers.create_ticket(flow, wave=wave, slot=slot, agent_id=identities.get(str(slot)), lane=cursor)
         _claim(ticket, cursor, claimed)
@@ -281,6 +283,8 @@ def _record_review(flow, snapshot, decision, identity, wave_id):
     s.update(phase="judgment", jd_batch_stage="review", queue=[job], next_index=1, current_index=1,
              jd_batch_reviews={}, current_jd=jd, decision=None)
     full_jd.archive_review(flow, job, jd, dict(decision))
+    if snapshot.get("jd_fingerprint"):
+        s["jd_reviews"][job["jobId"]]["jd_fingerprint"] = snapshot["jd_fingerprint"]
     s["jd_reviews"][job["jobId"]].update(agent_id=identity, agent_slot=lane["agent_slot"], wave_id=wave_id)
     pages._check_switch(flow, lane)
 
@@ -398,7 +402,8 @@ def _renew(flow, wave):
         lane = pool["lanes"][kw]
         lane["agent_slot"] = slot
         cursor = deepcopy(lane)
-        parallel_lanes.prefer_unclaimed_card(cursor, claimed)
+        if not parallel_lanes.prepare_reader_work(cursor, s, claimed):
+            continue
         ticket = workers.create_ticket(flow, wave=wave["id"], slot=slot, renewal=True,
                                        agent_id=roster[str(slot)], lane=cursor)
         _claim(ticket, cursor, claimed)

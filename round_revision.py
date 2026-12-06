@@ -115,6 +115,16 @@ def _request(flow):
     merged = _merge(pending.get("plan", plan), plan_patch)
     if "subagent_count" in plan_patch and "parallel_pages" not in plan_patch:
         merged.pop("parallel_pages", None)
+    scope_patch = plan_patch.get("cross_page_priority") or {}
+    scope = merged.get("cross_page_priority") or {}
+    if isinstance(scope, dict) and isinstance(scope_patch, dict) and scope.get("recommendation_only"):
+        if "subagent_count" in plan_patch or "parallel_pages" in plan_patch:
+            if "recommendation_pages" not in scope_patch:
+                scope.pop("recommendation_pages", None)
+        if scope_patch.get("recommendation_only") is True:
+            for key in ("keywords", "switch_when", "switch_after_no_new_top", "switch_count_basis", "include_recommendation"):
+                if key not in scope_patch:
+                    scope.pop(key, None)
     merged = validate_round_plan(merged)
     revised = normalize_profile(_merge(pending.get("profile", profile), obj.get("profile", {})))
     for anchor in ("session_name", "user_name"):
@@ -173,6 +183,8 @@ def _apply(flow):
                      "unknown_streak", "selector_streak", "source_tabs", "revision_digests", "legacy_round_confirmed"):
             if name in s:
                 fresh[name] = s[name]
+        if "round_discovered_ids" in s or "recommendation_pages" in plan.get("cross_page_priority", {}):
+            fresh["round_discovered_ids"] = tiers.observed_ids(s)
         if not pending.get("groups_changed"):
             fresh["page"]["direction_groups"] = deepcopy(s["page"].get("direction_groups") or {})
         fresh["page"]["evolved_keywords"] = list(s["page"].get("evolved_keywords", []))
@@ -184,6 +196,8 @@ def _apply(flow):
         # Only dispose of proven task-owned tabs; preserve every original disputed binding.
         retired = dict(s.get("superseded_source_tabs", {}))
         for key, src in old_sources.items():
+            if (src.get("keyword") or "").startswith("@recommend/"):
+                src = dict(src, source_kind="recommend" if flow.binding_query(src["keyword"], src) is None else "search")
             if src.get("tab_id") in protected:
                 fresh.setdefault("source_tabs", {})[key] = src
             elif (not src.get("borrowed") and not src.get("released") and s.get("round_id")
@@ -195,12 +209,7 @@ def _apply(flow):
             fresh["round_plan"] = plan
         scope = plan.get("cross_page_priority")
         if scope:
-            cross = tiers.new(scope["tiers"], scope["keywords"],
-                              adaptive=scope.get("source_strategy", "adaptive") == "adaptive",
-                              include_recommendation=scope.get("include_recommendation", True))
-            cross["discovery_policy"] = {k: scope[k] for k in ("switch_after_no_new_top", "switch_count_basis",
-                                        "switch_when", "start_delivery_when") if k in scope}
-            fresh["cross_page"] = cross
+            cross = fresh["cross_page"] = tiers.from_scope(scope)
             if conflicts:
                 cross["conflicts"] = conflicts
                 fresh["jd_reviews"] = {key: {"jobId": key, "status": "incomplete", "code": "job_identity_unverified",
@@ -297,7 +306,7 @@ def _ack(flow):
         lane = {"target": target, "keyword": target.get("keyword") or ""}
         if incident.get("incident_tab"):
             lane["incident_tab"] = incident["incident_tab"]
-        checked = recheck_lane_safety(lane, profile=flow.profile, plan=flow.plan, filters=target.get("applied_filters", []),
+        checked = recheck_lane_safety(lane, profile=flow.profile, plan=s.get("round_plan", {}), filters=target.get("applied_filters", []),
                         account=s.get("account_name"), session=s["bridge_session"], round_id=s.get("round_id"),
                         daemon_url=flow.args.daemon_url, incident_code=incident["code"]) or checked
     if not checked and hard["code"] in {"risk_control", "auth_fail", "comm_limit", "daily_limit", "account_mismatch"}:

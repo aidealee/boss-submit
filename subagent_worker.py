@@ -193,6 +193,13 @@ def _validate_observation(row, handle, request):
         if (not job or not job.get("jobId") or job.get("source_tab_id") != handle["tab_id"]
                 or job.get("source_url") != lane["target"]["url"]):
             raise ValueError("工单上的岗位与分身原标签、原来源不符。")
+    if "reused_jobs" in event:
+        extra = event["reused_jobs"]
+        if (event.get("kind") != "review_reused" or not isinstance(extra, list)
+                or any(not isinstance(card, dict) or not card.get("jobId")
+                       or card.get("source_tab_id") != handle["tab_id"] or card.get("source_url") != lane["target"]["url"]
+                       for card in extra) or len({job["jobId"], *(card["jobId"] for card in extra)}) != len(extra) + 1):
+            raise ValueError("重复名片的岗位编号或来源与工单不符。")
     if event.get("kind") == "jd":
         jd = event.get("jd") or {}
         if (jd.get("jobId") != job["jobId"] or jd.get("source_tab_id") != handle["tab_id"]

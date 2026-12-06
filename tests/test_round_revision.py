@@ -5,6 +5,7 @@ import test_native_subagents as native
 import test_parallel_discovery as fixture
 import test_round_workflow as serial
 from ledger import Ledger
+import tiers
 from storage import write_json
 from test_round_workflow import FIRST, LATER
 
@@ -53,6 +54,30 @@ class RoundRevision(unittest.TestCase):
     def contact_next(self, key):
         self.assertEqual(key, self.step("read")["job"]["jobId"])
         return self.step("decide")
+
+    def test_switch_from_search_to_recommendation_only_and_resize_persistent_workers(self):
+        self.start()
+        self.step("parallel-discover")
+        old = self.state
+        old_ids = set().union(*(lane["seen_ids"] for lane in old["parallel"]["lanes"].values()))
+        self.assertTrue(old_ids)
+        self.patch_round(plan={"subagent_count": 3, "page_filters": {"recommend": [
+            {"group": "Fixture facet", "value": "Fixture value"}]},
+            "cross_page_priority": {"recommendation_only": True}})
+        first = self.state
+        self.assertEqual([], first["cross_page"]["keywords"])
+        self.assertEqual(3, first["cross_page"]["recommendation_pages"])
+        for action in ("add-keyword", "navigate-search"):
+            with self.assertRaisesRegex(ValueError, "只刷推荐页"):
+                self.step(action, "--keyword", "fixture term")
+        self.patch_round(revision=1, plan={"subagent_count": 2})
+        resumed = self.state
+        self.assertEqual(2, resumed["cross_page"]["recommendation_pages"])
+        self.assertEqual(old_ids, set(resumed["round_discovered_ids"]))
+        tiers.count_new_discoveries(resumed, old_ids | {"new-from-recommendations"})
+        self.assertEqual(old["total_new_all"] + 1, resumed["total_new_all"])
+        self.assertEqual(first["round_id"], resumed["round_id"])
+        self.assertEqual([], self.bridge.contacts)
 
     def test_profile_revision_merges_with_confirmed_task_snapshot_and_leaves_personal_file_alone(self):
         personal = self.root / "user_profile.json"

@@ -28,6 +28,48 @@ def ordered_names(value, name):
     return result
 
 
+def recommendation_keys(scope):
+    """Stable logical sources. The first recommendation keeps the legacy empty key."""
+    scope = scope.get("cross_page_priority", scope)
+    if not scope.get("include_recommendation", True):
+        return []
+    return ["", *(f"@recommend/{n}" for n in range(2, scope.get("recommendation_pages", 1) + 1))]
+
+
+def source_query(source_key, scope):
+    """Translate a planned source to its browser query only at the browser boundary."""
+    if not source_key:
+        return None
+    return None if source_key in recommendation_keys(scope) else source_key
+
+
+def source_label(source_key, scope):
+    keys = recommendation_keys(scope)
+    key = source_key or ""
+    return f"推荐页 {keys.index(key) + 1}" if key in keys else key or "推荐页"
+
+
+def _recommendation_options(spec, priority, pages):
+    only = spec.get("recommendation_only", False)
+    if type(only) is not bool:
+        raise ValueError("recommendation_only 须为布尔值。")
+    if only and priority["keywords"]:
+        raise ValueError("仅推荐轮次不能同时指定搜索关键词。")
+    if only and any(key in spec for key in ("switch_after_no_new_top", "switch_when", "switch_count_basis")):
+        raise ValueError("仅推荐轮次没有可切换的搜索词。")
+    if only or "recommendation_pages" in spec:
+        count = spec.get("recommendation_pages", pages)
+        if type(count) is not int or not 1 <= count <= pages or (only and count != pages):
+            raise ValueError("推荐页数须是并行页面数以内的正整数。仅推荐时每路对应一个推荐页。")
+        if spec.get("include_recommendation") is False:
+            raise ValueError("推荐页计划与 include_recommendation=false 相冲突。")
+        priority["recommendation_pages"] = count
+        if set(priority["keywords"]).intersection(recommendation_keys(priority)):
+            raise ValueError("搜索词与本轮推荐页标识重名，请更换该词。")
+    if only:
+        priority["recommendation_only"] = True
+
+
 def _filter_list(items, reserved):
     if not isinstance(items, list):
         raise ValueError("页面筛选须为条件数组。")
@@ -155,11 +197,16 @@ def validate_round_plan(value):
     if "cross_page_priority" in value or coordinated:
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
-                       "switch_count_basis", "switch_when", "start_delivery_when"), "cross_page_priority")
-        tiers = ordered_names(spec.get("tiers", ["默认"] if coordinated else None), "tiers")
+                       "switch_count_basis", "switch_when", "start_delivery_when", "recommendation_only", "recommendation_pages"),
+                "cross_page_priority")
+        implicit_sources = coordinated or spec.get("recommendation_only") is True
+        tiers = ordered_names(spec.get("tiers", ["默认"] if implicit_sources else None), "tiers")
         if not tiers:
             raise ValueError("请提供本轮投递档位，按优先顺序排列。")
-        priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords", [] if coordinated else None), "keywords")}
+        priority = {"tiers": tiers, "keywords": ordered_names(spec.get("keywords", [] if implicit_sources else None), "keywords")}
+        _recommendation_options(spec, priority, pages)
+        if "recommendation_pages" in priority and not result.get("page_filters", {}).get("recommend"):
+            raise ValueError("请在 page_filters.recommend 列出本轮各推荐页须核实的筛选条件。")
         priority.update(_discovery_policy(spec, tiers))
         # Leave omitted fields absent so reloading an existing round file can
         # still match its pre-upgrade checkpoint exactly.
@@ -175,7 +222,7 @@ def validate_round_plan(value):
                 and not priority["keywords"]):
             raise ValueError("固定清单至少需要一个关键词或推荐页。")
         if native and priority.get("source_strategy") == "fixed" and (
-                len(priority["keywords"]) + int(priority.get("include_recommendation", True)) < pages):
+                len(priority["keywords"]) + len(recommendation_keys(priority)) < pages):
             raise ValueError("固定计划须提供足够的不同来源，供每个分身绑定一个页面。")
         result["cross_page_priority"] = priority
     return result

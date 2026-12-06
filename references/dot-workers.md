@@ -1,6 +1,6 @@
 # Dot 原生审核分身
 
-主 Agent 将用户指定的分身数 N 写入计划顶层的 `subagent_count`。N 须为正整数，省略时保留原审核方式。同时提供 `parallel_pages` 时两者必须相等。固定清单需要至少 N 个不同来源，自适应计划可以先用 `set-keywords` 补充起始词。
+主 Agent 将用户指定的分身数 N 写入计划顶层的 `subagent_count`。N 须为正整数，省略时保留原审核方式。同时提供 `parallel_pages` 时两者必须相等。仅推荐轮次由 N 个独立推荐标签提供来源。搜索或混合轮次按计划提供足够的来源，允许扩词时可用 `set-keywords` 补充。[多推荐页选项](round-plan.md#多个推荐页)
 
 此模式面向 Dot。主 Agent 使用当轮 Dot 实际提供的原生分身工具，核对已启动分身的真实句柄。每个分身须能访问同一台已连接电脑上的技能和本轮数据目录。保持电脑在线、ChatGPT 桌面客户端登录，并保持 Chrome 的 Kimi WebBridge 已连接。无需打开 Work 或 Codex。[Dot 连接本机技能](https://learn.chatgpt.com/docs/dots/computers-and-apps) · [本地任务的连接条件](https://learn.chatgpt.com/docs/enterprise/cloud-local-access)
 
