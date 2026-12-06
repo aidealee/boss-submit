@@ -170,6 +170,13 @@ title.innerText = 'Agent ML运维';
 const wrongTitle = detail();
 card.__vue__.$props.data.jobName = 'Agent ML运维';
 const wrongCard = detail();
+const namesake = element(), unrelated = element();
+namesake.__vue__ = {$props:{data:{encryptJobId:"namesake", jobName:job.title, brandName:"Other employer"}}};
+unrelated.__vue__ = {$props:{data:{encryptJobId:"different", jobName:"Different role", brandName:"Third employer"}}};
+document.children.set(s.cards, [unrelated, card, namesake]);
+const focus = run(plan, "cards", {focusId:job.jobId, focusTitle:job.title}, "chrome", false);
+if (focus.total_rows !== 3 || JSON.stringify(focus.jobs.map(x=>x.jobId)) !== JSON.stringify([job.jobId, "namesake"])
+    || focus.jobs[1].page_order !== 2 || focus.jobs[1].company !== "Other employer") throw Error("Lost competing card");
 console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
   approved.industry, staleBegin, validBegin, staleSend, validSend, clicks, confirmed, ambiguous,
   joinedTitle, differentCase, wrongAccount]));

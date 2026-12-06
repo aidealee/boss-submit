@@ -24,7 +24,8 @@ def next_step(state):
     if state.get("subagent_wave"):
         if phase == "halted":
             return "subagent-cancel"
-        return "subagent-inbox" if state["parallel"].get("registered_agents") else "subagent-join"
+        from subagent_coordinator import next_step as native_step
+        return native_step(state)
     if state.get("round_plan", {}).get("subagent_count") and phase not in {"halted", "finished"}:
         if phase == "parallel_discovery" or (phase == "queue" and state["cross_page"].get("retry")):
             return "subagent-dispatch"
@@ -35,6 +36,40 @@ def next_step(state):
             return "revisit-source / set-keywords" if tiers.adaptive(state) else "revisit-source"
         return "set-keywords / seal-discovery"
     return None
+
+
+def source_yields(state):
+    """Report retrieval evidence. Only committed reviews count as matches."""
+    lanes = state.get("parallel", {}).get("lanes", {})
+    if not lanes:
+        return []
+    plan = state["cross_page"]
+    owners = {}
+    for lane in lanes.values():
+        for key in set(lane.get("seen_ids", ())):
+            owners[key] = owners.get(key, 0) + 1
+    results = {kw: {"keyword": kw, "seen": len(lane.get("seen_ids", ())),
+                    "overlap_ids": sum(owners[k] > 1 for k in set(lane.get("seen_ids", ()))),
+                    "reviewed": 0, "tier_matches": dict.fromkeys(plan["tiers"], 0)}
+               for kw, lane in lanes.items()}
+    employers = {kw: set() for kw in lanes}
+    for key, review in state.get("jd_reviews", {}).items():
+        source = review.get("review_source") or {}
+        kw = source.get("keyword")
+        if kw not in results or key in plan["conflicts"] or review.get("status") not in {"approved", "rejected", "duplicate"}:
+            continue
+        results[kw]["reviewed"] += 1
+        employer = (source.get("job") or {}).get("company")
+        if employer:
+            employers[kw].add(employer)
+        candidate = plan["candidates"].get(key)
+        if candidate:
+            results[kw]["tier_matches"][candidate["tier"]] += 1
+    for kw, row in results.items():
+        row["distinct_reviewed_employers"] = len(employers[kw])
+        if "reader_events" in lanes[kw]:
+            row["reader_events"] = dict(lanes[kw]["reader_events"])
+    return list(results.values())
 
 
 def summary(state):
@@ -48,6 +83,7 @@ def summary(state):
     return {**native, "parallel_pages": state["round_plan"]["parallel_pages"],
             "safety_incidents": list(_incidents(pool)),
             "pending_review_ids": list(pool.get("pending_reviews", {})),
+            "source_yields": source_yields(state),
             "sources": [{"keyword": kw, "status": lane["status"], "reason": lane.get("reason"),
                          "tab_id": (lane.get("target") or {}).get("tab_id"),
                          "seen": len(lane.get("seen_ids", [])), "pending_cards": len(lane.get("pending", []))}
@@ -400,6 +436,9 @@ def prepare_sources(flow, keywords):
     s = flow.s
     lanes = s["parallel"]["lanes"]
     ready = []
+    # This inventory lives only within one coordinator call. Any page recovery
+    # or navigation invalidates it; every reader still verifies its real page.
+    inventory = {}
     for kw in keywords:
         check_stop_requested()
         if kw not in lanes:
@@ -412,7 +451,8 @@ def prepare_sources(flow, keywords):
         lane = lanes[kw]
         old = deepcopy(lane.get("target"))
         try:
-            parallel_lanes.prepare_lane(lane, **_params(flow, lane), scan_foreground=not ready,
+            registered = old is not None and s.get("source_tabs", {}).get(str(old["tab_id"])) == old
+            parallel_lanes.prepare_lane(lane, **_params(flow, lane), scan_foreground=not ready, tab_inventory=inventory,
                                         checkpoint=lambda _: flow.cp.save(refresh_views=False))
             _binding(flow, lane, old)
         except BrowserError as exc:
@@ -421,6 +461,8 @@ def prepare_sources(flow, keywords):
             _unavailable(flow, lane, exc.code, str(exc))
         else:
             ready.append(kw)
+            if registered and inventory.get("unchanged"):
+                continue
         flow.cp.save(refresh_views=False)
     return ready
 
@@ -434,11 +476,19 @@ def accept_observation(flow, keyword, cursor, observation):
     s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
     new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
     s["total_new_all"] += len(new_ids)
-    cards = [j for j in cursor.get("pending", []) if j["jobId"] in new_ids]
+    # The list window was already cached when its jobs entered pending. Append
+    # only newly observed or changed surfaces, including changes to an existing ID.
+    previous = {j["jobId"]: j for j in old.get("pending", [])}
+    observed = list(cursor.get("pending", []))
     if observation.get("job"):
-        cards.append(observation["job"])
+        observed.append(observation["job"])
+    cards = [j for j in observed if previous.get(j["jobId"]) != j]
     if cards:
         flow.ledger.cache_surface(cards)
+    if observation["kind"] in {"jd", "review_reused", "card_excluded", "incomplete"}:
+        counts = cursor.setdefault("reader_events", {})
+        kind = observation["kind"]
+        counts[kind] = counts.get(kind, 0) + 1
     lanes[keyword] = cursor
     _merge(flow, cursor, observation)
 
@@ -501,7 +551,15 @@ def discover(flow):
 def finish_cleanup(flow, *, retired_only=False):
     s = flow.s
     pool = s.get("parallel") or {}
-    if s.get("subagent_wave") or s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
+    wave = s.get("subagent_wave") or {}
+    leased_tabs = {t["tab_id"] for t in wave.get("tickets", [])}
+    if (wave and not retired_only) or s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
+        return {"closed": []}
+    retiring = [lane for lane in pool.get("lanes", {}).values()
+                if (not retired_only or lane["status"] != "active") and lane.get("target")
+                and lane["target"].get("created_in_round") == s["round_id"]
+                and not lane["target"].get("released") and lane["target"].get("tab_id") not in leased_tabs]
+    if not retiring:
         return {"closed": []}
     protected = {row.get("source_url") for row in flow.ledger.unresolved_round_attempts(s["round_id"])}
     protected.update(src.get("source_url") for sources in s["cross_page"]["conflicts"].values() for src in sources)
@@ -511,10 +569,9 @@ def finish_cleanup(flow, *, retired_only=False):
     if None in protected:
         return {"closed": []}
     closed, errors = [], []
-    for kw, lane in pool.get("lanes", {}).items():
-        target = lane.get("target") or {}
-        if (target.get("released") or target.get("created_in_round") != s["round_id"] or
-                target.get("url") in protected or (retired_only and lane["status"] == "active")):
+    for lane in retiring:
+        kw, target = lane["keyword"], lane["target"]
+        if target.get("url") in protected:
             continue
         try:
             released = parallel_lanes.close_lane(lane, account=s["account_name"], daemon_url=flow.args.daemon_url,
@@ -543,7 +600,7 @@ def dispatch(flow):
     step, phase = args.step, s["phase"]
     if s["round_plan"].get("subagent_count"):
         import subagent_coordinator
-        if step in {"subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox"}:
+        if step in {"subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump"}:
             return subagent_coordinator.run(flow)
         if step == "parallel-discover" or (s["cross_page"].get("retry") and step in {"read", "write-decision", "decide"}):
             raise ValueError("本轮须由绑定来源的真实分身审核。请按 subagent-dispatch 的工单继续。")

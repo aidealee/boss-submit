@@ -92,7 +92,7 @@ def _page_error(driver, lane, exc):
 
 
 def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None,
-                 checkpoint=None, scan_foreground=True):
+                 checkpoint=None, scan_foreground=True, tab_inventory=None):
     """Called serially. Persist the creation intent, returned ID and filter transitions before collection."""
     driver = _driver(lane, account, session, round_id, daemon_url)
     def remember_challenge(tid):
@@ -102,17 +102,20 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
     driver.on_challenge_tab = remember_challenge
     driver.before_discovery_action = lambda: _snapshot_tabs(driver)
     try:
+        inventory = tab_inventory if tab_inventory is not None else {}
+        inventory.pop("unchanged", None)
         if scan_foreground:
-            _snapshot_tabs(driver)
-        return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint)
+            inventory["owned"], _ = _snapshot_tabs(driver)
+        return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory)
     except BrowserError as exc:
+        inventory.clear()
         localized = _page_error(driver, lane, exc)
         if localized is exc:
             raise
         raise localized from exc
 
 
-def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint):
+def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory):
     keyword = lane["keyword"] or None
     prior = lane.get("target") or {}
     base = prior.get("url") or (search_url(driver.plan, profile, keyword) if keyword else driver.plan["urls"]["recommend"])
@@ -129,6 +132,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
     if (len(requirements) != len(filters or []) or any(
             any(saved.get(k) != v for k, v in spec.items()) for spec, saved in zip(filters or [], requirements))):
         raise BrowserError("page_filter_unverified", "来源断点保存的筛选与本轮筛选要求不一致")
+    known_account = lane.get("account_name") == account
     lane["account_name"] = account
 
     def persist():
@@ -136,6 +140,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
             checkpoint(lane)
 
     def new_page(url):
+        inventory.clear()
         owned, visible = _snapshot_tabs(driver)
         existing = {t["tabId"] for t in owned + visible}
         marker = lane.get("opening")
@@ -174,14 +179,14 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
         if not prior.get("released") and not pending and not lane.get("binding_retry"):
             # A stable binding needs no session-cursor changes or sequential DOM
             # waits. Every worker's DOM call checks the URL, account and actual UI filters.
-            try:
-                tab = driver._owned_tab()
-            except BrowserError as exc:
-                if exc.code != "stale_page":
-                    raise
-            else:
-                if driver._page_key(tab.get("url")) == base and _route(driver, tab["url"], keyword) == base:
-                    return prior
+            if "owned" not in inventory:
+                inventory["owned"] = driver._command("list_tabs").get("tabs", [])
+            tab = next((row for row in inventory["owned"] if row.get("tabId") == driver.tab_id and
+                        (row.get("borrowed") is False or driver.borrowed_tab == driver.tab_id)), None)
+            if tab and driver._page_key(tab.get("url")) == base and _route(driver, tab["url"], keyword) == base:
+                inventory["unchanged"] = known_account
+                return prior
+        inventory.clear()
         try:
             info = driver.return_to_source(profile, keyword, base, prior["tab_id"], page_filters=saved_filters)
         except BrowserError as exc:
@@ -190,6 +195,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
             driver.recover_list_tab(prior["tab_id"], base, create_tab=new_page)
             info = None
     elif pending and not lane.get("opening"):
+        inventory.clear()
         # The first source can be a pre-existing user page whose filters were
         # interrupted before init established its final URL.
         tid = pending["tabId"]
@@ -204,6 +210,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
             driver.recover_list_tab(tid, base, pending_filters=requirements, keyword=keyword, create_tab=new_page)
         info = None
     else:
+        inventory.clear()
         marker = lane.get("opening") or {}
         if marker and (marker.get("session") != session or marker.get("round_id") != round_id or marker.get("url") != base):
             raise BrowserError("wrong_landing", "开页断点不属于当前来源")
@@ -299,17 +306,46 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
     return page
 
 
-def reviewed_card(review, job):
-    """A committed full review can be reused only for the same observable job."""
-    if not review or review.get("status") not in {"approved", "rejected", "duplicate"} or not review.get("duties_evidence"):
-        return False
-    old = (review.get("review_source") or {}).get("job") or {}
+def claim_card(lane):
+    """Share only the known next card's comparison fields with the coordinator."""
+    pending = lane.get("pending") or []
+    if not pending:
+        return None
+    job = pending[0]
+    if not job.get("jobId") or job["jobId"] in lane.get("force_full_ids", ()):
+        return None
+    return {k: job[k] for k in ("jobId", "title", "company", *REVIEW_FIELDS, "tags", "welfare", "online", "card_evidence") if k in job}
+
+
+def prefer_unclaimed_card(lane, claimed_cards):
+    """Do useful work on this same page while another reader verifies an identical card."""
+    first = claim_card(lane)
+    if not first:
+        return
+    other = claimed_cards.get(first["jobId"])
+    if not other or not _same_surface(other, first):
+        return
+    pending = lane["pending"]
+    for index, job in enumerate(pending[1:], 1):
+        if job["jobId"] not in claimed_cards:
+            pending.insert(0, pending.pop(index))
+            return
+
+
+def _same_surface(old, job):
     if not job.get("jobId") or job["jobId"] != old.get("jobId"):
         return False
     for field in ("title", "company"):
         if not old.get(field) or display_name_key(old[field]) != display_name_key(job.get(field)):
             return False
-    return all(job.get(field) == old.get(field) for field in (*REVIEW_FIELDS, "tags", "card_evidence"))
+    return all(job.get(k) == old.get(k) for k in (*REVIEW_FIELDS, "tags", "welfare", "online", "card_evidence"))
+
+
+def reviewed_card(review, job):
+    """A committed full review can be reused only for the same observable job."""
+    if not review or review.get("status") not in {"approved", "rejected", "duplicate"} or not review.get("duties_evidence"):
+        return False
+    return _same_surface((review.get("review_source") or {}).get("job") or {}, job)
 
 
 def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None,

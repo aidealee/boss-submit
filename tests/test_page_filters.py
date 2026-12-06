@@ -82,7 +82,7 @@ class FilterTabs(Browser):
         if name == "inspect":
             return dict(page, rows=1, empty=False)
         if name == "cards":
-            return {"jobs": [{"jobId":"row", "title":"Fixture", "company":"Fixture Co",
+            return {"account_name":self.user, "source_url":url, "jobs": [{"jobId":"row", "title":"Fixture", "company":"Fixture Co",
                               "page_order":0, "source_url":url}]}
         if name == "detail":
             return {"jobId":"row", "job_title":"Fixture", "jd_text":"Fixture description",

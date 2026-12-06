@@ -40,7 +40,7 @@ class TabFixture(Browser):
         if name == "inspect":
             return dict(url=url, target_url=url, rows=1, empty=False, user="fixture")
         if name == "cards":
-            return {"jobs": [dict(jobId=key, title=key, company="Fixture Lab", salary="18K",
+            return {"account_name":"fixture", "source_url":url, "jobs": [dict(jobId=key, title=key, company="Fixture Lab", salary="18K",
                                   source_url=url, page_order=i) for i, key in enumerate(self.cards[self.tab_id])]}
         if name == "detail":
             return dict(ready=True, jobId=job["jobId"], job_title=job["title"], company=job["company"],

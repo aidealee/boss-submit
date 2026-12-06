@@ -214,6 +214,45 @@ class NativeSubagents(unittest.TestCase):
         self.assertEqual(["high"], [job for _, job in self.bridge.contacts])
         self.assertNotEqual(0, self.step("status")["remaining"])
 
+    def test_single_command_pins_the_ranked_job_and_revalidates_changed_duties(self):
+        self.start()
+        self.discover_all()
+        with self.assertRaisesRegex(ValueError, "岗位 ID"):
+            self.step("deliver-reviewed", "--job-id", "low")
+        original = self.bridge.dom
+
+        def edited(tid, op, args):
+            page = original(tid, op, args)
+            if op == "detail":
+                page.update(jd_text="Changed responsibilities.", full_text="Changed responsibilities.")
+            return page
+
+        with patch.object(self.bridge, "dom", side_effect=edited):
+            result = self.step("deliver-reviewed", "--job-id", "high")
+        self.assertEqual("changed_jd", result["code_detail"])
+        self.assertEqual([], self.bridge.contacts)
+
+    def test_single_command_rechecks_history_before_opening_a_detail(self):
+        self.start()
+        self.discover_all()
+        before = list(self.bridge.details)
+        Ledger(self.root).record("other-session", {"jobId": "high"}, "unknown", detail="Pending receipt")
+        result = self.step("deliver-reviewed", "--job-id", "high")
+        self.assertEqual("duplicate", result["status"])
+        self.assertEqual(before, self.bridge.details)
+        self.assertEqual([], self.bridge.contacts)
+
+    def test_single_command_unknown_receipt_blocks_resend_and_lower_tier(self):
+        self.start()
+        self.discover_all()
+        self.bridge.unconfirmed.add("high")
+        result = self.step("deliver-reviewed", "--job-id", "high")
+        self.assertEqual("unknown", result["status"])
+        self.step("resume")
+        self.assertEqual("reconcile", self.step("status")["next"])
+        self.assertEqual(["high"], [key for _, key in self.bridge.contacts])
+        self.assertEqual(0, Ledger(self.root).cumulative_success())
+
     def test_n_independent_sources_required_at_start(self):
         self.bridge.pages = {"alpha": ["high"]}
         self.start(n=2, strategy="adaptive")

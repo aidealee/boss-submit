@@ -2,6 +2,7 @@
 import hashlib
 from copy import deepcopy
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 import full_jd
@@ -462,6 +463,13 @@ class Workflow:
             if (phase == "decide" and not full_jd.reviewing(self.s)
                     and (self.s.get("decision") or {}).get("decision") == "APPROVE" and self.round_wait()):
                 return "reconcile"
+            if (phase == "queue" and full_jd.delivering(self.s) and
+                    self.s.get("round_plan", {}).get("subagent_count")):
+                if self.round_wait():
+                    return "reconcile"
+                job = self.s["queue"][self.s["next_index"] - 1]
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", job["jobId"]):
+                    return f'deliver-reviewed --job-id {job["jobId"]}'
             step = {"queue": "read", "judgment": "write-decision", "decide": "decide"}[phase]
             return f"{step} --index {self.s['next_index']}"
         return {None: "init", "opening": "init", "confirm": "confirm", "batch": "next-batch",
@@ -1216,9 +1224,49 @@ class Workflow:
             # work consumes only a newly collected and identity-checked search queue.
             s["phase"] = "evolve"
         self.save()
-        if row["decision"] == "APPROVE":
+        # The combined sender has already committed the receipt and checkpoint. Full exports
+        # are rendered at status, reconcile, halt or finish, outside the next send's critical path.
+        if row["decision"] == "APPROVE" and (self.args.step != "deliver-reviewed" or row["status"] != "success"):
             self.report()
         return {"status": row["status"], "detail":row["detail"], "next":self.next_step(), **self.target_progress()}
+
+    def deliver_reviewed(self):
+        """Consume one coordinator-selected approval. Replaying a command cannot send the next job."""
+        self.require("queue", "decide")
+        s = self.s
+        if not s.get("parallel") or not tiers.enabled(s) or not full_jd.delivering(s):
+            raise ValueError("当前没有已排定的并行审核候选。")
+        job = self.job()
+        key = job["jobId"]
+        if self.args.job_id != key:
+            raise ValueError("指定的岗位 ID 与当前排定的发送岗位不符。")
+        previous = self.ledger.get_operation(self.operation_id())
+        if previous:
+            return self.complete(previous)
+        if self.ledger.seen(key):
+            return full_jd.skip(self, job, "duplicate", "already_recorded", "台账已有该岗位的沟通或待核记录。")
+        pending = self.round_wait()
+        if pending:
+            return {"status": "awaiting_receipts", "next": "reconcile", "pending": pending,
+                    **self.target_progress()}
+        # Even after a process restart, restore this source and compare a fresh, fully expanded JD.
+        observed = full_jd.read(self, prepare_delivery=True)
+        if not observed.get("ready_to_contact"):
+            return observed
+        # The old two-command route checked the current profile and day again between read and decide.
+        if digest(load_run_profile(self.binding)) != s["profile_hash"]:
+            return self.halt("profile_changed", "复核期间画像已修改，请重新确认。")
+        if s["date"] != now().date().isoformat():
+            return self.halt("day_changed", "自然日已变更，须重新初始化今日任务。")
+        if self.city_marker:
+            self.check_current_page()
+        stop = read_json(self.root / "batch_delivery_stop.json")
+        if stop:
+            return self.halt(stop["code"], stop.get("detail") or "独立批次已暂停。")
+        limit = self.target_state()
+        if limit in {"daily_limit", "target_reached"}:
+            return self.halt(limit, "已达平台当日限额或本轮目标。")
+        return self.decide()
 
     def decide(self):
         if self.s.get("phase") == "judgment":
@@ -1745,7 +1793,7 @@ class Workflow:
                 a.step not in {"status", "rules", "rule-stats", "plan-status", "cache", "reconcile"}):
             incident = pool["safety_error"]
             return self.halt(incident["code"], incident["detail"])
-        browser_steps = {"init", "parallel-discover", "subagent-dispatch", "confirm", "resume", "next-batch", "read", "decide", "navigate-search", "probe-read"}
+        browser_steps = {"init", "parallel-discover", "subagent-dispatch", "subagent-pump", "confirm", "resume", "next-batch", "read", "decide", "deliver-reviewed", "navigate-search", "probe-read"}
         if tiers.enabled(s):
             browser_steps.update(("evolve", "revisit-source"))
         if a.step in browser_steps and not (s.get("inflight") and a.step == "resume"):

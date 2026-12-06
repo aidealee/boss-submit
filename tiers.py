@@ -143,7 +143,7 @@ def _ready_counts(state):
     return counts
 
 
-def trigger(flow, kind, reason=None):
+def trigger(flow, kind, reason=None, *, check_only=False):
     """Persist this boundary before switching lists or replacing the live queue for a delivery wave."""
     state, plan = flow.s, flow.s["cross_page"]
     policy = plan["discovery_policy"]
@@ -198,6 +198,8 @@ def trigger(flow, kind, reason=None):
             return False
         if not flow.target_progress()["remaining"]:
             return False
+    if check_only:
+        return True
     page = state["page"]
     source_number = page.get("source_number", page.get("pages_processed"))
     incomplete = sum(row.get("page") == source_number and row.get("status") == "incomplete"

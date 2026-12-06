@@ -197,12 +197,42 @@ def clear_location_stop(directory, observed):
         marker.unlink(missing_ok=True)
 
 
-def read_json(path, default=None):
-    if not path.exists():
-        return default
+def _share_retry(action, *args):
+    """A Windows reader or atomic replacer can momentarily deny the other side a handle."""
+    deadline = time.monotonic() + 1.0
+    delay = 0.005
+    while True:
+        try:
+            return action(*args)
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            sharing = winerror in {5, 32, 33} or (
+                os.name == "nt" and winerror is None and exc.errno == errno.EACCES)
+            if not sharing or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(0.05, delay * 2)
+
+
+def file_stamp(path):
+    """Cheap change detector for checkpoint/stop polling, including Windows replace contention."""
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as exc:
+        stat = _share_retry(path.stat)
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def read_json(path, default=None):
+    try:
+        raw = _share_retry(path.read_bytes)
+    except FileNotFoundError:
+        return default
+    except OSError as exc:
+        raise ValueError(f"无法读取 {path}，请先修复该文件：{exc}") from exc
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeError, ValueError) as exc:
         raise ValueError(f"无法读取 {path}，请先修复该文件：{exc}") from exc
 
 
@@ -211,11 +241,11 @@ def write_json(path, data):
     fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
-            json.dump(data, out, ensure_ascii=False, indent=2, allow_nan=False)
+            out.write(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, path)
+        _share_retry(os.replace, name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 

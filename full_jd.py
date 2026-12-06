@@ -260,9 +260,9 @@ def incomplete(flow, job, code, detail):
     return skip(flow, job, "incomplete", code, detail)
 
 
-def read(flow):
+def read(flow, *, prepare_delivery=False):
     state, job = flow.s, flow.job()
-    if state["phase"] != "queue" and not flow.args.reread:
+    if state["phase"] != "queue" and not flow.args.reread and not prepare_delivery:
         return flow.read_output()
     delivery = delivering(state)
     if delivery:
@@ -317,6 +317,8 @@ def read(flow):
     state.update(current_jd=current, current_index=state["next_index"], decision=decision,
                  phase="decide" if delivery else "judgment")
     flow.save()
+    if prepare_delivery:
+        return {"ready_to_contact": True}
     return flow.read_output()
 
 

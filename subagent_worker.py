@@ -12,7 +12,7 @@ from browser import BrowserError
 from parallel_lanes import GLOBAL_STOPS, LOCAL_STOPS, advance_lane
 from policy import (decision_metadata, decision_prompt, validate_full_jd_decision,
                     validate_immediate_match)
-from storage import RunLocked, exclusive, load_run_profile, now, read_json, recheckable_profile_stop, write_json
+from storage import RunLocked, exclusive, file_stamp, load_run_profile, now, read_json, recheckable_profile_stop, write_json
 
 
 def _digest(value):
@@ -30,7 +30,7 @@ def _generation(binding):
     return binding.get("review_epoch", 0), binding.get("subagent_pool_revision", 0)
 
 
-def create_ticket(flow, *, wave, slot, lane, agent_id=None):
+def create_ticket(flow, *, wave, slot, lane, agent_id=None, renewal=False):
     """Called by the coordinator under the normal run lock, before publishing the entire wave."""
     round_id = _component(flow.s["round_id"])
     _component(wave)
@@ -40,7 +40,8 @@ def create_ticket(flow, *, wave, slot, lane, agent_id=None):
     if (type(target.get("tab_id")) is not int or target.get("session") != flow.s["bridge_session"]
             or (target.get("keyword") or "") != lane["keyword"] or target.get("released")):
         raise ValueError("请先确认本来源的实际账号、页面筛选与独占标签。")
-    directory = (Path(flow.root) / "subagent_rounds" / round_id / wave / str(slot)).resolve()
+    slot_directory = f"{slot}-{secrets.token_hex(16)}" if renewal else str(slot)
+    directory = (Path(flow.root) / "subagent_rounds" / round_id / wave / slot_directory).resolve()
     path = directory / "assignment.json"
     directory.mkdir(parents=True, exist_ok=False)
     handle = dict(ticket=str(path), lease=secrets.token_urlsafe(24), agent_id=agent_id,
@@ -53,11 +54,19 @@ def create_ticket(flow, *, wave, slot, lane, agent_id=None):
     return dict(handle, assignment_sha256=_digest(request))
 
 
+def _slot(path):
+    # Renewals share the group stop marker, but have an immutable lease and result each.
+    match = re.fullmatch(r"([0-9]+)(?:-[0-9a-f]{32})?", path.parent.name)
+    if not match:
+        raise ValueError("路径不属于本轮分身工单。")
+    return int(match[1])
+
+
 def _ticket_path(value):
     path = Path(value).expanduser().resolve(strict=True)
+    _slot(path)
     if (path.name != "assignment.json" or len(path.parents) < 5
-            or path.parents[3].name != "subagent_rounds" or not path.parent.name.isascii()
-            or not path.parent.name.isdecimal()):
+            or path.parents[3].name != "subagent_rounds"):
         raise ValueError("路径不属于本轮分身工单。")
     return path
 
@@ -70,7 +79,7 @@ def _request(handle):
     contract = request["handle"]
     fields = ("lease", "round_id", "wave", "slot", "keyword", "tab_id")
     if (any(handle[k] != contract[k] for k in fields)
-            or path.parent.name != str(contract["slot"]) or path.parents[1].name != contract["wave"]
+            or _slot(path) != contract["slot"] or path.parents[1].name != contract["wave"]
             or path.parents[2].name != contract["round_id"] or
             request["checkpoint"] not in {"serial_progress.json", "boss_submit_serial_progress.json"}):
         raise ValueError("分身或轮次与原工单不一致。")
@@ -89,16 +98,20 @@ class WaveStop:
         self.checkpoint_stamp = None
         self.local_stop = False
         self.external = None
+        self.checkpoint_stop = False
 
     def require_current(self):
         # Atomically replaced checkpoints need parsing only when their metadata changes.
-        stat = self.checkpoint.stat()
-        stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        stamp = file_stamp(self.checkpoint)
+        if stamp is None:
+            raise ValueError("分身无法确认本轮断点。")
         if stamp != self.checkpoint_stamp:
             state = read_json(self.checkpoint, {})
             if (state.get("round_id") != self.path.parent.name or state.get("pending_revision")
                     or _generation(state) != self.generation):
                 raise ValueError("本轮要求已经修订。请停止使用旧工单，按主 Agent 的修订状态继续。")
+            self.checkpoint_stop = (state.get("phase") in {"halted", "finished", "sending"}
+                                    or state.get("inflight") or "safety_source" in (state.get("parallel") or {}))
             self.checkpoint_stamp = stamp
 
     def is_set(self):
@@ -106,7 +119,7 @@ class WaveStop:
         marker = read_json(self.path.parents[2] / "batch_delivery_stop.json") or {}
         if marker.get("code") in GLOBAL_STOPS and not recheckable_profile_stop(marker["code"], marker.get("detail")):
             self.external = marker
-        return (self.local_stop or (self.path / "STOP").is_file()
+        return (self.local_stop or self.checkpoint_stop or (self.path / "STOP").is_file()
                 or self.external is not None
                 or next(self.path.glob("incident-*.json"), None) is not None)
 
@@ -137,6 +150,11 @@ def _decision(data, request, jd):
 def _envelope(handle, agent_id, lane, event, **fields):
     base = {k: handle[k] for k in ("slot", "round_id", "wave", "lease")}
     return dict(base, agent_id=agent_id, lane=lane, event=event, **fields)
+
+
+def has_result(handle):
+    path = Path(handle["ticket"])
+    return (path.parent / "result.json").is_file() or _incident_file(path).is_file()
 
 
 def read_result(handle):
@@ -216,7 +234,7 @@ def _active(path, lease, agent_id):
             or state.get("phase") in {"halted", "finished", "sending"} or state.get("inflight")
             or state.get("target_met") or (path.parents[1] / "STOP").exists() or (path.parents[1] / "CANCELLED").exists()):
         raise ValueError("工单已停止或不属于当前活动批次。")
-    handle = next((h for h in wave.get("tickets", []) if h.get("slot") == int(path.parent.name)), None)
+    handle = next((h for h in wave.get("tickets", []) if h.get("slot") == _slot(path)), None)
     if (not handle or not secrets.compare_digest(handle["lease"].encode(), lease.encode())
             or Path(handle["ticket"]).resolve() != path
             or (handle.get("agent_id") and agent_id != handle["agent_id"])):
@@ -238,7 +256,7 @@ def _poll_mailbox(path, lease, step, agent_id):
     """No lock or browser: either checkpoint generation is a safe read-only snapshot."""
     assignment, state = _checkpoint(path)
     seed = assignment["handle"]
-    slot = int(path.parent.name)
+    slot = _slot(path)
     if (seed.get("round_id") != path.parents[2].name or seed.get("wave") != path.parents[1].name
             or seed.get("slot") != slot or not secrets.compare_digest(str(seed.get("lease", "")).encode(), lease.encode())):
         raise ValueError("种子工单、槽位或令牌无效。")
@@ -260,7 +278,7 @@ def _poll_mailbox(path, lease, step, agent_id):
     active_dir = path.parents[2] / _component(wave["id"]) if wave else None
     if current and (active_dir / "CANCELLED").exists():
         return reply("halted", "ticket_cancelled")
-    active_seed = current and current["wave"] == seed["wave"]
+    active_seed = current and Path(current["ticket"]).resolve() == path
     authority = current if active_seed else previous.get("handle")
     if _generation(assignment) != _generation(state):
         # Retirement can remove the entire roster, including idle slots. The original
@@ -349,12 +367,27 @@ def mailbox(ticket, lease, step, *, agent_id=None, wait_seconds=0):
         raise ValueError("邮箱支持 identity 和 next；每次等待可为 0 至 60 秒。")
     path = _ticket_path(ticket)
     deadline = time.monotonic() + wait_seconds
+    if not wait_seconds:
+        return _poll_mailbox(path, lease, step, agent_id)
+    request = read_json(path)
+    name = (request or {}).get("checkpoint")
+    if name not in {"serial_progress.json", "boss_submit_serial_progress.json"}:
+        raise ValueError("无法确认分身工单的断点。")
+    data = path.parents[4]
+    watch = (data / name, path.parents[1], data / "batch_delivery_stop.json")
+
+    def stamp():
+        return tuple(file_stamp(entry) for entry in watch)
+
     while True:
+        before = stamp()
         result = _poll_mailbox(path, lease, step, agent_id)
-        remaining = deadline - time.monotonic()
-        if result["status"] != "wait" or remaining <= 0:
+        if result["status"] != "wait":
             return result
-        time.sleep(min(remaining, 1))
+        while time.monotonic() < deadline and stamp() == before:
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        if time.monotonic() >= deadline:
+            return result
 
 
 def _completed(result):

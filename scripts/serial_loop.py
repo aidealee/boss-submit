@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -12,13 +13,13 @@ from browser import BrowserError
 from ledger import Ledger
 from policy import startup_selfcheck
 from reporting import write_report
-from storage import RunLocked, exclusive, work_dir
+from storage import RunLocked, exclusive, file_stamp, work_dir
 from workflow import Workflow
 
 STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
-         "init", "revise-round", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox",
+         "init", "revise-round", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump",
          "next-batch", "build-queue", "read", "write-decision",
-         "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
+         "decide", "deliver-reviewed", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
          "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "end-round", "status")
 
 
@@ -33,7 +34,9 @@ def parser():
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
     p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
     p.add_argument("--revision-file", type=Path, help="revise-round 的同轮增量要求 JSON。")
-    p.add_argument("--wave-id", help="subagent-inbox 查询的当前工单批次。")
+    p.add_argument("--wave-id", help="当前活动工单组。")
+    p.add_argument("--wait-seconds", type=int, help="subagent-pump 最多服务的秒数（0 至 60），空闲时释放协调锁。")
+    p.add_argument("--drain", action="store_true", help="收回在途审核，保留结果，返回协调入口再调整搜索或转投。")
     p.add_argument("--agents-file", type=Path, help="登记 Dot 启动的分身或汇总本批回执的 JSON 文件。")
     p.add_argument("--keywords-file", type=Path, help="set-keywords 的有序 JSON 字符串数组，替换本轮尚未打开的搜索词。")
     p.add_argument("--location-mode", choices=("any", "target_city"), help="本轮岗位所在地范围：不限或画像指定城市。")
@@ -57,7 +60,7 @@ def parser():
     p.add_argument("--direction", help="本次新增词所属的求职方向。")
     p.add_argument("--direction-makeup", action="store_true", help="确认画像时明确启用达标后的同权方向补投。")
     p.add_argument("--outcome", choices=("success","failed","unknown"), help="人工核对的中断投递结果。")
-    p.add_argument("--job-id", help="reconcile 指定原岗位，或在分档受阻时用 resume 选择一个待重核的岗位。")
+    p.add_argument("--job-id", help="指定需复核发送、核账或恢复的原岗位 ID。")
     p.add_argument("--operation-id", help="同一岗位有多个待核对回执时，指定本次核对的操作号。")
     p.add_argument("--include-terminal", action="store_true", help="reset-failed 同时归档并清除终止类失败。")
     p.add_argument("--ack-risk", action="store_true", help="本人已处理页面提示，允许重新初始化。")
@@ -72,14 +75,14 @@ OPTION_STEPS = {
     "evidence_json": ("write-decision",), "evidence_file": ("write-decision",),
     "sub_json": ("write-decision",), "sub_file": ("write-decision",),
     "reason": ("write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "subagent-cancel", "finish", "end-round"),
-    "job_id": ("reconcile", "resume"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
-    "wave_id": ("subagent-inbox",), "agents_file": ("subagent-register", "subagent-join"),
+    "job_id": ("reconcile", "resume", "deliver-reviewed"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
+    "wave_id": ("subagent-inbox", "subagent-pump"), "drain": ("subagent-pump",), "wait_seconds": ("subagent-pump",), "agents_file": ("subagent-register", "subagent-join"),
     "keywords_file": ("set-keywords",), "groups_file": ("evolve", "confirm"),
     "keyword": ("probe-read", "navigate-search", "add-keyword", "revisit-source", "evolve"),
     "direction_makeup": ("confirm",), "direction": ("add-keyword",), "reread": ("read",),
     "include_terminal": ("reset-failed",), "source_dir": ("import-history",),
 }
-REQUIRED_INPUT = {"revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-register": "agents_file",
+REQUIRED_INPUT = {"deliver-reviewed": "job_id", "revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-pump": "wave_id", "subagent-register": "agents_file",
                   "subagent-join": "agents_file", "set-keywords": "keywords_file", "import-history": "source_dir"}
 
 
@@ -96,6 +99,8 @@ def validate_options(args):
         value = getattr(args, name)
         if value is not None and value < 1:
             raise ValueError(f"--{name} 需要正整数。")
+    if args.wait_seconds is not None and not 0 <= args.wait_seconds <= 60:
+        raise ValueError("--wait-seconds 须介于 0 和 60 之间。")
     if args.decision_file and (args.decision or args.reason):
         raise ValueError("请在决策文件中提供 decision 和 reason，或直接使用命令行决策。")
     for key in ("sub", "evidence"):
@@ -117,6 +122,43 @@ def status_snapshot(directory, args):
     return flow, flow.status()
 
 
+def check_startup(directory):
+    check = startup_selfcheck(cache_dir=directory)
+    if check["critical"]:
+        raise ValueError("启动自检失败：" + "；".join(check["critical"]))
+    if check["warnings"]:
+        print("启动自检：" + "；".join(check["warnings"]), file=sys.stderr)
+
+
+def serve_pump(directory, args):
+    # Keep the coordinator available to revisions and stops during idle waits.
+    from subagent_worker import has_result
+    deadline = time.monotonic() + (args.wait_seconds or 0)
+    summaries = []
+    first = True
+    while True:
+        with exclusive(directory, step=args.step):
+            if first:
+                check_startup(directory)
+                first = False
+            flow = Workflow(directory, args)
+            result = flow.run()
+            watched = (flow.cp.path, directory / "batch_delivery_stop.json")
+            stamp = tuple(file_stamp(path) for path in watched)
+        summaries.extend(result.get("results", []))
+        result["results"] = summaries
+        if (result.get("next") != "subagent-pump" or not result.get("tickets") or result.get("control_point")
+                or result.get("draining") == "platform_stop" or time.monotonic() >= deadline):
+            return flow, result
+        tickets = result["tickets"]
+        while time.monotonic() < deadline:
+            if tuple(file_stamp(path) for path in watched) != stamp or any(has_result(t) for t in tickets):
+                break
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        else:
+            return flow, result
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -126,17 +168,15 @@ def main():
     try:
         validate_options(args)
         directory = work_dir(args.work_dir)
-        if args.step == "status":
+        if args.step == "subagent-pump":
+            flow, result = serve_pump(directory, args)
+        elif args.step == "status":
             flow, result = status_snapshot(directory, args)
         else:
             with exclusive(directory, step=args.step):
                 if args.step not in {"setup", "doctor", "probe-read", "rules", "rule-stats", "cache",
                                      "plan-status", "subagent-inbox"}:
-                    check = startup_selfcheck(cache_dir=directory)
-                    if check["critical"]:
-                        raise ValueError("启动自检失败：" + "；".join(check["critical"]))
-                    if check["warnings"]:
-                        print("启动自检：" + "；".join(check["warnings"]), file=sys.stderr)
+                    check_startup(directory)
                 flow = Workflow(directory, args)
                 result = flow.run()
         code = result.get("code")

@@ -17,7 +17,13 @@ py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽�
 
 分身保持运行，用原工单及身份执行 `--step next --wait-seconds 15`。返回 `assigned` 时使用下发的 `ticket`、`lease` 和 `next`。通常 `next=read`。若同批已触发限制，`reason=record_wave_stop` 与 `next=submit` 要求执行不带决策文件的 `submit`，在本地登记本槽受阻回执；`wait` 时保留原工单，结合 `reason` 等待；等待人工解除平台限制期间仅轮询本地工单，浏览器操作保持暂停。收到 `done` 或 `halted` 时退出并告知主 Agent 原因。若 Dot 仅在分身完成后返回句柄，且支持恢复同一分身，可在首批读岗时省略未知的 ID，向主 Agent 交回工单回执，由主 Agent 汇总时绑定；后续新工单均派给原 ID 并携带 `--agent-id`。无法取得实际句柄或维持、恢复对应分身时报告宿主限制和断点。
 
-**主 Agent 收齐再汇总**。已预登记时执行 `subagent-inbox --wave-id 本批标识`。按 `waiting_for_slots` 等待，收齐后将返回的 `join_manifest` 原样保存到本轮数据目录的 `subagent-replies.json`，执行 `subagent-join --agents-file 文件`。本批汇总后按 `next` 继续派发或处理投递队列。若使用分身结束后交回的宿主记录，按真实身份和回执生成同格式文件。例如一条成功回复的格式如下，按实际槽位补全 `agents` 数组。能从宿主取得主 Agent 的 ID 时也填写 `parent_id`。
+**随到随收**。登记成功后，主 Agent 用 `subagent-pump --wave-id 当前标识 --wait-seconds 20` 推进本轮。已有工单可用 `resume` 找回标识。每个分身提交后即可领取同槽新工单，其他分身继续自己的页面。命令在等待期间释放协调锁，最长可服务 60 秒。每次按返回的 `next` 继续，避免反复运行 `status` 生成全量报告。
+
+- 数值开投条件或已批准的即时类别触发时，协调器停止补发，收齐已派工单，再按所有已到结果重新检查条件和档序。未配置提前开投时，仍按原有来源覆盖和排序规则执行。
+- 用户给出文字换词或开投条件时，`control_point` 提示主 Agent 结合各来源的产出和新审核现场判断。继续检索就再执行 pump。需要调整时用同一命令加 `--drain`，按返回步骤收齐在途工作，再用既有换词或开投命令登记依据。收回工单保留各来源的未查范围。
+- 出现平台停机信号时，停止补派和页面操作，等待已派分身提交受阻记录，按返回的 `next` 处理。已有审批仅在发送阶段由主 Agent 复核。每次 `deliver-reviewed --job-id 岗位ID` 只处理当前排定的一个岗位，回执不明时先核账。
+
+**宿主在分身结束后才返回身份**。首批用真实身份和审核回执生成以下清单，执行 `subagent-join --agents-file 文件`。后续工单如已绑定同一分身，按 `next` 进入滚动调度。对于此前已登记的整批工单，仍可用 `subagent-inbox --wave-id 当前标识` 查看原回执，收齐后保存返回的 `join_manifest` 并执行 join。
 
 ```json
 {
@@ -28,4 +34,4 @@ py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽�
 }
 ```
 
-有工单未完成时继续等待原分身；实际失败或取消时记录槽位、真实 ID、`status`（`failed` 或 `cancelled`）和 `reason`。不得编造身份或回执。未获得全部必需的宿主句柄时保留活动批次，必要时停止已启动的分身，再用 `subagent-cancel --reason 原因` 撤回。重复执行 `resume` 可以找回活动工单。旧工单撤回后不能继续操作页面。已汇总的审核和历史台账保留。
+有工单未完成时继续等待原分身；实际失败或取消时记录槽位、真实 ID、`status`（`failed` 或 `cancelled`）和 `reason`。已续派过的槽还须在失败记录中附上发生失败的当前 `lease`。不得编造身份或回执。未获得全部必需的宿主句柄时保留活动批次，必要时停止已启动的分身，再用 `subagent-cancel --reason 原因` 撤回。重复执行 `resume` 可以找回活动工单。旧工单撤回后不能继续操作页面。已汇总的审核和历史台账保留。

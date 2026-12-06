@@ -1,6 +1,6 @@
 # Dot 安装与使用（Windows）
 
-适用于 boss-submit 2.0.1。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
+适用于 boss-submit 2.1.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
 
 ## 安装
 
@@ -67,3 +67,5 @@ py -3 .\scripts\env_check.py --work-dir $records --profile $roundProfile --locat
 迁移时先结束当前步骤，再将整个数据目录复制到新位置并让 Dot 指向该目录。只迁移 HTML 或单个进度文件会丢失去重与恢复所需的信息。更换 `BOSS_WORK_DIR` 会切换正在使用的历史记录。画像目标使用工作目录内累计去重成功数。北京时间的自然日用于今日统计和平台限额。报告分别展示今日、当前会话与跨会话累计数。设有多个方向时，报告还会列出各方向当天已搜、完整搜毕和仍需补足的关键词数量，以及这些搜索带来的成功投递数。
 
 完整决策与本轮规则见[计划和审核](references/round-plan.md)。任务运行中改变条件、核账、查进度或重建 HTML，见[任务操作](references/operations.md)。公开上游的来源与署名见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+主 Agent 使用 `deliver-reviewed` 时，每岗送达回执和断点立即保存。运行 `status` 可刷新全量 HTML 和 JSON 报告；停机、达标及结束时也会生成报告。

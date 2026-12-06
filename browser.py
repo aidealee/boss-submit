@@ -308,17 +308,18 @@ class Browser:
         # Cache only the tab address. Read brand evidence again after each reconnect or new command.
         worker_tab = getattr(self, "review_tab", None)
         cached_tab = self.identity_tab
-        if worker_tab is not None:
-            # This reviewer may inspect only its assigned page, even for browser identity.
+        if worker_tab is not None or self.tab_id is not None:
+            # An existing session-bound tab can witness its own browser without
+            # an extra list/attach on a second session. A child never probes another tab.
             reply = self._request("/command", {"session": self.session, "action": "evaluate",
-                                  "args": {"tabId": worker_tab, "code": CHROME_KIND_JS}})
+                                  "args": {"tabId": worker_tab if worker_tab is not None else self.tab_id, "code": CHROME_KIND_JS}})
             brand = (reply.get("data") or {}).get("value") if reply.get("ok") else None
         else:
             brand = self._tab_brand(cached_tab) if cached_tab is not None else None
         if worker_tab is None and brand not in ("chrome", "other"):
             # Some HTTPS pages can hide client hints. Try another visible page
             # before relying on host evidence. A detached witness can be reattached.
-            unbranded_tab = cached_tab if brand == "unbranded" else None
+            unbranded_tab = (self.tab_id if self.tab_id is not None else cached_tab) if brand == "unbranded" else None
             self.identity_tab = None
             tabs = self._identity_command("list_browser_tabs", {}).get("tabs", [])
             candidates = [t for t in tabs if type(t.get("tabId")) is int and
@@ -371,7 +372,8 @@ class Browser:
         if worker_tab is not None and action not in {"list_tabs", "list_browser_tabs"}:
             if action != "evaluate" or not page_guarded or (args or {}).get("tabId") != worker_tab:
                 raise BrowserError("wrong_landing", "分身只能在其登记的标签内执行读岗指令")
-        if not self.identified:
+        freshly_checked = not self.identified
+        if freshly_checked:
             self.check()
         attempts = self.timing["read_attempts"] if read_only or action in {"list_tabs","list_browser_tabs","snapshot"} else 1
         for attempt in range(attempts):
@@ -379,11 +381,12 @@ class Browser:
             if cancel is not None and cancel.is_set():
                 raise BrowserError("lane_cancelled", "协调器已暂停本轮页面采集")
             try:
-                status = self._request("/status", timeout=3)
-                self._check_extension(status)
-                # Site evaluate checks the target's brand in the same call as its DOM operation.
-                if not (action == "evaluate" and page_guarded):
-                    self._confirm_browser()
+                # check() just established both witnesses for this very command.
+                # Every retry and subsequent command takes fresh evidence.
+                if not freshly_checked or attempt:
+                    self._check_extension(self._request("/status", timeout=3))
+                    if not (action == "evaluate" and page_guarded):
+                        self._confirm_browser()
                 response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
                 error = response.get("error") or {}
                 temporary = isinstance(error,dict) and error.get("code") in {"timeout","command_timeout","transport_error"}
@@ -1199,19 +1202,32 @@ class Browser:
             self.borrowed_tab = None if selected.get("borrowed") is False else tid
             self.expected_url = original
 
-    def surface(self):
-        self.list_page()
-        observation = self._op("cards")
-        if getattr(self, "card_screening", False):
-            self._check_bound_account(observation.get("account_name"))
-        return [dict(card, source_tab_id=self.tab_id) for card in observation["jobs"]]
+    def surface(self, focus=None):
+        """One guarded DOM observation establishes list readiness and returns its current cards."""
+        self._owned_tab()
+        request = {"focusId": str(focus["jobId"]), "focusTitle": focus.get("title")} if focus and focus.get("jobId") else {}
+        for attempt in range(self.timing["landing_checks"]):
+            try:
+                observation = self._op("cards", request)
+                if self.expected_user or getattr(self, "card_screening", False):
+                    self._check_bound_account(observation.get("account_name"))
+            except BrowserError as exc:
+                if exc.code != "account_unverified" or attempt + 1 == self.timing["landing_checks"]:
+                    raise
+            else:
+                if observation.get("total_rows") or observation["jobs"] or observation.get("unidentified") or observation.get("empty"):
+                    self._owned_tab(tidy=True)
+                    return [dict(card, source_tab_id=self.tab_id) for card in observation["jobs"]]
+            if attempt + 1 < self.timing["landing_checks"]:
+                time.sleep(self.timing["landing_poll_seconds"])
+        raise BrowserError("empty_list", "已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
 
     def list_page(self):
         return self._verified_page(require_cards=True,allow_empty=True)
 
     def align_card(self, job, *, allow_rebind=True):
         """Recover a moved card's position while retaining its original job ID."""
-        rows = self.surface()
+        rows = self.surface(focus=job)
         same_id = [row for row in rows if job.get("jobId") and str(row["jobId"]) == str(job["jobId"])]
         if not same_id:
             if job.get("title") and any(display_name_key(row["title"]) == display_name_key(job["title"]) for row in rows):

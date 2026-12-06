@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
+import re
 from uuid import uuid4
 
 from browser import Browser, BrowserError
@@ -30,7 +31,10 @@ def _end_wave(flow):
     # before inspecting its incident file. An unanswered ticket holds no OS lock.
     with ExitStack() as locks:
         for slot in sorted(directory.iterdir()):
-            if slot.is_dir() and slot.name.isdecimal():
+            # Old checkpoints may point to a moved installation. Fence the
+            # actual group on disk; a published result has finished its last page operation.
+            if (re.fullmatch(r"[0-9]+(?:-[0-9a-f]{32})?", slot.name) and slot.is_dir()
+                    and slot.resolve().parent == directory and not (slot / "result.json").is_file()):
                 locks.enter_context(exclusive(slot, step="end-round"))
         incidents = []
         for path in directory.glob("incident-*.json"):

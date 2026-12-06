@@ -86,6 +86,9 @@
     return props.data || props.job || props.jobInfo || props.item || el?.__vue__?.$data?.jobInfo || {};
   };
   const unidentified = [];
+  const focusId = op === "cards" ? job.focusId : job.jobId;
+  const focusTitle = displayNameKey(op === "cards" ? job.focusTitle : job.title);
+  const matchesFocus = info => info.jobId === String(focusId) || displayNameKey(info.title) === focusTitle;
   const jobCards = () => {
     const records = [];
     const byId = new Map();
@@ -119,6 +122,15 @@
       if (wrappers.some(other=>other.contains(el) || el.contains(other))) continue;
       const title = plain(model.jobName) || text(first(s.card_title, row)) || text(link).split("\n")[0];
       if (!title) { noteUnknown("卡片没有可核实的岗位名称"); continue; }
+      wrappers.push(el);
+      byId.set(id, wrappers);
+      const identity = {jobId:id, title, page_order:records.length};
+      // Count every mounted row and retain every active ID and potential namesake.
+      // Only the requested card and competing identities need salary/location/etc.
+      if ((focusId && !matchesFocus(identity)) || ["inspect","scroll","restore_list"].includes(op)) {
+        records.push({el:row, wrapper:el, info:identity});
+        continue;
+      }
       const locationText = text(first(s.card_city, row));
       const tags = values(s.card_tags, row);
       const salary = decode(model.salaryDesc || text(first(s.card_salary, row)));
@@ -142,8 +154,6 @@
           if (value && labels.has(value)) cardEvidence[field] = value;
         }
       }
-      wrappers.push(el);
-      byId.set(id,wrappers);
       records.push({el:row, wrapper:el, info:{
         jobId:id, source_url:source, title, salary, company:plain(model.brandName) || text(first(s.card_company, row)),
         city, location:locationText || city, tags, href:link?.getAttribute("href") || "",
@@ -427,7 +437,9 @@
     return (!root || root === document.body) ? document.scrollingElement : root;
   };
   if (op === "cards") {
-    const result = {jobs:cards.map(x=>x.info),end:word(body,w.end)||"",virtual:!!first(s.virtual),
+    const jobs = cards.map(x=>x.info);
+    const result = {jobs:focusId ? jobs.filter(matchesFocus) : jobs, total_rows:cards.length + unidentified.length,
+      end:word(body,w.end)||"",virtual:!!first(s.virtual),
       empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
     const root = listScrollRoot(cards.at(-1)?.el || first(s.cards));
     const anchors = [...cards.map(row=>row.el),...all(s.cards).filter(visible)];
