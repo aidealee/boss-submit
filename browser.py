@@ -17,6 +17,7 @@ from storage import check_stop_requested
 
 ROOT = Path(__file__).resolve().parent
 CHROME_EXTENSION = "fldmhceldgbpfpkbgopacenieobmligc"
+ACCOUNT_EVIDENCE_NEEDED = "当前职位页未显示唯一可核实的账号标识。可展开本页的个人账号菜单后重核。"
 # Evaluated in the extension's actual target browser, before any site operation.
 CHROME_KIND_JS = r"""(() => {
   const ua = navigator.userAgent || "";
@@ -207,18 +208,19 @@ class Browser:
         self.identity_source = None
         self.identity_tab = None
 
-    def _page_key(self, url):
+    def _page_key(self, url, *, account_page=False):
         """Compare list addresses and strip tracking values before persisting them."""
         parts = urlsplit(str(url or ""))
         config = self.plan["urls"]
         path = parts.path.rstrip("/")
-        if parts.scheme != "https" or parts.netloc != config["host"] or path not in config["paths"]:
+        plain_account_page = account_page and path in {"", "/gongsi"}
+        if parts.scheme != "https" or parts.netloc != config["host"] or not (path in config["paths"] or plain_account_page):
             return ""
         ignored = set(config["tracking_query_keys"])
         relevant = sorted((k,v) for k,v in parse_qsl(parts.query,keep_blank_values=True) if k not in ignored)
-        if any(k in {"query","city"} and v for k,v in relevant):
+        if not plain_account_page and any(k in {"query","city"} and v for k,v in relevant):
             path = config["search_alias_path"]
-        return urlunsplit(("https",config["host"],path,urlencode(relevant),""))
+        return urlunsplit(("https",config["host"],path or "/",urlencode(relevant),""))
 
     def _set_endpoint(self, address):
         parts = urlsplit(address)
@@ -449,7 +451,8 @@ class Browser:
                 raise BrowserError("comm_limit",page["quota_notice"])
             if page.get("weak"):
                 raise BrowserError("risk_control","平台持续提示："+page["weak"])
-        observed = self._observe("filter_state",arg) if name in {"filter_state", "filter_choose"} else self._observe("inspect",{})
+        observed = (self._observe("filter_state", arg) if name in {"filter_state", "filter_choose"}
+                    else self._observe("inspect", arg if name == "inspect" else {}))
         check_notice(observed)
         if name in {"inspect", "filter_state"}:
             return observed
@@ -535,8 +538,11 @@ class Browser:
         checks = self.timing["landing_checks"] if require_cards else 1
         for attempt in range(checks):
             page = self._op("inspect")
-            if self.expected_user and (page["rows"] or page["empty"]) and not page["user"]:
-                raise BrowserError("auth_fail","已打开职位页，但无法确认之前使用的登录账号")
+            if self.expected_user and not page["user"]:
+                if attempt + 1 < checks:
+                    time.sleep(self.timing["landing_poll_seconds"])
+                    continue
+                raise BrowserError("account_unverified", ACCOUNT_EVIDENCE_NEEDED)
             if not require_cards or page["rows"] or (allow_empty and page["empty"]):
                 self._owned_tab(tidy=True)
                 return {**tab,**page,"workId":self.work_id}
@@ -684,6 +690,56 @@ class Browser:
         self.borrowed_tab = tid
         return self.resume()
 
+    def verify_current_account(self, *, incident_tab_ids=()):
+        """Read live safety and identity evidence without adopting a different discovery source."""
+        visible = self._command("list_browser_tabs").get("tabs")
+        owned = self._command("list_tabs").get("tabs")
+        if not isinstance(visible, list) or not isinstance(owned, list):
+            raise BrowserError("bridge_error", "WebBridge 未返回可核实的现有标签列表")
+        boss = [tab for tab in visible if
+                (urlsplit(tab.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+        self._check_challenge_urls(boss)
+        retained = set(incident_tab_ids)
+        retained.update(tab.get("tabId") for tab in owned if tab.get("keep") == "handoff")
+        previous = [tab for tab in boss if tab.get("tabId") in retained]
+        active = [tab for tab in boss if tab.get("active")]
+        candidates = active or previous or [tab for tab in boss if self._page_key(tab.get("url"), account_page=True)]
+        if not candidates or (not active and len(candidates) != 1):
+            raise BrowserError("stale_page", "原异常标签无法单独确认。请将该账号的 BOSS 职位列表、公司列表或首页置于前台再重验。")
+        current = candidates[0]
+        # Chrome can expose one active tab per window. Every foreground witness must agree.
+        required_ids = {tab["tabId"] for tab in candidates}
+        tabs = {t["tabId"]: t for t in [*previous, *candidates]}
+        saved = self.tab_id, self.expected_url, self.page_filters, self.work_id
+        expected = self.expected_user
+        try:
+            for tid, tab in tabs.items():
+                address = self._page_key(tab.get("url"), account_page=True)
+                if not address:
+                    raise BrowserError("wrong_landing", "平台验证涉及的现有页面尚未回到可核实账号的 BOSS 页面。")
+                selected = self._command("attach_tab", {"tabId": tid})
+                if selected.get("tabId") != tid or self._page_key(selected.get("url"), account_page=True) != address:
+                    raise BrowserError("stale_page", "当前平台状态核验期间，标签或列表地址发生变化。")
+                self.tab_id, self.expected_url, self.page_filters = tid, address, []
+                page = self._op("inspect", {"identityOnly": True})
+                if self._page_key(page.get("target_url"), account_page=True) != address:
+                    raise BrowserError("wrong_landing", "当前账号与限制证据并非来自所选的原页面。")
+                user = page.get("user")
+                if not user:
+                    if tid not in required_ids:
+                        # The old page was checked for a remaining challenge. Only the selected
+                        # current page supplies the replacement account evidence.
+                        continue
+                    raise BrowserError("account_unverified", "当前 BOSS 页面缺少可核实的账号标识。")
+                if expected and user != expected:
+                    raise BrowserError("account_mismatch", "当前职位列表与待核验账号不一致。")
+                expected = user
+                if tid == current["tabId"]:
+                    observed = dict(page, tabId=tid)
+            return observed
+        finally:
+            self.tab_id, self.expected_url, self.page_filters, self.work_id = saved
+
     def attach_source(self, source_url, source_tab_id=None):
         """Bind the recorded BOSS list without navigating or using foreground focus as evidence."""
         expected = self._page_key(source_url)
@@ -723,10 +779,10 @@ class Browser:
         return result
 
     def check_profile(self, page, profile, *, search=False):
-        user = page["user"].strip()
+        user = str(page.get("user") or "").strip()
         expected = str(profile.get("user_name") or "").strip()
         if not user:
-            raise BrowserError("auth_fail","职位页没有可核实的登录账号")
+            raise BrowserError("account_unverified", ACCOUNT_EVIDENCE_NEEDED)
         if (self.expected_user and user != self.expected_user) or (expected and user != expected):
             raise BrowserError("account_mismatch","Chrome 中登录的 BOSS 账号与当前任务的账号不匹配")
         self.expected_user = user
@@ -807,7 +863,7 @@ class Browser:
             page = self._op("filter_state", {"filters": filters, "filterBase": base})
             if not page.get("user"):
                 if time.monotonic() >= deadline:
-                    raise BrowserError("auth_fail", "筛选页缺少可核实的登录账号")
+                    raise BrowserError("account_unverified", ACCOUNT_EVIDENCE_NEEDED)
                 time.sleep(self.timing["panel_poll_seconds"])
                 continue
             self.check_profile(page, profile, search=keyword is not None)
@@ -821,12 +877,30 @@ class Browser:
             live_params = parse_qs(urlsplit(page["url"]).query, keep_blank_values=True)
             if isinstance(transition, dict) and transition.get("observed") and "city" not in live_params:
                 raise BrowserError("wrong_landing", "已核实的搜索城市从筛选网址消失")
+            if last_click and self._page_key(page["url"]) != last_click[1]:
+                index, before = last_click
+                if states[index]["state"] in {"available", "closed", "panel_closed", "missing"}:
+                    # A SPA can change the URL before replacing the controls. Only
+                    # wait for the exact click's field and independently observed city.
+                    city = (context["city_code"] if city_witness and transition
+                            and transition.get("acted") and transition.get("context") == context else None)
+                    delta = self._filter_route(page["url"], before, keyword, explicit_city=city)
+                    field = filters[index].get("query_key") or states[index].get("key")
+                    if len(delta) > 1 or (field and delta - {field}):
+                        raise BrowserError("wrong_landing", "等待筛选跳转时发现其他查询字段发生变化")
+                    if time.monotonic() >= deadline:
+                        raise BrowserError("page_filter_unverified", f"筛选跳转后未能确认 {filters[index]['group']} / "
+                                          f"{filters[index]['value']} ({states[index]['state']})")
+                    time.sleep(self.timing["panel_poll_seconds"])
+                    continue
             # A WebBridge operator can complete a pending selection without a
             # filter_choose receipt. The saved tab/account and selected controls,
             # search input and city model independently corroborate the live URL.
             observed_facet = any(live_params.get(key) != base_params.get(key) for spec, state in zip(filters, states)
                                  if (key := spec.get("query_key") or state.get("key")) and allowed_key(key))
-            if ((registered and observed_facet or transition and transition.get("context") == context)
+            owned_landing = (self.created_tab_id == self.tab_id and self.borrowed_tab != self.tab_id
+                             and not saved and not actions)
+            if (((registered or owned_landing) and observed_facet or transition and transition.get("context") == context)
                     and city_witness and "city" in live_params
                     and all(state.get("state") == "selected" for state in states)
                     and (not transition or transition.get("context") == context)):
@@ -853,10 +927,10 @@ class Browser:
             if unexpected:
                 # Without a declared/observable key, learn only a single URL delta
                 # immediately following our click on the exact selected option.
-                if explicit_city or last_click is None or len(unexpected) != 1:
+                if last_click is None or len(unexpected) != 1:
                     raise BrowserError("wrong_landing", "筛选网址有未核实的变化。请核对原列表和选项，使用可观察的筛选控件或提供已核实的 query_key。")
                 index, before = last_click
-                delta = self._filter_route(page["url"], before, keyword)
+                delta = self._filter_route(page["url"], before, keyword, explicit_city=explicit_city)
                 inferred = next(iter(unexpected))
                 if delta != unexpected or not allowed_key(inferred) or filters[index].get("query_key"):
                     raise BrowserError("wrong_landing", "筛选动作不能解释当前网址变化")
@@ -912,11 +986,12 @@ class Browser:
                             actions.discard((pending, "panel_closed"))
                         last_click = (pending, current) if action in {"available","unapplied"} else None
             if time.monotonic() >= deadline:
-                missing = [spec["group"] + " / " + spec["value"] for spec, state in zip(filters, states)
+                missing = [f"{spec['group']} / {spec['value']} ({state['state']})" for spec, state in zip(filters, states)
                            if state["state"] != "selected"]
                 note = ("筛选分组另有本轮未要求的选项，请在原标签核实并取消多选项后恢复。"
                         if any(s["state"] == "extra_selected" for s in states) else "请在原标签核实筛选条件后恢复。")
-                raise BrowserError("page_filter_unverified", note + "、".join(missing))
+                route = "搜索页" if keyword is not None else "推荐页"
+                raise BrowserError("page_filter_unverified", route + "：" + note + ("、".join(missing) or "等待最终地址稳定。"))
             time.sleep(self.timing["panel_poll_seconds"])
         self.expected_url = current
         self.page_filters = filters
@@ -986,29 +1061,48 @@ class Browser:
         if self.tab_id is not None:
             if prefer_recommendation and page_filters:
                 original = self._owned_tab()
-                if self._is_recommendation(original.get("url")):
+                if self._is_recommendation(original.get("url"), page_filters):
                     self._navigation_tabs()
                     return self.restore_filters(profile, None, page_filters,
                                                 source_url=self.expected_url or original["url"])
-            # Never navigate away from a challenge as a means of resuming.
-            page = self._verified_page()
+            # Leaving a source needs account, route and platform checks. Its old
+            # selected controls are required again only if that source is read.
+            bound_filters = self.page_filters
+            bound_url = self.expected_url
+            if bound_url and bound_filters:
+                original = self._owned_tab()
+                self._check_challenge_urls([original])
+                current = self._page_key(original.get("url"))
+                if current != bound_url:
+                    old_keyword = parse_qs(urlsplit(bound_url).query).get("query", [None])[0]
+                    delta = self._filter_route(original.get("url"), bound_url, old_keyword)
+                    if not delta <= {f.get("query_key") for f in bound_filters}:
+                        raise BrowserError("wrong_landing", "离开来源前发现未经本轮登记的地址变化")
+                    self.expected_url = current
+            self.page_filters = []
+            try:
+                page = self._verified_page()
+            finally:
+                self.page_filters = bound_filters
+                self.expected_url = bound_url
             if prefer_recommendation and self._is_recommendation(page["url"]) and not (page["rows"] or page["empty"]):
                 page = self._verified_page(require_cards=True, allow_empty=True)
             self.check_profile(page, profile)
         tabs = self._navigation_tabs()
         if prefer_recommendation:
             previous = self.tab_id
-            self._attach_recommendation(tabs)
+            self._attach_recommendation(tabs, page_filters)
             if self.tab_id != previous:
                 # The outgoing search tab was verified above. This recommendation
                 # tab must establish its own filters before it becomes a source.
                 self.page_filters = []
-                page = self._verified_page(require_cards=True, allow_empty=True)
+                page = self._verified_page(require_cards=not page_filters, allow_empty=True)
                 self.check_profile(page, profile)
-            if page and self._is_recommendation(page["url"]):
+            if page and self._is_recommendation(page["url"], page_filters):
                 if page_filters:
                     return self.restore_filters(profile, None, page_filters, source_url=page["target_url"])
                 self.expected_url = page["target_url"]
+                self.page_filters = []
                 return {**page, "borrowed": self.borrowed_tab == self.tab_id}
         if self.tab_id is not None and self.borrowed_tab != self.tab_id and not self.retain_source_tabs:
             args = {"tabId":self.tab_id,"url":url}
@@ -1038,14 +1132,14 @@ class Browser:
                     page["list_unloaded"] = True
                     break
                 if ready or not page["user"]:
-                    raise BrowserError("auth_fail", "页面没有可验证的已登录账户信息，请人工确认登录状态")
+                    raise BrowserError("account_unverified", ACCOUNT_EVIDENCE_NEEDED)
                 raise BrowserError("selector_broken", "页面未显示职位列表或无结果提示。"+page["diagnostic"][:160])
             time.sleep(self.timing["panel_poll_seconds"])
         self.check_profile(page, profile, search=keyword is not None)
         self._owned_tab(tidy=True)
         return {**info, **page, "workId":self.work_id}
 
-    def _is_recommendation(self, url):
+    def _is_recommendation(self, url, page_filters=None):
         parts = urlsplit(url or "")
         configured = urlsplit(self.plan["urls"]["recommend"])
         if not self._page_key(url) or parts.path.rstrip("/") != configured.path.rstrip("/"):
@@ -1054,7 +1148,9 @@ class Browser:
         required = parse_qs(configured.query, keep_blank_values=True)
         if any(params.get("query", [])) and "query" not in required:
             return False
-        ignored = self.plan["urls"]["tracking_query_keys"]
+        ignored = set(self.plan["urls"]["tracking_query_keys"])
+        ignored.update(f["query_key"] for f in page_filters or [] if "query_key" in f
+                       and f["query_key"] not in {"query", "city"})
         return all(sorted(params.get(key, [])) == sorted(values)
                    for key, values in required.items() if key not in ignored)
 
@@ -1083,8 +1179,8 @@ class Browser:
         self._check_challenge_urls(active)
         return boss if all_boss else (active or boss)
 
-    def _attach_recommendation(self, tabs):
-        candidates = [tab for tab in tabs if self._is_recommendation(tab.get("url"))]
+    def _attach_recommendation(self, tabs, page_filters=None):
+        candidates = [tab for tab in tabs if self._is_recommendation(tab.get("url"), page_filters)]
         if len(candidates) > 1:
             if not any(tab.get("active") for tab in candidates) and any(tab["tabId"] == self.tab_id for tab in candidates):
                 return
@@ -1137,7 +1233,7 @@ class Browser:
 
     def _check_bound_account(self, actual):
         if not actual or not self.expected_user:
-            raise BrowserError("auth_fail", "缺少已绑定的登录账号，无法核实当前职位页")
+            raise BrowserError("account_unverified", "缺少已绑定的登录账号，无法核实当前职位页")
         if actual != self.expected_user:
             raise BrowserError("account_mismatch", "当前职位页账号与本轮已绑定账号不一致")
 

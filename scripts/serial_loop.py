@@ -19,13 +19,14 @@ STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", 
          "init", "revise-round", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox",
          "next-batch", "build-queue", "read", "write-decision",
          "decide", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
-         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "status")
+         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "end-round", "status")
 
 
 def parser():
     p = argparse.ArgumentParser(description="通过 Chrome Kimi WebBridge 按画像逐条读取和投递 BOSS 直聘岗位。",
                                 allow_abbrev=False)
     p.add_argument("--step", required=True, choices=STEPS)
+    p.add_argument("--new-round", action="store_true", help="用户明确结束旧任务并要求重新开始。旧回执仍归原轮。")
     p.add_argument("--additional", type=int, metavar="N",
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
@@ -65,12 +66,12 @@ def parser():
 
 # Options that change a decision or scope must never be silently ignored by a different step.
 OPTION_STEPS = {
-    "revision_file": ("revise-round",), "round_plan": ("init",), "screening_mode": ("init",),
+    "new_round": ("init",), "revision_file": ("revise-round",), "round_plan": ("init",), "screening_mode": ("init",),
     "additional": ("init",), "ack_risk": ("init",), "index": ("read", "write-decision", "decide"),
     "priority": ("write-decision",), "decision": ("write-decision",), "decision_file": ("write-decision",),
     "evidence_json": ("write-decision",), "evidence_file": ("write-decision",),
     "sub_json": ("write-decision",), "sub_file": ("write-decision",),
-    "reason": ("write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "subagent-cancel", "finish"),
+    "reason": ("write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "subagent-cancel", "finish", "end-round"),
     "job_id": ("reconcile", "resume"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
     "wave_id": ("subagent-inbox",), "agents_file": ("subagent-register", "subagent-join"),
     "keywords_file": ("set-keywords",), "groups_file": ("evolve", "confirm"),

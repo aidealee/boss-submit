@@ -364,6 +364,7 @@ def recheck_safety(flow):
     pool = flow.s.get("parallel") or {}
     incidents = _incidents(pool)
     page = None
+    reopen = {}
     # Never partially clear a wave. A later acknowledgment must recheck even
     # the sites previously clear, as their account or challenge may have changed.
     for incident in incidents:
@@ -381,8 +382,12 @@ def recheck_safety(flow):
                         safety_error={"code": incident["code"], "detail": incident["detail"]})
             flow.cp.save(refresh_views=False)
             raise
+        if observed and observed.get("reopen_source_tab"):
+            reopen[incident["keyword"]] = observed["reopen_source_tab"]
         page = observed or page
     if incidents:
+        for keyword, tid in reopen.items():
+            pool["lanes"][keyword]["reopen_after_challenge"] = tid
         for incident in incidents:
             pool["lanes"][incident["keyword"]].pop("incident_tab", None)
         pool.pop("safety_source", None)

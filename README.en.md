@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.0.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 2.0.1** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 

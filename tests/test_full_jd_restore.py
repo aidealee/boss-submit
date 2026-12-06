@@ -28,6 +28,9 @@ class BoundList:
     def check(self):
         pass
 
+    def verify_current_account(self, *, incident_tab_ids=()):
+        return self.check_profile(self.resume(), {})
+
     def resume(self):
         if self.risk:
             raise BrowserError(self.risk, "fixture platform restriction")
@@ -133,6 +136,29 @@ class FullJDRestore(unittest.TestCase):
         for key in ("round_id", "session_id", "queue", "seen_ids", "jd_batch_reviews", "jd_reviews",
                     "jd_batch_stage", "jd_delivery_order", "next_index", "phase"):
             self.assertEqual(self.batch[key], restored[key], key)
+
+    def test_unknown_account_during_legacy_ack_preserves_hold_until_live_evidence_and_source_recovery(self):
+        old = self.batch["tab_id"]
+        self.flow("read").halt("risk_control", "Fixture challenge")
+        real_resume = BoundList.resume
+        def resume(driver):
+            if driver.tab_id == old:
+                raise BrowserError("stale_page", "Original tab closed")
+            return real_resume(driver)
+        def rebind(driver, tid, url):
+            self.assertEqual((old, BoundList.url), (tid, url))
+            driver.tab_id, driver.expected_url = old + 1, url
+        with patch.object(BoundList, "verify_current_account",
+                          side_effect=BrowserError("account_unverified", "Witness needs evidence")):
+            self.assertEqual("account_unverified", self.flow("init", "--ack-risk").run()["code"])
+        self.assertEqual("risk_control", self.flow("status").s["stop_reason"])
+        with patch.object(BoundList, "verify_current_account", return_value={"user": BoundList.user}), \
+                patch.object(BoundList, "resume", resume), patch.object(BoundList, "recover_list_tab", rebind, create=True), \
+                patch.object(BoundList, "_verified_page", lambda driver, **kwargs: resume(driver), create=True):
+            self.assertEqual("read --index 2", self.flow("resume").run()["next"])
+        restored = self.flow("status").s
+        self.assertEqual((self.batch["session_id"], old + 1), (restored["session_id"], restored["tab_id"]))
+        self.assertNotIn("serial_safety_incident", restored)
 
     def test_target_met_during_review_finishes_loaded_jobs_and_blocks_delivery(self):
         self.record_confirmed()

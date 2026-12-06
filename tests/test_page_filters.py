@@ -121,6 +121,52 @@ class CitySearchTab(FilterTabs):
 
 
 class FilteredPages(unittest.TestCase):
+    def test_departing_source_can_lose_its_facet_but_not_its_route_or_account(self):
+        for change in ("selection", "facet_url", "keyword", "other_param", "account", "risk"):
+            with self.subTest(change=change):
+                driver = FilterTabs()
+                first = driver.open(PROFILE, "keywordA", page_filters=[CHOICE])
+                tab = driver.tabs[first["tabId"]]
+                tab["selected"] = False
+                if change == "facet_url":
+                    tab["url"] = SEARCH
+                elif change == "keyword":
+                    tab["url"] = tab["url"].replace("keywordA", "other")
+                elif change == "other_param":
+                    tab["url"] += "&unrelated=1"
+                elif change == "account":
+                    driver.user = "other"
+                elif change == "risk":
+                    driver.risk = "risk_control"
+                if change in {"selection", "facet_url"}:
+                    next_page = driver.open(PROFILE, "keywordB", page_filters=[dict(CHOICE, group="Next group")])
+                    self.assertIn("query=keywordB", next_page["url"])
+                    self.assertEqual("Next group", next_page["applied_filters"][0]["group"])
+                    self.assertTrue(driver.tabs[next_page["tabId"]]["selected"])
+                else:
+                    with self.assertRaises(BrowserError) as err:
+                        driver.open(PROFILE, "keywordB", page_filters=[CHOICE])
+                    self.assertEqual({"account":"account_mismatch", "risk":"risk_control"}.get(change, "wrong_landing"),
+                                     err.exception.code)
+                    self.assertEqual(0, sum("query=keywordB" in t["url"] for t in driver.tabs.values()))
+
+    def test_round_facets_can_replace_a_recommendation_entry_facet(self):
+        driver = FilterTabs()
+        driver.plan["urls"]["recommend"] = RECOMMEND + "?option=old"
+        driver.option_key = "option"
+        page = driver.open(PROFILE, page_filters=[dict(CHOICE, query_key="option")])
+        self.assertEqual(10, page["tabId"])
+        self.assertEqual(RECOMMEND + "?option=a", page["target_url"])
+        self.assertTrue(driver.tabs[10]["selected"])
+
+    def test_owned_new_search_can_land_with_its_requested_facet_already_applied(self):
+        driver = CitySearchTab()
+        driver.borrowed_tab, driver.created_tab_id = None, 10
+        driver.tabs[10].update(url=driver.filtered_url, selected=True, borrowed=False)
+        page = driver.restore_filters(PROFILE, "keywordA", [dict(CHOICE, query_key="option")], source_url=SEARCH)
+        self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+        self.assertNotIn("filter_choose", driver.trace)
+
     def test_detached_pending_tab_is_reattached_and_still_requires_its_actual_filter(self):
         required = [dict(CHOICE, query_key="option")]
         for selected in [True, False]:
@@ -192,6 +238,29 @@ class FilteredPages(unittest.TestCase):
         with self.assertRaises(BrowserError) as err:
             driver.return_to_source(PROFILE, "keywordA", page["target_url"], 10, page["applied_filters"])
         self.assertEqual("wrong_landing", err.exception.code)
+
+    def test_search_click_may_identify_one_new_field_alongside_the_corroborated_city(self):
+        driver = CitySearchTab()
+        driver.option_key = ""
+        page = driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
+        self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+        self.assertEqual("option", page["applied_filters"][0]["query_key"])
+
+    def test_filter_url_and_selection_may_settle_in_separate_observations(self):
+        driver = CitySearchTab()
+        observed = []
+        observe = driver._op
+        def rerender(name, arg=None):
+            page = observe(name, arg)
+            if name == "filter_state" and driver.clicked and not observed:
+                page["states"][0]["state"] = "missing"
+                observed.append(True)
+            return page
+        driver._op = rerender
+        page = driver.restore_filters(PROFILE, "keywordA", [CHOICE], source_url=SEARCH)
+        self.assertEqual([True], observed)
+        self.assertEqual(driver._page_key(driver.filtered_url), page["target_url"])
+        self.assertEqual(1, driver.trace.count("filter_choose"))
 
     def test_pending_search_accepts_live_selection_only_on_registered_tab_and_account(self):
         original = CitySearchTab()
@@ -484,14 +553,24 @@ const staleClick=op("filter_choose",atomicClick);
 searchInput.value="fixture";
 const chosen=op("filter_choose",atomicClick);
 const search=op("filter_state",facetOnly);
+const box=target.closest(".condition-filter-select"), caption=box.querySelector(".placeholder-text");
+caption.label="已选择的值";
+target.attributes.ka="sel-job-search-confirmedField-option1";
+const scoped={filters:[{...filters[1],query_key:"confirmedField"}]};
+const searchWithSummary=op("filter_state",scoped);
+target.className="";
+const lost=op("filter_state",scoped);
 console.log(JSON.stringify({before,acted:click.acted,selected,otherGroup,bound:bound.error,
   context, staleContext:!!staleContext, staleClick:staleClick.error,
+  summary:searchWithSummary.states[0],lost:lost.states[0].state,
   search:[!!pointer,chosen.acted,search.states[0].state,new URL(search.url).searchParams.get("query")]}));
 """
         result = json.loads(subprocess.check_output(["node", "-e", program], cwd=ROOT))
         self.assertEqual(["available", "selected"], result["before"])
         self.assertTrue(result["acted"])
         self.assertEqual(["selected", "selected"], result["selected"])
+        self.assertEqual({"state":"selected","key":"confirmedField"}, result["summary"])
+        self.assertNotEqual("selected", result["lost"])
         self.assertNotEqual("selected", result["otherGroup"][1])
         self.assertEqual("page_filter_unverified", result["bound"])
         self.assertEqual([True, True, "selected", "fixture"], result["search"])

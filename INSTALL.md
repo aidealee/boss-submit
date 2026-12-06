@@ -1,6 +1,6 @@
 # Dot 安装与使用（Windows）
 
-适用于 boss-submit 2.0.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
+适用于 boss-submit 2.0.1。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
 
 ## 安装
 

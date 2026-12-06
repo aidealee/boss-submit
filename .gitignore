@@ -4,6 +4,7 @@ subagent_rounds/
 subagent-replies*.json
 round-revision*.json
 round_revisions/
+ended_rounds/
 user_profile.json
 standalone_profile_binding.json
 profile.json

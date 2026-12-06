@@ -51,15 +51,17 @@ def work_dir(data_dir=None):
 
 
 def profile_source(directory, explicit=None, *, state=None, use_checkpoint=True, location_mode=None,
-                   independent=False):
+                   independent=False, fresh_task=False):
     """Resolve the run profile independently of the directory holding the shared ledger."""
     root = Path(directory).expanduser().resolve()
     state = Checkpoint(root).state if state is None else state
+    if fresh_task:
+        state = {"phase": "finished"}
     serial = state.get("profile_binding") or {}
     halted = state.get("stop_config") if state.get("phase") == "halted" else None
     env_path = os.environ.get("BOSS_SUBMIT_PROFILE")
     try:
-        standalone = read_json(root / "standalone_profile_binding.json", {})
+        standalone = {} if fresh_task else read_json(root / "standalone_profile_binding.json", {})
     except ValueError:
         if explicit is None and not env_path:
             raise
@@ -173,10 +175,24 @@ def is_location_stop(code, detail=""):
     return detail.startswith(prefix) and detail[len(prefix):].isalpha()
 
 
+def legacy_account_unverified(code, detail):
+    # 2.0.0 recorded these exact missing-observation messages as a positive login gate.
+    if code == "account_mismatch":
+        return detail in ("已绑定页面的登录账号未能再次确认", "操作筛选前未能确认本轮登录账号")
+    return code == "auth_fail" and detail in (
+        "已打开职位页，但无法确认之前使用的登录账号", "职位页没有可核实的登录账号",
+        "筛选页缺少可核实的登录账号", "页面没有可验证的已登录账户信息，请人工确认登录状态",
+        "缺少已绑定的登录账号，无法核实当前职位页", "并行采集需要先核实本轮会话和登录账号")
+
+
+def recheckable_profile_stop(code, detail):
+    return is_location_stop(code, detail) or legacy_account_unverified(code, detail)
+
+
 def clear_location_stop(directory, observed):
     """Called under the workspace lock after the current page passed profile verification."""
     marker = Path(directory) / "batch_delivery_stop.json"
-    if (isinstance(observed, dict) and is_location_stop(observed.get("code"), observed.get("detail"))
+    if (isinstance(observed, dict) and recheckable_profile_stop(observed.get("code"), observed.get("detail"))
             and read_json(marker) == observed):
         marker.unlink(missing_ok=True)
 

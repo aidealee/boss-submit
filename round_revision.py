@@ -5,7 +5,7 @@ from pathlib import Path
 
 from policy import normalize_profile
 from round_plan import _unique_object, validate_round_plan
-from storage import is_location_stop, load_run_profile, now, read_json, write_json
+from storage import load_run_profile, now, read_json, recheckable_profile_stop, write_json
 import tiers
 
 
@@ -38,11 +38,11 @@ def _hard_stop(flow):
     s = flow.s
     marker = read_json(flow.root / "batch_delivery_stop.json") or {}
     pool = s.get("parallel", {})
-    stops = [marker, s.get("revision_cleanup_incident") or {}, pool.get("safety_error") or {},
+    stops = [marker, s.get("revision_cleanup_incident") or {}, s.get("serial_safety_incident") or {}, pool.get("safety_error") or {},
              *pool.get("safety_incidents", [])]
     if s.get("phase") in {"halted", "finished"} and (s.get("stop_manual") or s.get("stop_reason") == "daily_limit"):
         stops.append({"code": s.get("stop_reason"), "detail": s.get("stop_detail"), "at": s.get("stop_at")})
-    stops = [stop for stop in stops if stop.get("code") and not is_location_stop(stop["code"], stop.get("detail"))]
+    stops = [stop for stop in stops if stop.get("code") and not recheckable_profile_stop(stop["code"], stop.get("detail"))]
     for stop in stops:
         if stop["code"] == "daily_limit" and str(stop.get("at") or s.get("date") or "")[:10] >= now().date().isoformat():
             return stop
@@ -300,13 +300,17 @@ def _ack(flow):
         checked = recheck_lane_safety(lane, profile=flow.profile, plan=flow.plan, filters=target.get("applied_filters", []),
                         account=s.get("account_name"), session=s["bridge_session"], round_id=s.get("round_id"),
                         daemon_url=flow.args.daemon_url, incident_code=incident["code"]) or checked
-    if not checked:
+    if not checked and hard["code"] in {"risk_control", "auth_fail", "comm_limit", "daily_limit", "account_mismatch"}:
+        if flow.recheck_serial_incident(hard):
+            return
+    elif not checked:
         observed = flow.check_current_page()
         if not observed.get("user") or (s.get("account_name") and observed["user"] != s["account_name"]):
             raise ValueError("原页面账号仍未核实，保留暂停及本轮修订。")
     marker = flow.root / "batch_delivery_stop.json"
     marker.unlink(missing_ok=True)
     s.pop("revision_cleanup_incident", None)
+    s.pop("serial_safety_incident", None)
     s.update(phase=s.get("halted_from") or s["phase"], stop_manual=False, stop_reason="",
              stop_label="", stop_detail="", stop_at="", halted_from="", stop_config=None)
     flow.cp.save(refresh_views=False)

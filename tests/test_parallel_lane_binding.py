@@ -92,3 +92,48 @@ class LaneBinding(unittest.TestCase):
         with self.assertRaisesRegex(BrowserError, "原异常标签"):
             recheck_lane_safety(lane, **self.params)
         self.assertEqual([self.site.user_tab], list(self.site.tabs))
+
+    def test_missing_or_unbound_incident_rechecks_live_account_without_adopting_the_witness(self):
+        lane = {"keyword": "alpha"}
+        target = prepare_lane(lane, **self.params)
+        tid = target["tab_id"]
+        self.site.owner.pop(tid)  # Still visible, no longer bound to this session.
+        witness = self.site.tabs[self.site.user_tab]
+        witness["url"] = "https://www.zhipin.com/web/geek/job?query=beta"
+        dom = self.site.dom
+        def missing_old_account(tab_id, *args):
+            result = dom(tab_id, *args)
+            return dict(result, user="") if tab_id == tid else result
+        with patch.object(self.site, "dom", side_effect=missing_old_account):
+            page = recheck_lane_safety(lane, **self.params, incident_code="risk_control")
+        self.assertEqual((self.site.user_tab, self.params["account"]), (page["tabId"], page["user"]))
+        self.assertEqual(tid, lane["target"]["tab_id"])
+        self.assertEqual([], self.site.closed)
+        self.assertEqual([], self.site.contacts)
+        del self.site.tabs[tid]
+        for account, code in (("different", "account_mismatch"), ("", "account_unverified")):
+            with self.subTest(account=account), patch.object(
+                    self.site, "dom", side_effect=lambda *args: dict(dom(*args), user=account)
+            ), self.assertRaises(BrowserError) as error:
+                recheck_lane_safety(lane, **self.params, incident_code="risk_control")
+            self.assertEqual(code, error.exception.code)
+        self.site.tabs[tid + 1] = dict(tabId=tid + 1, active=False, url="https://www.zhipin.com/verify/")
+        with self.assertRaises(BrowserError) as still_blocked:
+            recheck_lane_safety(lane, **self.params, incident_code="risk_control")
+        self.assertEqual("risk_control", still_blocked.exception.code)
+
+    def test_multiple_foreground_witnesses_must_all_verify_the_same_account(self):
+        self.site.tabs[self.site.user_tab]["url"] = "https://www.zhipin.com/web/geek/job?query=alpha"
+        second = self.site.user_tab + 1
+        self.site.tabs[second] = dict(tabId=second, active=True, url="https://www.zhipin.com/web/geek/job?query=beta")
+        driver = Browser()
+        driver.expected_user = self.params["account"]
+        self.assertEqual(self.params["account"], driver.verify_current_account()["user"])
+        original = self.site.dom
+        def changed(tid, *args):
+            result = original(tid, *args)
+            return dict(result, user="another") if tid == second else result
+        with patch.object(self.site, "dom", side_effect=changed), self.assertRaises(BrowserError) as err:
+            driver.verify_current_account()
+        self.assertEqual("account_mismatch", err.exception.code)
+        self.assertIsNone(driver.tab_id)

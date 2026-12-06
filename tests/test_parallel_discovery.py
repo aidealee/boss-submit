@@ -382,6 +382,69 @@ class ParallelDiscovery(unittest.TestCase):
         self.assertEqual([], self.bridge.contacts)
         self.assertEqual([], Ledger(self.root).pending_round_contacts(self.state["round_id"]))
 
+    def check_lost_incident(self, *, legacy_stale=False, repurposed=False):
+        self.start()
+        checkpoint = self.state
+        key, lane = next(iter(checkpoint["parallel"]["lanes"].items()))
+        old = lane["target"]["tab_id"]
+        self.bridge.tabs[old]["url"] = "https://www.zhipin.com/verify/"
+        self.assertEqual("risk_control", self.step("parallel-discover")["code"])
+        if repurposed:
+            self.bridge.owner.pop(old)
+            self.bridge.tabs[old]["url"] = "https://www.zhipin.com/web/geek/job?query=beta"
+        else:
+            del self.bridge.tabs[old]
+        if legacy_stale:
+            # 2.0.0 recorded a failed acknowledgment as stale_page but kept the platform incident.
+            self.assertEqual("stale_page", self.step("init", "--ack-risk")["code"])
+        self.bridge.tabs[self.bridge.user_tab]["url"] = "https://www.zhipin.com/web/geek/job?query=beta"
+        restored = self.step("resume") if legacy_stale else self.step("init", "--ack-risk")
+        self.assertEqual("parallel_discovery", restored["phase"])
+        self.assertEqual(self.bridge.user_tab, restored["page"]["tabId"])
+        self.assertEqual(checkpoint["round_id"], self.state["round_id"])
+        self.assertNotIn("safety_source", self.state["parallel"])
+        self.step("parallel-discover")
+        target = self.state["parallel"]["lanes"][key]["target"]
+        self.assertNotIn(target["tab_id"], {old, self.bridge.user_tab})
+        self.assertEqual(lane["target"]["url"], target["url"])
+        self.assertEqual([], self.bridge.contacts)
+        if repurposed:
+            self.assertEqual("https://www.zhipin.com/web/geek/job?query=beta", self.bridge.tabs[old]["url"])
+
+    def test_ack_after_closed_incident_reopens_the_original_source(self):
+        self.check_lost_incident()
+
+    def test_resume_after_failed_ack_uses_live_witness_and_original_source(self):
+        self.check_lost_incident(legacy_stale=True)
+
+    def test_unbound_incident_returned_to_another_list_keeps_the_users_page(self):
+        self.check_lost_incident(repurposed=True)
+
+    def test_single_source_first_filter_rechecks_platform_before_reopening(self):
+        path = self.root / "single-plan.json"
+        write_json(path, {"page_filters": {"search": [
+            {"group": "Field", "value": "selected", "query_key": "option"}]},
+            "cross_page_priority": {"tiers": [FIRST], "keywords": ["alpha"], "include_recommendation": False}})
+        dom = self.bridge.dom
+        def challenge(tid, name, args):
+            if name == "filter_state":
+                return {"error": "risk_control", "detail": "Fixture human verification"}
+            return dom(tid, name, args)
+        with patch.object(self.bridge, "dom", side_effect=challenge):
+            self.assertEqual("risk_control", self.step("init", "--round-plan", str(path), "--additional", "2")["code"])
+        old = self.state
+        del self.bridge.tabs[old["pending_page"]["filter_page"]["tabId"]]
+        self.assertEqual("stale_page", self.step("init", "--ack-risk")["code"])
+        self.assertEqual([self.bridge.user_tab], list(self.bridge.tabs))
+        self.bridge.tabs[self.bridge.user_tab]["url"] = "https://www.zhipin.com/web/geek/job?query=beta"
+        result = self.step("resume")
+        self.assertEqual("confirm", result["phase"])
+        self.assertEqual(old["round_id"], self.state["round_id"])
+        self.assertEqual("alpha", self.state["target_page"]["keyword"])
+        self.assertNotEqual(self.bridge.user_tab, self.state["tab_id"])
+        self.assertNotIn("serial_safety_incident", self.state)
+        self.assertEqual([], self.bridge.contacts)
+
     def test_new_challenge_at_greeting_dialog_blocks_send_and_preserves_uncertain_intent(self):
         self.start()
         self.review_to_delivery()

@@ -12,7 +12,7 @@ from browser import BrowserError
 from parallel_lanes import GLOBAL_STOPS, LOCAL_STOPS, advance_lane
 from policy import (decision_metadata, decision_prompt, validate_full_jd_decision,
                     validate_immediate_match)
-from storage import RunLocked, exclusive, load_run_profile, now, read_json, write_json
+from storage import RunLocked, exclusive, load_run_profile, now, read_json, recheckable_profile_stop, write_json
 
 
 def _digest(value):
@@ -104,7 +104,7 @@ class WaveStop:
     def is_set(self):
         self.require_current()
         marker = read_json(self.path.parents[2] / "batch_delivery_stop.json") or {}
-        if marker.get("code") in GLOBAL_STOPS:
+        if marker.get("code") in GLOBAL_STOPS and not recheckable_profile_stop(marker["code"], marker.get("detail")):
             self.external = marker
         return (self.local_stop or (self.path / "STOP").is_file()
                 or self.external is not None

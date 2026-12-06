@@ -17,6 +17,29 @@ APPROVED = dict(CARD, title="Agent ML 研发", company="示例 科技")
 
 
 class JobIdentity(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to execute the offline page instruction")
+    def test_company_index_and_homepage_prove_identity_only_after_the_platform_gate(self):
+        program = r"""
+const fs = require("node:fs"), vm = require("node:vm");
+const source = fs.readFileSync("page-ops.js", "utf8"), plan = JSON.parse(fs.readFileSync("plan.json", "utf8"));
+const account = {innerText:"Current User", closest:()=>null, getClientRects:()=>[1]};
+const nodes = new Map([[plan.selectors.user.split(",")[0].trim(), [account]]]);
+const document = {body:{innerText:""}, querySelectorAll:key=>nodes.get(key)||[]};
+const location = new URL("https://"+plan.urls.host+"/gongsi/");
+const run = vm.runInNewContext(source, {document, location, URL, URLSearchParams, getComputedStyle:()=>({visibility:"visible"})});
+const inspect = (op="inspect", user="Current User")=>run(plan,op,{identityOnly:true,expectedUser:user},"chrome",false);
+const observed = inspect();
+if (Object.keys(observed).sort().join(",") !== "target_url,url,user") throw Error("unexpected identity-only data");
+const company = observed.user, wrong = inspect("inspect","Other User").error, cards = inspect("cards").error;
+nodes.set(plan.selectors.security_frame, [account]); const captcha = inspect().error;
+nodes.delete(plan.selectors.security_frame); location.pathname = "/"; const home = inspect().user;
+location.pathname = "/unexpected"; const unknown = inspect().error;
+console.log(JSON.stringify([company, wrong, cards, captcha, home, unknown]));
+"""
+        result = subprocess.check_output(["node", "-e", program], cwd=ROOT)
+        self.assertEqual(["Current User", "account_mismatch", "wrong_landing", "risk_control",
+                          "Current User", "wrong_landing"], json.loads(result))
+
     def test_first_profile_binding_requires_the_complete_displayed_account(self):
         driver = Browser()
         with self.assertRaises(BrowserError) as err:
@@ -108,7 +131,8 @@ draft.children.set(s.dialog_button, [send]);
 model.brandIndustry = 'Fixture field at approval';
 model.salaryDesc = '10-12K';
 const approved = detail();
-const action = op => run(plan, op, {...job, expectedJD:approved.jd_text,
+document.children.set(s.user.split(',')[0].trim(), [element('Account X')]);
+const action = op => run(plan, op, {...job, expectedUser:'Account X', expectedJD:approved.jd_text,
   approvedFields:{industry:approved.industry, salary_decrypted:approved.salary_decrypted}}, 'chrome', false);
 model.brandIndustry = 'Changed field';
 const staleBegin = action('begin');

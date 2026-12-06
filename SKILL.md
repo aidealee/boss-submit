@@ -2,7 +2,7 @@
 name: boss-submit
 description: 在 Dot 中通过 Chrome 的 Kimi WebBridge 搜索和审核 BOSS 直聘岗位。用户指定 boss-submit，或需要用其本地画像读岗、按授权联系招聘方、修改或恢复已有任务、核对送达或生成报告时使用。
 metadata:
-  version: "2.0.0"
+  version: "2.0.1"
 ---
 
 # boss-submit
@@ -16,9 +16,9 @@ Dot 主 Agent 解释本轮要求、驱动协调入口并负责实际沟通。所
 | 任务 | 入口与所需资料 |
 | --- | --- |
 | 首次配置或只读读岗 | `setup` 建立画像，`doctor` 核查配置与连接，`probe-read` 核实一个完整 JD 并返回岗位与正文字数，可指定 `--keyword`。[安装、配置与数据目录](INSTALL.md) |
-| 开始投递 | 先用 `status` 识别已有断点。新任务使用 `init`；本轮新增目标用 `--additional N`。需要页面筛选、分档、换词条件、提前投递或并行时，按[本轮计划及审核格式](references/round-plan.md)传入 `--round-plan 文件`。 |
+| 开始投递 | 先用 `status` 识别已有断点。首次任务使用 `init`。用户明确结束旧轮后要求重新开始时，沿用原台账目录，以 `init --new-round --additional N` 载入最新画像和计划。需要页面筛选、分档、换词条件、提前投递或并行时，按[本轮计划及审核格式](references/round-plan.md)传入 `--round-plan 文件`。 |
 | 本轮要求 N 个真实分身 | 将 N 写入 `subagent_count`，由 Dot 原生启动 N 个独立审核分身，各负责一个页面；主 Agent 收齐结果后统一调度。[派工、续领与汇总](references/dot-workers.md) |
-| 中途改要求、续跑、核账、查看报告 | 先读 `status`。用 `revise-round` 更新同一任务，用 `resume` 接续，用 `reconcile` 核对原操作，用 `finish` 收尾。[修订、故障恢复与独立工具](references/operations.md) |
+| 中途改要求、续跑、核账、查看报告 | 先读 `status`。用 `revise-round` 更新同一任务，用 `resume` 接续，用 `reconcile` 核对原操作，用 `finish` 收尾。用户明确终止该轮用 `end-round`，含仍有工单或待核回执的轮次。[修订、故障恢复与独立工具](references/operations.md) |
 
 ## 审核与投递
 

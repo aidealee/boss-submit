@@ -151,7 +151,7 @@ class RecommendationTests(unittest.TestCase):
         with self.assertRaises(BrowserError) as missing_route:
             self.driver.check_profile(dict(self.page, city_code=""), self.profile, search=True)
         self.assertEqual(missing_route.exception.code, "city_mismatch")
-        for user, error in (("其他用户", "account_mismatch"), ("", "auth_fail")):
+        for user, error in (("其他用户", "account_mismatch"), ("", "account_unverified")):
             with self.subTest(user=user), self.assertRaises(BrowserError) as wrong_account:
                 self.driver.check_profile(dict(self.page, user=user), {"target_city": ""})
             self.assertEqual(wrong_account.exception.code, error)

@@ -229,7 +229,7 @@ class FullJdBrowserTests(unittest.TestCase):
                                   ({"jobId":"different"}, "job_identity_unverified"),
                                   ({"source_url": URL+"?query=changed"}, "wrong_landing"),
                                   ({"account_name":"other user"}, "account_mismatch"),
-                                  ({"account_name":""}, "auth_fail")):
+                                  ({"account_name":""}, "account_unverified")):
             with self.subTest(changes=changes):
                 tab = ReviewTab([{"jobs":[job]}])
                 tab.detail_changes = changes

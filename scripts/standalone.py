@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from browser import Browser, BrowserError, load_local_plan
 from ledger import Ledger
 from policy import parse_salary_max_k, search_city_code
-from storage import (Checkpoint, append_log, clear_location_stop, exclusive, is_location_stop,
+from storage import (Checkpoint, append_log, clear_location_stop, exclusive, recheckable_profile_stop,
                      load_run_profile, now, profile_source, read_json, work_dir, write_json)
 
 
@@ -40,7 +40,7 @@ def record_browser_stop(root, exc, binding):
         return
     marker = root / "batch_delivery_stop.json"
     held = read_json(marker, {})
-    if not held or is_location_stop(held.get("code"), held.get("detail")):
+    if not held or recheckable_profile_stop(held.get("code"), held.get("detail")):
         write_json(marker, {"code":exc.code, "detail":str(exc), "at":now().isoformat(), "profile_binding":binding})
 
 
@@ -91,6 +91,9 @@ def profile(args, root):
 
 def check_stop(root):
     state = Checkpoint(root).state
+    incident = state.get("serial_safety_incident")
+    if incident:
+        raise PriorStop(incident["code"], incident.get("detail") or "请先在主任务中重新核实账号与平台状态。")
     if state.get("pending_revision"):
         raise PriorStop("revision_pending", "同一任务的要求已更新，请先完成断点中的修订。")
     if state.get("subagent_wave"):
@@ -100,13 +103,13 @@ def check_stop(root):
     stopped = str(state.get("stop_at") or state.get("date") or "")[:10]
     if state.get("stop_reason")=="daily_limit" and stopped==now().date().isoformat():
         raise PriorStop("daily_limit","串行运行已记录今天达到平台沟通上限")
-    if state.get("stop_manual") and not is_location_stop(state.get("stop_reason"), state.get("stop_detail")):
+    if state.get("stop_manual") and not recheckable_profile_stop(state.get("stop_reason"), state.get("stop_detail")):
         raise PriorStop(state.get("stop_reason") or "manual_stop","请先在串行任务中处理人工暂停，并使用 init --ack-risk 恢复")
     marker = root / "batch_delivery_stop.json"
     held = read_json(marker)
     if held:
         code = held.get("code") or "manual_stop"
-        if is_location_stop(code, held.get("detail")):
+        if recheckable_profile_stop(code, held.get("detail")):
             return held
         raise PriorStop(code,held.get("detail") or "请人工处理已登记的平台提示")
 

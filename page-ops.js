@@ -43,7 +43,10 @@
   if (quota && notice.includes(quota[0])) return {quota_notice:quota[0],url};
   const weak = word(body, w.weak_risk);
   if (weak) return {weak, url};
-  if (!plan.urls.paths.includes(path.replace(/\/$/,""))) return failure("wrong_landing","当前专用标签页已离开职位列表："+path);
+  const identityOnly = op === "inspect" && job.identityOnly === true;
+  const cleanPath = path.replace(/\/$/, "");
+  if (!plan.urls.paths.includes(cleanPath) && !(identityOnly && ["", "/gongsi"].includes(cleanPath)))
+    return failure("wrong_landing","当前专用标签页已离开职位列表："+path);
   const pageKey = (value, normalizeAliases = true) => {
     const address = new URL(value);
     address.hash = "";
@@ -152,15 +155,65 @@
     }
     return records;
   };
-  let account = s.user.split(",").map(sel => text(first(sel.trim()))).find(t=>t && t.length<=20 && !/^(登录|注册|登录\/注册)$/.test(t));
-  if (!account) {
-    const header = text(first(s.account_header)) || (body.length<150 ? body : "");
-    account = header.match(/(?:你好|欢迎)[，,\s]+([^\n，,。!！]{1,16})(?:[\n，,。!！]|$)/)?.[1]?.trim() || "";
+  // Resolve the signed-in user's display name from the current document on each operation.
+  // A responsive account control may expose its label only on its avatar or mounted component.
+  const names = new Set();
+  const addName = value => {
+    const name = typeof value === "string" ? value.trim() : "";
+    if (name && name.length <= 40 && !/[\r\n]|\*{2}|…|\.{3}/.test(name) &&
+        !/^(?:登录|注册|登录\s*[\/·]\s*注册|个人中心|个人主页|我|我的|用户|默认|我的头像|用户头像|头像|消息|退出登录)$/.test(name)) names.add(name);
+  };
+  for (const sel of s.user.split(",").map(v=>v.trim())) {
+    // These containers may also contain menus, links or a notification counter.
+    if (sel === ".nav-figure" || sel === ".nav-user") continue;
+    for (const el of all(sel).filter(visible)) {
+      const label = text(el);
+      if (sel === ".user-avatar-text" && [...label].length === 1) continue;
+      if (!el.closest?.(s.cards) && !el.closest?.(s.panels)) addName(label);
+    }
   }
+  const accountControls = all(".nav-figure, .nav-user, .header-user, .user-nav, header .user-avatar, #header .user-avatar").filter(visible);
+  for (const control of accountControls) {
+    for (const el of [control, ...all("img, [aria-label], [data-user-name], [data-account-name]",control).filter(visible)]) {
+      addName(el.getAttribute?.("data-account-name"));
+      addName(el.getAttribute?.("data-user-name"));
+      for (const key of ["aria-label", "title", "alt"]) {
+        const label = plain(el.getAttribute?.(key));
+        const match = label.match(/^(?:当前账[户号]|用户昵称|昵称|用户名)\s*[：:]\s*(.+)$/) || label.match(/^(.+?)的头像$/);
+        if (match) addName(match[1]);
+        else if (key === "alt" && el.matches?.(".user-avatar, .nav-figure img, .user-avatar img")) {
+          if (!/头像|avatar|profile\s*(?:photo|picture)/i.test(label)) addName(label);
+        }
+      }
+    }
+    if (!names.size && control.matches?.(".nav-figure, .nav-user") && !control.childElementCount) addName(text(control));
+  }
+  if (!names.size) {
+    for (const control of [...accountControls, ...all(s.account_header).filter(visible)]) {
+      const greeting = text(control).match(/(?:^|\n)\s*(?:你好|欢迎)[，,\s]+([^\n，,。!！]{1,20})(?:[\n，,。!！]|$)/);
+      if (greeting) addName(greeting[1]);
+      // Only an authenticated user object belonging to a mounted header can attest the name.
+      const vm = control.__vue__, vue3 = control.__vueParentComponent;
+      for (const props of [vm?.$props, vm?.$data, vue3?.props, vue3?.data]) {
+        const user = props?.userInfo;
+        const id = user?.encryptUserId || user?.userId || user?.uid;
+        if ((typeof id === "string" && id.trim() && id !== "0" || Number.isSafeInteger(id) && id > 0)
+            && user.isLogin !== false) {
+          addName(user.showName || user.nickName || user.userName || user.name);
+        }
+      }
+    }
+  }
+  const account = names.size === 1 ? [...names][0] : "";
   const city = text(first(s.city));
-  if (job.expectedUser && (account || !["inspect","filter_state"].includes(op)) && account!==job.expectedUser) {
+  if (job.expectedUser && account && account!==job.expectedUser) {
     return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
   }
+  if ((["begin", "send"].includes(op) && !job.expectedUser) ||
+      (job.expectedUser && !account && !["inspect","filter_state"].includes(op))) {
+    return failure("account_unverified","当前职位页未提供唯一可核实的登录账号");
+  }
+  if (identityOnly) return {url, target_url:source, user:account};
   // Resolve a filter by its group and exact accessible label. Job cards and
   // arbitrary links elsewhere on a list cannot act as filter controls.
   const filterContext = () => {
@@ -173,10 +226,21 @@
   };
   const conditionControl = (spec, requirements) => {
     const label = value => plain(value).normalize("NFKC").replace(/\s+/gu," ").replace(/:$/,"").trim();
-    const groups = all(s.condition_group).filter(group => {
-      if (!visible(group) || group.closest(s.cards) || group.closest(s.panels)) return false;
+    const facetKey = el => el?.getAttribute("ka")?.match(/^sel-job-(?:rec|search)-([A-Za-z_][A-Za-z0-9_]*)-[^-]+$/)?.[1] || "";
+    const controls = all(s.condition_group).filter(group =>
+      visible(group) && !group.closest(s.cards) && !group.closest(s.panels) && first(s.condition_trigger, group));
+    let groups = controls.filter(group => {
       const trigger = first(s.condition_trigger, group);
-      return trigger && label(text(first(s.condition_label, trigger))) === label(spec.group);
+      const heading = label(text(first(s.condition_label, trigger)) || text(trigger)).replace(/\s*\(\d+\)$/, "").trim();
+      return heading === label(spec.group);
+    });
+    // The applied filter can replace its placeholder with a selected summary.
+    // Match the underlying field of the options only within a single live facet.
+    if (!groups.length && spec.query_key) groups = controls.filter(group => {
+      const options = all(s.condition_option, group);
+      const keys = new Set(options.map(facetKey).filter(Boolean));
+      return keys.size === 1 && keys.has(spec.query_key) &&
+        options.some(el => label(el.textContent) === label(spec.value) && facetKey(el) === spec.query_key);
     });
     if (!groups.length) return null;
     if (groups.length !== 1) return {state:"ambiguous"};
@@ -186,7 +250,7 @@
     const matches = options.filter(el => name(el) === label(spec.value));
     if (matches.length > 1) return {state:"ambiguous"};
     const option = matches[0];
-    const key = option?.getAttribute("ka")?.match(/^sel-job-rec-([A-Za-z_][A-Za-z0-9_]*)-[^-]+$/)?.[1] || "";
+    const key = facetKey(option);
     if (option && option.matches(s.condition_selected) && (group.matches(s.condition_applied) || visible(option))) {
       const requested = requirements.filter(item => label(item.group) === label(spec.group)).map(item => label(item.value));
       if (options.some(el => el.matches(s.condition_selected) && !requested.includes(name(el)))) return {state:"extra_selected",key};
@@ -198,8 +262,12 @@
       // BOSS exposes this menu with CSS :hover. Only return a pointer target
       // when a card-independent selector identifies this exact group header.
       const marker = option?.getAttribute("ka") || "";
-      if (/^[\w.-]+$/.test(marker)) {
-        const pointer = s.condition_group + ':has(' + s.condition_option + '[ka="' + marker + '"]) > ' + s.condition_trigger;
+      const index = Array.from(group.parentElement?.children || []).indexOf(group) + 1;
+      const pointers = [];
+      if (/^[\w.-]+$/.test(marker))
+        pointers.push(s.condition_group + ':has(' + s.condition_option + '[ka="' + marker + '"]) > ' + s.condition_trigger);
+      if (index) pointers.push(s.condition_group + ":nth-child(" + index + ") > " + s.condition_trigger);
+      for (const pointer of pointers) {
         const targets = all(pointer);
         if (targets.length === 1 && targets[0] === trigger) return {state:"closed",key,button:trigger,pointer};
       }
@@ -208,7 +276,8 @@
     return {state:"missing",key};
   };
   const filterControl = (spec, requirements) => {
-    if (w.intent_groups.includes(plain(spec.group)) && path.replace(/\/$/,"") === new URL(plan.urls.recommend).pathname) {
+    if (!queries.some(Boolean) && w.intent_groups.includes(plain(spec.group)) &&
+        path.replace(/\/$/,"") === new URL(plan.urls.recommend).pathname) {
       const groups = all(s.intent_group).filter(el=>visible(el) && !el.closest(s.cards) && !el.closest(s.panels));
       if (groups.length > 1) return {state:"ambiguous"};
       if (groups.length === 1) {
@@ -303,7 +372,7 @@
   };
   if (op==="filter_state" || op==="filter_choose" || job.boundFilters?.length) {
     if (job.boundFilters?.length && job.expectedUser && account!==job.expectedUser) {
-      return failure("account_mismatch","已绑定页面的登录账号未能再次确认");
+      return failure("account_unverified","已绑定页面的登录账号未能再次确认");
     }
     const requirements = job.boundFilters || job.filters || [];
     const checks = requirements.map(spec=>filterControl(spec,requirements));
@@ -314,7 +383,7 @@
       filter_context:filterContext(),
       city_code:new URL(url).searchParams.get("city")||"", states:checks.map(({state,key})=>({state,key}))};
     if (op==="filter_choose") {
-      if (!account || account!==job.expectedUser) return failure("account_mismatch","操作筛选前未能确认本轮登录账号");
+      if (!account || !job.expectedUser) return failure("account_unverified","操作筛选前未能确认本轮登录账号");
       const ctrl=checks[job.index];
       if (!ctrl || !ctrl.button || ctrl.state!==job.action) return {acted:false};
       if (job.filterContext) {

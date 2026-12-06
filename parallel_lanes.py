@@ -7,13 +7,13 @@ from policy import parse_salary_max_k
 
 
 GLOBAL_STOPS = {"auth_fail", "account_mismatch", "risk_control", "comm_limit", "daily_limit"}
-LOCAL_STOPS = {"empty_list", "stale_page", "wrong_landing", "page_filter_unverified",
+LOCAL_STOPS = {"empty_list", "stale_page", "wrong_landing", "page_filter_unverified", "account_unverified",
                "city_mismatch", "selector_broken"}
 
 
 def _driver(lane, account, session, round_id, daemon_url):
     if not session or not round_id or not account:
-        raise BrowserError("auth_fail", "并行采集需要先核实本轮会话和登录账号")
+        raise BrowserError("account_unverified", "并行采集需要先核实本轮会话和登录账号")
     target = lane.get("target") or {}
     keyword = lane["keyword"] or ""
     if target and (target.get("session") != session or (target.get("keyword") or "") != keyword
@@ -168,6 +168,8 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
 
     driver.on_filter_pending = remember_filters
     driver.pending_filter_page = pending or None
+    if prior and lane.get("reopen_after_challenge") == prior["tab_id"] and not lane.get("opening"):
+        new_page(base)
     if prior and not lane.get("opening"):
         if not prior.get("released") and not pending and not lane.get("binding_retry"):
             # A stable binding needs no session-cursor changes or sequential DOM
@@ -247,13 +249,14 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
     lane["target"] = target
     lane.pop("opening", None)
     lane.pop("pending_filter", None)
+    lane.pop("reopen_after_challenge", None)
     if lane.get("binding_retry"):
         lane["binding_retry"] = "verified"
     return target
 
 
 def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, incident_code=None):
-    """Observe the original incident tab only. Never navigate away from a challenge."""
+    """Recheck the incident; a missing binding can use another live account witness, never another source."""
     driver = _driver(lane, account, session, round_id, daemon_url)
     marker = lane.get("opening") or lane.get("pending_filter") or lane.get("target") or {}
     intended = marker.get("tab_id") or marker.get("tabId")
@@ -263,12 +266,18 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
             driver.check()
             _snapshot_tabs(driver)
             return
-        raise BrowserError("stale_page", "原异常来源尚无可核实的标签编号")
+        return driver.verify_current_account()
     owned, visible = _snapshot_tabs(driver)
     matches = [t for t in owned if t.get("tabId") == tid]
     live = [t for t in visible if t.get("tabId") == tid]
-    if len(live) != 1 or len(matches) != 1 and tid == intended:
-        raise BrowserError("stale_page", "原异常标签已关闭或失去会话绑定，无法确认限制已解除")
+    owned_binding = len(matches) == 1 and (matches[0].get("borrowed") is False or driver.borrowed_tab == tid)
+    if len(live) != 1 or not owned_binding and tid == intended or not driver._page_key(live[0].get("url")):
+        page = driver.verify_current_account(incident_tab_ids=[tid])
+        prior = lane.get("target") or {}
+        if (len(live) == 1 and tid == prior.get("tab_id") and
+                driver._page_key(live[0].get("url")) != driver._page_key(prior.get("url"))):
+            page["reopen_source_tab"] = tid
+        return page
     driver._check_challenge_urls(live)
     keyword = lane["keyword"] or None
     if tid != intended:

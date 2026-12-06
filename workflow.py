@@ -8,6 +8,7 @@ import full_jd
 import parallel_coordinator as parallel
 import tiers
 import round_revision
+import round_lifecycle
 
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
@@ -19,7 +20,8 @@ from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadat
 from reporting import write_report
 from round_plan import configure_round
 from storage import (Checkpoint, StopRequested, append_log, check_stop_requested, clear_location_stop,
-                     is_location_stop, load_run_profile, lock_info, now, profile_source, read_json, write_json)
+                     is_location_stop, legacy_account_unverified, load_run_profile, lock_info, now, profile_source,
+                     read_json, recheckable_profile_stop, write_json)
 
 SKILL = Path(__file__).resolve().parent
 # Save the cursor and pending queue together. Reviews and candidates span sources.
@@ -28,9 +30,9 @@ SOURCE_PROGRESS = ("batch", "seen_ids", "page_done_ids", "queue", "window", "pro
                    "jd_batch_reviews", "jd_delivery_order")
 # These stops permit a fresh source check. They never certify the page or a send.
 UNLOADED_SEARCH = "多次核查后，当前搜索页仍无岗位卡片，也没有可核实的无结果提示。"
-RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list"}
+RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list", "account_unverified"}
 STOP_LABELS = {
-    "risk_control": "平台要求安全验证", "auth_fail": "需要登录",
+    "risk_control": "平台要求安全验证", "auth_fail": "需要登录", "account_unverified": "当前页面尚未核实账号",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
     "target_reached": "累计成功数已达到画像目标", "consecutive_unknown": "连续三次未确认投递结果",
     "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号不符", "city_mismatch": "搜索城市与本轮配置不符",
@@ -70,6 +72,31 @@ def digest(data):
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def upgrade_account_stop(state):
+    """Reclassify 2.0.0 missing header evidence without releasing actual platform/account incidents."""
+    pool = state.get("parallel") or {}
+    incidents = parallel._incidents(pool)
+    remaining = [i for i in incidents if not legacy_account_unverified(i["code"], i["detail"])]
+    if len(remaining) < len(incidents):
+        if remaining:
+            first = remaining[0]
+            pool.update(safety_incidents=remaining, safety_source=first["keyword"],
+                        safety_error={"code": first["code"], "detail": first["detail"]})
+        else:
+            for field in ("safety_incidents", "safety_source", "safety_error"):
+                pool.pop(field, None)
+        retained = {i["keyword"] for i in remaining}
+        for incident in incidents:
+            if incident["keyword"] not in retained:
+                pool.get("lanes", {}).get(incident["keyword"], {}).pop("incident_tab", None)
+    if legacy_account_unverified(state.get("stop_reason"), state.get("stop_detail")):
+        if remaining:
+            code, detail = remaining[0]["code"], remaining[0]["detail"]
+            state.update(stop_reason=code, stop_label=STOP_LABELS.get(code, code), stop_detail=detail, stop_manual=True)
+        else:
+            state.update(stop_reason="account_unverified", stop_label=STOP_LABELS["account_unverified"], stop_manual=False)
+
+
 class Workflow:
     def __init__(self, directory, args):
         self.root = directory
@@ -77,15 +104,18 @@ class Workflow:
         self.requested_plan = configure_round(args)
         self.cp = Checkpoint(directory)
         self.s = self.cp.state
+        upgrade_account_stop(self.s)
         self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read"})
+        fresh_task = (args.step == "end-round" or args.step == "init" and
+                      (getattr(args, "new_round", False) or self.s.get("phase") == "finished"))
         self.binding = profile_source(directory, args.profile, state=self.s, use_checkpoint=args.step not in {"init","setup"},
-                                      location_mode=getattr(args, "location_mode", None))
+                                      location_mode=getattr(args, "location_mode", None), fresh_task=fresh_task)
         self.profile_path = Path(self.binding["profile_path"])
         self.city_marker = None
         self.plan = read_json(SKILL / "plan.json")
         self.profile = None
         self.driver = None
-        self.upgraded_queue = full_jd.upgrade_checkpoint(self.s, self.ledger)
+        self.upgraded_queue = not fresh_task and full_jd.upgrade_checkpoint(self.s, self.ledger)
 
     def log(self, event, **data):
         append_log(self.root / "run.jsonl", dict(event=event, session_id=self.s.get("session_id"), **data))
@@ -324,6 +354,11 @@ class Workflow:
                  stop_manual=code not in RECHECKABLE_PAGE_STOPS | {"target_reached", "day_changed", "daily_limit", "city_mismatch", "profile_changed"},
                  stop_config=dict(self.binding),
                  target_met=(code == "target_reached"))
+        if (code in round_lifecycle.PLATFORM and not recheckable_profile_stop(code, detail)
+                and "safety_source" not in s.get("parallel", {})):
+            partial = (s.get("pending_page") or {}).get("filter_page") or {}
+            s["serial_safety_incident"] = dict(code=code, detail=str(detail), at=s["stop_at"],
+                tab_id=getattr(handoff_driver, "tab_id", None) or partial.get("tabId") or s.get("tab_id"))
         self.save()
         self.log("stop", code=code, detail=str(detail), config=dict(self.binding))
         result = {"code": code, "detail": str(detail), "report": self.report(), "next": self.next_step(),
@@ -344,6 +379,44 @@ class Workflow:
                 result["handoff_note"] = str(exc)
         return result
 
+    def recheck_serial_incident(self, marker=None):
+        """Validate account and platform state before any single-source recovery can open a new tab."""
+        s = self.s
+        if s.get("inflight") or s.get("subagent_wave") or "safety_source" in s.get("parallel", {}):
+            return
+        incident = s.get("serial_safety_incident")
+        if incident is None:
+            issue = marker or {"code": s.get("stop_reason"), "detail": s.get("stop_detail"), "at": s.get("stop_at")}
+            if (issue.get("code") not in round_lifecycle.PLATFORM
+                    or recheckable_profile_stop(issue.get("code"), issue.get("detail"))):
+                return
+            partial = (s.get("pending_page") or {}).get("filter_page") or {}
+            incident = dict(issue, tab_id=partial.get("tabId") or s.get("tab_id"))
+        if incident["code"] == "daily_limit" and str(incident.get("at") or s.get("date") or "")[:10] == now().date().isoformat():
+            return {"code": "daily_limit", "detail": incident.get("detail"), "next": "次日 init"}
+        if not self.args.ack_risk and not incident.get("acknowledged") and incident["code"] != "daily_limit":
+            return {"code": incident["code"], "detail": incident.get("detail"), "next": "人工处理后 init --ack-risk"}
+        incident["acknowledged"] = True
+        if s:
+            s["serial_safety_incident"] = incident
+            self.cp.save(refresh_views=False)
+        driver = self.browser()
+        driver.expected_user = s.get("account_name") or self.profile.get("user_name") or ""
+        try:
+            page = driver.verify_current_account(incident_tab_ids=[incident["tab_id"]] if incident.get("tab_id") else [])
+        except BrowserError as exc:
+            if exc.code in round_lifecycle.PLATFORM and exc.code != incident["code"]:
+                return self.halt(exc.code, str(exc))
+            return {"code": exc.code, "detail": str(exc), "platform_stop": incident["code"],
+                    "next": "处理当前页面后 resume"}
+        if s:
+            s["account_name"] = page["user"]
+        else:
+            self.verified_start_user = page["user"]
+        driver.expected_user = page["user"]
+        self.args.ack_risk = True
+        return None
+
     def can_pause_source(self):
         s = self.s
         return (tiers.adaptive(s) and s.get("phase") == "batch" and not s["batch"]["exhausted"]
@@ -351,6 +424,8 @@ class Workflow:
 
     def next_step(self):
         phase = self.s.get("phase")
+        if phase == "finished":
+            return "init"
         if self.s.get("pending_revision"):
             return round_revision.waiting(self)["next"]
         if self.s.get("requirement_revision") and phase == "opening":
@@ -683,7 +758,8 @@ class Workflow:
         self.save()
         return {"phase": "tier_discovery", "cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
 
-    def init(self, *, fresh_page=False):
+    def init(self, *, fresh_page=False, verified_user=None):
+        verified_user = verified_user or getattr(self, "verified_start_user", None)
         s = self.s
         today = now().date().isoformat()
         additional = getattr(self.args, "additional", None)
@@ -718,9 +794,6 @@ class Workflow:
             return self.resume()
         if s and s["phase"] == "finished" and s["date"] == today and s.get("stop_reason") == "daily_limit":
             raise ValueError("平台的当日硬上限仍生效。")
-        if (s.get("phase") == "finished" and s.get("stop_manual") and not self.args.ack_risk and
-                s.get("stop_reason") != "profile_changed" and not is_location_stop(s.get("stop_reason"), s.get("stop_detail"))):
-            raise ValueError(f"人工处理 {s['stop_reason']} 后用 init --ack-risk 恢复。")
         if (not self.requested_plan and additional is not None and keep_round and s["phase"] not in {"opening", "halted"} and
                 s["date"] == today and s.get("profile_hash") == digest(self.profile)):
             limit = self.target_state()
@@ -764,19 +837,19 @@ class Workflow:
             state.update(round_id=uuid4().hex, round_target=additional)
         if not state.get("round_id") and state["daily_target"] is None:
             raise ValueError("请按本轮要求传 --additional N，或在本轮画像中填写明确的累计目标 daily_target。")
-        if not s:
+        if not s and not getattr(self.args, "new_round", False):
             keywords = read_json(self.cp.view_path("page_state.json", fallback=True), {})
             if isinstance(keywords, dict) and keywords.get("date") == today:
                 for field in ("tried_keywords", "evolved_keywords", "direction_groups"):
                     if isinstance(keywords.get(field), type(state["page"][field])):
                         state["page"][field] = keywords[field]
-        if s.get("account_name"):
-            state["account_name"] = s.get("account_name", "")
+        if verified_user or s.get("account_name"):
+            state["account_name"] = verified_user or s["account_name"]
         limit_hit = self.ledger.today_success() >= self.plan["limits"]["fatal"]
         target_hit = self.target_progress(state)["remaining"] == 0
         state.update(old_browser)
         self.cp.state = self.s = state
-        if not s:
+        if not s or s.get("phase") == "finished":
             self.save()
         if limit_hit or target_hit:
             return self.halt("daily_limit" if limit_hit else "target_reached",
@@ -793,7 +866,7 @@ class Workflow:
                 self.s.update(tab_id=None, work_id=None, target_page=None, bridge_session="boss-submit-" + uuid4().hex[:18])
                 return self.open_first_source()
         except BrowserError as exc:
-            if not s or state.get("round_plan"):
+            if not s or state.get("round_plan") or s.get("phase") == "finished":
                 raise
             failed_driver = self.driver
             self.cp.state = self.s = s
@@ -1557,8 +1630,12 @@ class Workflow:
             s.get("stop_reason") == "daily_limit" and str(s.get("stop_at") or s["date"])[:10] < today)
         restartable = city_hold or day_hold or s.get("stop_reason") == "profile_changed"
         same_jd_batch = self._same_jd_batch()
+        verified_ack = self.args.ack_risk and (self.args.step == "init" or
+                                               s.get("serial_safety_incident", {}).get("acknowledged"))
+        if not same_jd_batch and verified_ack and self.args.step == "resume" and s["phase"] == "halted":
+            return self.init()
         resume_jd_hold = (same_jd_batch and s["phase"] == "halted"
-                          and ((s.get("stop_manual") and self.args.step == "init" and self.args.ack_risk)
+                          and ((s.get("stop_manual") and verified_ack)
                                or (s.get("stop_reason") == "target_reached" and s["jd_batch_stage"] in {"verify_window", "review"})))
         if s["phase"] in {"finished", "halted"} and not (restartable or resume_jd_hold or recheck_page):
             return {"phase":s["phase"], "code":s.get("stop_reason"), "next":self.next_step(),
@@ -1641,6 +1718,16 @@ class Workflow:
     def run(self):
         check_stop_requested()
         a, s = self.args, self.s
+        if a.step == "end-round":
+            return round_lifecycle.end(self)
+        if a.step == "init" and (getattr(a, "new_round", False) or s.get("phase") == "finished"):
+            return round_lifecycle.start(self)
+        if s.get("ended_explicitly"):
+            if a.step == "resume":
+                return {"phase": "finished", "next": "init", **self.target_progress()}
+            if a.step not in {"status", "reconcile", "finish", "doctor", "setup", "plan-status", "rules",
+                              "cache", "rule-stats", "import-history", "reset-failed"}:
+                raise ValueError("本轮已明确结束。新任务请使用 init。")
         revision_action = round_revision.route(self)
         if revision_action is not None:
             return revision_action
@@ -1667,9 +1754,11 @@ class Workflow:
             if batch_stop:
                 code = batch_stop["code"]
                 same_day = str(batch_stop.get("at", ""))[:10] == now().date().isoformat()
-                if is_location_stop(code, batch_stop.get("detail")):
+                if recheckable_profile_stop(code, batch_stop.get("detail")):
                     self.city_marker = batch_stop
-                elif (a.step == "init" and a.ack_risk and not (code == "daily_limit" and same_day)):
+                elif ((a.step == "init" and a.ack_risk or a.step == "resume" and
+                       s.get("serial_safety_incident", {}).get("acknowledged") and
+                       s["serial_safety_incident"]["code"] == code) and not (code == "daily_limit" and same_day)):
                     acknowledged_marker = batch_stop
                 else:
                     return {"code": code, "detail": batch_stop.get("detail", "独立批次已暂停，请先查看原页。"),
@@ -1681,6 +1770,10 @@ class Workflow:
             result["report"] = self.report()
             return result
         if a.step == "probe-read":
+            if s.get("serial_safety_incident"):
+                hold = s["serial_safety_incident"]
+                return {"code": hold["code"], "detail": hold.get("detail") or "原平台状态待核验",
+                        "next": "先恢复原轮并重验当前平台状态"}
             if (s.get("stop_reason") in {"risk_control", "auth_fail", "account_mismatch", "comm_limit", "daily_limit"}
                     and s.get("phase") in {"finished", "halted"}
                     and not is_location_stop(s.get("stop_reason"), s.get("stop_detail"))):
@@ -1768,6 +1861,10 @@ class Workflow:
             self.save()
             return {"next": self.next_step(), "detail": "已保留原轮进度，当前岗位按完整 JD 重新核查。"}
         try:
+            if a.step in {"init", "resume"}:
+                hold = self.recheck_serial_incident(acknowledged_marker)
+                if hold:
+                    return hold
             if s.get("pending_page") and a.step not in {"init", "resume"}:
                 raise ValueError("本轮页面筛选尚未完成，请执行 resume。")
             if ((self.city_marker or (s.get("target_page") or {}).get("applied_filters"))
@@ -1795,8 +1892,13 @@ class Workflow:
                     result.update(needs_user=not choices and self.s.get("jd_batch_stage") != "coverage_hold",
                                   retryable_job_ids=[item["jobId"] for item in choices],
                                   detail="当前档尚未核清。依据 blockers 选择仍可核查的项目，已发送项只能核账。")
-            if acknowledged_marker and result.get("page") and read_json(batch_stop_path) == acknowledged_marker:
+            serial_recovered = (self.s.get("serial_safety_incident") and a.step in {"init", "resume"} and
+                                not result.get("code") and self.s.get("phase") not in {"halted", "finished"})
+            if acknowledged_marker and (result.get("page") or serial_recovered) and read_json(batch_stop_path) == acknowledged_marker:
                 batch_stop_path.unlink(missing_ok=True)
+            if serial_recovered:
+                self.s.pop("serial_safety_incident")
+                self.cp.save(refresh_views=False)
             return result
         except BrowserError as exc:
             if self.s.get("round_plan"):

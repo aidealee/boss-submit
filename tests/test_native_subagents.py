@@ -59,6 +59,26 @@ class NativeSubagents(unittest.TestCase):
             self.join(batch, rows)
         self.fail("The bounded fixture sources did not reach the unified delivery queue")
 
+    def test_missing_search_account_holds_only_that_source_before_native_dispatch(self):
+        self.bridge.pages["replacement"] = ["other"]
+        self.start(strategy="adaptive")
+        dom = self.bridge.dom
+
+        def missing_on_one_source(tid, op, args):
+            page = dom(tid, op, args)
+            if op == "inspect" and "query=beta" in self.bridge.tabs[tid]["url"]:
+                page["user"] = ""
+            return page
+
+        with patch.object(self.bridge, "dom", side_effect=missing_on_one_source):
+            pending = self.step("subagent-dispatch")
+            self.assertNotIn("tickets", pending)
+            self.assertEqual("account_unverified", self.state["parallel"]["lanes"]["beta"]["code"])
+            self.assertNotIn("safety_source", self.state["parallel"])
+            batch = self.step("subagent-dispatch")
+        self.assertEqual({"alpha", "replacement"}, {ticket["keyword"] for ticket in batch["tickets"]})
+        self.assertFalse(self.bridge.contacts)
+
     def test_later_wave_reuses_completed_review_only_after_matching_the_live_card(self):
         self.bridge.pages = {"alpha": ["shared", "low"], "beta": ["high", "shared"]}
         self.start()
