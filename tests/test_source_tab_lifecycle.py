@@ -58,6 +58,12 @@ class BridgeTabs(Browser):
 
 
 class SourceTabLifecycle(unittest.TestCase):
+    def test_close_response_must_be_confirmed_by_browser_inventory(self):
+        bridge = BridgeTabs()
+        bridge.outside = [dict(bridge.tabs[17])]
+        self.assertFalse(bridge.close_idle_source(bridge.source, bridge.expected_user))
+        self.assertEqual([17], bridge.closed)
+
     def test_only_verified_idle_tab_is_closed_and_current_cursor_restored(self):
         bridge = BridgeTabs()
         self.assertTrue(bridge.close_idle_source(bridge.source, bridge.expected_user))
@@ -147,16 +153,14 @@ class ParkedSourceTabs(unittest.TestCase):
         self.original = self.state["tab_id"]
         self.review("approved")
 
-    def test_resume_after_closed_parked_tab_keeps_cursor_approvals_and_provenance(self):
+    def test_resume_after_user_closes_parked_tab_keeps_cursor_approvals_and_provenance(self):
         self.step("evolve")
-        self.assertEqual([self.original], self.closed)
+        self.assertEqual([], self.closed)
         saved_plan = self.state["cross_page"]
         self.assertNotIn(fixture.QUERY, saved_plan["finished_pages"])
         self.assertEqual(2, saved_plan["parked_sources"][fixture.QUERY]["progress"]["next_index"])
-        # Simulate interruption after the bridge confirmed closure but before the release flag was saved.
-        disk = Checkpoint(self.root)
-        del disk.state["source_tabs"][str(self.original)]["released"]
-        disk.save()
+        # The user closes the source independently; its saved ID still requires a fresh live match.
+        del self.site.tabs[self.original]
         self.step("next-batch")
         self.step("build-queue")
         self.step("next-batch")
@@ -197,3 +201,48 @@ class ParkedSourceTabs(unittest.TestCase):
         self.assertIn(self.original, self.site.tabs)
         self.assertEqual([], self.closed)
         self.assertEqual(self.original, self.state["target_page"]["tab_id"])
+
+    def test_user_retention_survives_switch_and_clear_releases_an_idle_source(self):
+        self.step("retain-tab", "--tab-id", str(self.original))
+        self.step("evolve")
+        self.assertEqual([], self.closed)
+        self.step("retain-tab", "--tab-id", str(self.original), "--clear-retention")
+        self.assertEqual([], self.closed)  # The pending approval still depends on it.
+        disk = Checkpoint(self.root)
+        disk.state["cross_page"]["candidates"]["approved"]["status"] = "confirmed"
+        disk.save()
+        self.step("resume")
+        self.assertEqual([self.original], self.closed)
+
+
+class SharedRecommendationTabs(unittest.TestCase):
+    def test_saved_retired_tabs_release_independently_of_new_dispatch_and_shared_url(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from source_lifecycle import cleanup
+
+        url = "https://www.zhipin.com/web/geek/jobs"
+        s = {"round_id": "round", "account_name": "account", "bridge_session": "session", "phase": "parallel_wait",
+             "parallel": {"lanes": {}}, "source_tabs": {}, "subagent_wave": {"tickets": [{"tab_id": 2}]},
+             "cross_page": {"candidates": {"approved": {"status": "ready", "source_url": url, "source_tab_id": 3}},
+                            "unread": {}, "conflicts": {}}, "retained_tab_ids": [4]}
+        for tid in range(1, 7):
+            kw = "" if tid == 1 else f"@recommend/{tid}"
+            src = dict(tab_id=tid, keyword=kw, url=url, session="session", created_in_round="round")
+            s["source_tabs"][str(tid)] = src
+            s["parallel"]["lanes"][kw] = dict(keyword=kw, target=src.copy(), status="parked")
+        db = Mock()
+        db.unresolved_round_attempts.return_value = [{"source_tab_id": 5, "source_url": url}]
+        s["cross_page"]["conflicts"] = {"held": [{"source_tab_id": 6, "source_url": url}]}
+        with TemporaryDirectory() as temp, patch("parallel_lanes.close_lane", return_value=True):
+            flow = SimpleNamespace(root=Path(temp), s=s, ledger=db, cp=Mock(), args=SimpleNamespace(daemon_url=None), log=Mock())
+            self.assertEqual([1], cleanup(flow)["closed"])
+            self.assertEqual("parked", s["parallel"]["lanes"][""]["status"])
+            db.unresolved_round_attempts.return_value = []
+            s["cross_page"]["conflicts"].clear()
+            s["cross_page"]["candidates"]["approved"]["status"] = "confirmed"
+            self.assertEqual([3, 5, 6], cleanup(flow)["closed"])
+            self.assertNotIn("released", s["source_tabs"]["2"])
+            self.assertNotIn("released", s["source_tabs"]["4"])

@@ -143,7 +143,7 @@ class OfflineDriver:
         page = self.resume()
         key = job["jobId"]
         assert job["source_tab_id"] == self.tab_id and job["source_url"] == page["url"]
-        assert key in self.site.pages[page["keyword"]]
+        assert key in page.get("mounted_ids", self.site.pages[page["keyword"]])
         self.site.events.append(("read", key, self.tab_id))
         if key in self.site.errors:
             raise BrowserError(self.site.errors[key], "Synthetic incomplete review")
@@ -693,7 +693,33 @@ class RoundWorkflow(unittest.TestCase):
         self.assertFalse(self.state["page"]["keyword_runs"][0]["exhausted"])
         self.assertEqual([], self.contacts())
 
-    def test_releases_finished_idle_search_after_new_binding_and_reopens_for_staged_candidate(self):
+    def test_single_reader_without_tiers_releases_the_previous_recommendation(self):
+        self.site.pages = {"": [], QUERY: []}
+        write_json(self.criteria, {"page_filters": self.filters})
+        original_open = OfflineDriver.open
+        closed = []
+        def open_owned(driver, *args, **kwargs):
+            info = original_open(driver, *args, **kwargs)
+            driver.created_tab_id = info["tabId"]
+            return info
+        def close(driver, source, account):
+            self.assertEqual(self.state["target_page"]["tab_id"], driver.tab_id)
+            self.assertNotEqual(driver.tab_id, source["tab_id"])
+            self.assertEqual(self.state["session_id"], source["created_in_round"])
+            self.assertEqual(source["saved_progress"]["seen_ids"], [])
+            self.assertEqual(self.state["source_tabs"][str(source["tab_id"])]["saved_progress"], source["saved_progress"])
+            closed.append(source["tab_id"])
+            return True
+        with patch.object(OfflineDriver, "open", open_owned), patch.object(OfflineDriver, "close_idle_source", close, create=True):
+            self.step("init", "--round-plan", str(self.criteria))
+            first = self.state["tab_id"]
+            self.step("next-batch")
+            self.step("evolve")
+            self.step("navigate-search", "--keyword", QUERY)
+            self.assertEqual([first], closed)
+            self.assertTrue(self.state["source_tabs"][str(first)]["released"])
+
+    def test_switch_releases_idle_search_but_keeps_approved_initial_window_when_search_reorders(self):
         # Capture closure at the bridge boundary, after reloading the actual checkpoint.
         self.site.pages.update({QUERY: ["rejected-card"], "second": ["rejected-card", "late-card"], "third": ["low-card"]})
         self.site.closed = []
@@ -739,16 +765,19 @@ class RoundWorkflow(unittest.TestCase):
             self.assertTrue(self.state["source_tabs"][str(first)]["released"])
             second = self.state["tab_id"]
             self.review(["late-card"])  # The original rejection still deduplicates.
+            self.site.tabs[second]["mounted_ids"] = list(self.site.pages["second"])
             self.step("evolve")
-            self.assertEqual([first, second], self.site.closed)
+            self.assertEqual([first], self.site.closed)
+            # A fresh visit to the very same search URL now has different first-page results.
+            self.site.pages["second"] = ["replacement-card"]
             third = self.state["tab_id"]
             self.review(["low-card"])
             self.step("seal-discovery")
             self.assertEqual("late-card", self.step("read")["job"]["jobId"])
-            new_second = self.state["tab_id"]
-            self.assertIn(("reopen", second, new_second), self.site.events)
-            self.assertEqual(second, self.state["cross_page"]["candidates"]["late-card"]["original_source_tab_id"])
+            self.assertEqual(second, self.state["tab_id"])
+            self.assertNotIn(third, self.site.closed)
+            self.assertFalse(any(event[0] == "reopen" for event in self.site.events))
             self.assertEqual([], self.contacts())
             self.step("decide")  # Synthetic delivery notice for the sole candidate on 'second'.
             self.assertEqual("low-card", self.step("read")["job"]["jobId"])
-            self.assertEqual([first, second, third, new_second], self.site.closed)
+            self.assertEqual([first, second], self.site.closed)

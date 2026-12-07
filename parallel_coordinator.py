@@ -23,8 +23,12 @@ def enabled(state):
 def next_step(state):
     phase = state.get("phase")
     if state.get("subagent_wave"):
+        if state.get("inflight"):
+            return "reconcile"
         if phase == "halted":
             return "subagent-cancel"
+        if state.get("jd_batch_stage") == "stream" and phase in {"queue", "decide"}:
+            return None
         from subagent_coordinator import next_step as native_step
         return native_step(state)
     if state.get("round_plan", {}).get("subagent_count") and phase not in {"halted", "finished"}:
@@ -133,8 +137,10 @@ def _params(flow, lane):
 
 def _sources(state):
     plan = state["cross_page"]
-    sources = list(plan["keywords"])
     recs = recommendation_keys(plan)
+    if plan.get("recommendation_only") or state["round_plan"].get("cross_page_priority", {}).get("recommendation_only"):
+        return recs
+    sources = list(plan["keywords"])
     if tiers.adaptive(state):
         sources.extend(recs)
     else:
@@ -325,6 +331,11 @@ def _merge(flow, lane, event):
 
 def _schedule(flow):
     s, pool = flow.s, flow.s["parallel"]
+    if s.get("drain_approved") and not s["cross_page"].get("retry"):
+        tiers.advance(flow)
+        return
+    if tiers.offer_stream(flow):
+        return
     pending = pool["pending_reviews"]
     if pending:
         item = next(iter(pending.values()))
@@ -336,10 +347,13 @@ def _schedule(flow):
     s.update(phase="parallel_discovery", jd_batch_stage=None, current_index=0, next_index=0,
              queue=[], current_jd=None, decision=None)
     plan = s["cross_page"]
+    if s.get("subagent_wave"):
+        return
     # Even an explicitly authorized immediate category is released only after
     # every semantic decision in this group has been merged by the one writer.
     immediate = [c for key, c in plan["candidates"].items() if c["status"] == "ready"
-                 and c["decision"].get("immediate_match") and key not in plan["conflicts"]]
+                 and c["decision"].get("immediate_match") and key not in plan["conflicts"]
+                 and tiers.quota_allows(flow, c["tier"])]
     if immediate:
         c = min(immediate, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]))
         s.update(phase="queue", jd_batch_stage="immediate", queue=[c["job"]], next_index=1,
@@ -540,7 +554,6 @@ def discover(flow):
     stop = Event()
     failure = None
     if ready:
-        finish_cleanup(flow, retired_only=True)
         reviews = dict(s.get("jd_reviews", {}))
         with ThreadPoolExecutor(max_workers=len(ready)) as workers:
             futures = {}
@@ -576,62 +589,6 @@ def discover(flow):
     _schedule(flow)
     flow.save()
     return _result(flow)
-
-
-def finish_cleanup(flow, *, retired_only=False):
-    s = flow.s
-    pool = s.get("parallel") or {}
-    wave = s.get("subagent_wave") or {}
-    leased_tabs = {t["tab_id"] for t in wave.get("tickets", [])}
-    if (wave and not retired_only) or s.get("inflight") or "safety_source" in pool or not s.get("account_name"):
-        return {"closed": []}
-    retiring = [lane for lane in pool.get("lanes", {}).values()
-                if (not retired_only or lane["status"] != "active") and lane.get("target")
-                and lane["target"].get("created_in_round") == s["round_id"]
-                and not lane["target"].get("released") and lane["target"].get("tab_id") not in leased_tabs]
-    if not retiring:
-        return {"closed": []}
-    protected = list(flow.ledger.unresolved_round_attempts(s["round_id"]))
-    cross_page = s["cross_page"]
-    protected.extend(src for sources in cross_page["conflicts"].values() for src in sources)
-    multiple_feeds = len(recommendation_keys(cross_page)) > 1
-    for key, candidate in cross_page["candidates"].items():
-        if candidate["status"] == "unconfirmed" and flow.ledger.reviewable_contacts(key):
-            protected.append(candidate)
-        elif retired_only and multiple_feeds and candidate["status"] in {"ready", "incomplete"}:
-            # Reopening a personalized recommendation URL can yield an entirely different feed.
-            if source_query(candidate["keyword"], cross_page) is None:
-                protected.append(candidate)
-    if retired_only and multiple_feeds:
-        protected.extend(src for src in cross_page.get("unread", {}).values()
-                         if source_query(src["keyword"], cross_page) is None)
-    if any(not row.get("source_url") for row in protected):
-        return {"closed": []}
-    closed, errors = [], []
-    for lane in retiring:
-        kw, target = lane["keyword"], lane["target"]
-        if any(row["source_url"] == target["url"] and (
-                str(row.get("source_tab_id")) not in s.get("source_tabs", {})
-                or row["source_tab_id"] == target["tab_id"]) for row in protected):
-            continue
-        try:
-            released = parallel_lanes.close_lane(lane, account=s["account_name"], daemon_url=flow.args.daemon_url,
-                                                 session=s["bridge_session"], round_id=s["round_id"])
-        except BrowserError as exc:
-            if exc.code not in LOCAL_STOPS:
-                if retired_only:
-                    _remember_stop(flow, lane, exc)
-                _mark_incident(flow, lane, exc)
-                errors.append({"keyword": kw, "code": exc.code, "detail": str(exc)})
-                return {"closed": closed, "errors": errors, "stop": exc.code}
-            errors.append({"keyword": kw, "code": exc.code})
-            continue
-        if released:
-            target["released"] = True
-            s["source_tabs"][str(target["tab_id"])]["released"] = True
-            closed.append(target["tab_id"])
-            flow.cp.save(refresh_views=False)
-    return {"closed": closed, "errors": errors}
 
 
 def dispatch(flow):

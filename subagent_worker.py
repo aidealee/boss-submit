@@ -1,5 +1,6 @@
 """A native child agent can read and review one explicitly leased page per wave."""
 from contextlib import ExitStack
+import job_review
 from copy import deepcopy
 import hashlib
 import json
@@ -110,8 +111,10 @@ class WaveStop:
             if (state.get("round_id") != self.path.parent.name or state.get("pending_revision")
                     or _generation(state) != self.generation):
                 raise ValueError("本轮要求已经修订。请停止使用旧工单，按主 Agent 的修订状态继续。")
-            self.checkpoint_stop = (state.get("phase") in {"halted", "finished", "sending"}
-                                    or state.get("inflight") or "safety_source" in (state.get("parallel") or {}))
+            parent_sending = state.get("phase") == "sending" or state.get("inflight")
+            self.checkpoint_stop = (state.get("phase") in {"halted", "finished"}
+                                    or (parent_sending and state.get("jd_batch_stage") != "stream")
+                                    or "safety_source" in (state.get("parallel") or {}))
             self.checkpoint_stamp = stamp
 
     def is_set(self):
@@ -360,7 +363,7 @@ def _poll_mailbox(path, lease, step, agent_id):
                     agent_id=agent_id, wave=current["wave"], next="submit" if platform_stop else "read")
     if wave:
         return reply("wait", "awaiting_join" if active_seed else "other_slots_active")
-    if state.get("cross_page", {}).get("early_delivery") or state.get("jd_batch_stage") == "immediate":
+    if state.get("cross_page", {}).get("early_delivery") or state.get("jd_batch_stage") in {"immediate", "stream"}:
         return reply("wait", "early_delivery")
     if phase == "tier_hold":
         return reply("wait", "tier_hold")
@@ -474,7 +477,10 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                 profile = load_run_profile(dict(state["profile_binding"]))
                 if _digest(profile) != request["profile_hash"]:
                     raise ValueError("分身读取后本轮画像发生变化。")
-            return {"status": "review", "slot": handle["slot"], "wave": handle["wave"], "job": event["jd"],
+            instruction = job_review.current(state, event["jd"]["jobId"])
+            profile = job_review.effective_profile(profile, instruction)
+            return {**({"job_requirement": instruction["reason"]} if instruction else {}),
+                    "status": "review", "slot": handle["slot"], "wave": handle["wave"], "job": event["jd"],
                     "jd_file": str(progress), "decision_file": str(path.parent / "decision.input.json"),
                     "instructions": decision_prompt(profile), "review_criteria": request["plan"].get("review_criteria", ""),
                     "tiers": request["plan"]["cross_page_priority"]["tiers"],

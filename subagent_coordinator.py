@@ -35,6 +35,39 @@ def _offer(flow):
             "subagent_count": flow.s["round_plan"]["subagent_count"], **flow.target_progress()}
 
 
+def wave_incident(state):
+    tickets = (state.get("subagent_wave") or {}).get("tickets", ())
+    if tickets:
+        directory = Path(tickets[0]["ticket"]).parents[1]
+        if (directory / "STOP").exists():
+            return {"code": "lane_cancelled", "detail": "本轮审核工单已撤回。"}
+        marker = next(directory.glob("incident-*.json"), None)
+        if marker:
+            return read_json(marker)
+
+
+def occupied_jobs(state, candidates):
+    """Do not revisit a leased tab or send an ID whose other observation is under review."""
+    leases = state["subagent_wave"]["tickets"]
+    busy_tabs = {t["tab_id"] for t in leases}
+    busy_ids = {c["job"]["jobId"] for c in candidates if c["source_tab_id"] in busy_tabs}
+    originals = {c["job"]["jobId"]: c for c in candidates}
+    for lane in state["parallel"]["lanes"].values():
+        for card in lane.get("pending", ()):
+            prior = originals.get(card["jobId"])
+            if (prior and card.get("source_tab_id") != prior["source_tab_id"]
+                    and not parallel_lanes._same_surface(prior["job"], card)):
+                busy_ids.add(card["jobId"])
+    for ticket in leases:
+        claim = ticket.get("claim_card") or {}
+        if claim.get("jobId"):
+            busy_ids.add(claim["jobId"])
+        event = (read_json(Path(ticket["ticket"]).with_name("observation.json")) or {}).get("event", {})
+        if event.get("job"):
+            busy_ids.add(event["job"]["jobId"])
+    return busy_ids
+
+
 def guard(flow):
     """An outstanding lease fences every other coordinator action, including finish and restart."""
     wave = flow.s.get("subagent_wave")
@@ -43,6 +76,26 @@ def guard(flow):
         raise ValueError("原工单组已结束或更替，请按当前 resume 继续。")
     if not wave:
         return None
+    s = flow.s
+    if step == "reconcile" and getattr(flow.args, "job_id", None):
+        # A verified receipt can release quota while independent readers still have leases.
+        return None
+    if s.get("inflight"):
+        if step in {"reconcile", "status"}:
+            return None
+        return {"next": "reconcile", "wave_id": wave["id"]}
+    if s.get("jd_batch_stage") == "stream" and s.get("phase") in {"queue", "decide"}:
+        if step in {"resume", "subagent-dispatch"}:
+            return {**_offer(flow), "next": flow.next_step()}
+        if step == "deliver-reviewed":
+            candidate = s["cross_page"]["candidates"].get(flow.args.job_id)
+            if not candidate or flow.job()["jobId"] != flow.args.job_id:
+                raise ValueError("指定的岗位与当前排定的即时投递岗位不符。")
+            if wave_incident(s) or flow.args.job_id in occupied_jobs(s, [candidate]):
+                return {**_offer(flow), "detail": "先汇入分身回执并复核来源或岗位。"}
+            return None
+        if step == "reconcile" and flow.round_wait():
+            return None
     if step == "subagent-cancel":
         return cancel(flow)
     if step == "subagent-inbox":
@@ -110,8 +163,6 @@ def dispatch(flow):
         pages._schedule(flow)
         flow.save()
         return pages._result(flow)
-    if not retry:
-        pages.finish_cleanup(flow, retired_only=True)
     wave = uuid4().hex
     tickets = []
     claimed = {}
@@ -412,7 +463,6 @@ def _renew(flow, wave):
     wave["tickets"].sort(key=lambda t: t["slot"])
     if result:
         flow.cp.save(refresh_views=False)
-        pages.finish_cleanup(flow, retired_only=True)
     return result
 
 
@@ -457,7 +507,7 @@ def pump(flow):
         # Keep the reporting ticket until all still-running readers acknowledge or the host cancels.
         return {**_offer(flow), "draining": "platform_stop", "waiting_for_slots": [t["slot"] for t in waiting]}
     old_drain = wave.get("draining")
-    if getattr(flow.args, "drain", False):
+    if s.get("drain_approved") or getattr(flow.args, "drain", False):
         wave["draining"] = "coordinator_request"
     if tickets:
         incidents = _import_results(flow, wave, tickets, outcomes, rows)
@@ -471,6 +521,7 @@ def pump(flow):
             wave["draining"] = "retry_complete"
         plan = s["cross_page"]
         if (any(c["status"] == "ready" and c["decision"].get("immediate_match") and k not in plan["conflicts"]
+                and tiers.quota_allows(flow, c["tier"])
                 for k, c in plan["candidates"].items()) or (plan.get("discovery_policy") and tiers.trigger(flow, "deliver", check_only=True))):
             wave["draining"] = "delivery_check"
         # A crash during page preparation must not revive an imported ticket.
@@ -480,7 +531,12 @@ def pump(flow):
     reports = [_receipt_summary(s, t, out) for t, out in zip(tickets, outcomes)]
     policy = s["cross_page"].get("discovery_policy") or {}
     manual = bool(tickets and (policy.get("switch_when") or policy.get("start_delivery_when", {}).get("condition")))
-    issued = [] if wave.get("draining") or manual else _renew(flow, wave)
+    offer = (not wave_incident(s) and tiers.offer_stream(flow))
+    if offer:
+        # Keep this candidate's original page free. Other registered readers
+        # retain their leases and can submit before the parent's next pump.
+        flow.cp.save(refresh_views=False)
+    issued = [] if wave.get("draining") or manual or offer else _renew(flow, wave)
     if tickets or issued:
         flow.log("subagent_pump", wave_id=wave["id"], completed=[t["slot"] for t in tickets],
                  renewed=[t["slot"] for t in issued], active=len(wave["tickets"]), draining=wave.get("draining"))
@@ -491,9 +547,48 @@ def pump(flow):
         pages._schedule(flow)
         flow.save()
         return {**pages._result(flow), "results": reports, "drained": True, "control_point": manual}
-    return {**_offer(flow), "results": reports, "renewed_slots": [t["slot"] for t in issued],
+    return {**_offer(flow), "next": flow.next_step() if offer else next_step(s),
+            "results": reports, "renewed_slots": [t["slot"] for t in issued],
             "waiting_for_slots": [t["slot"] for t in wave["tickets"]], "control_point": manual,
             "draining": wave.get("draining"), "parallel": pages.summary(s)}
+
+
+def stop_discovery(flow):
+    """Fence outstanding reads, accepting only already published and attested work."""
+    s, wave = flow.s, flow.s["subagent_wave"]
+    tickets = wave["tickets"]
+    if not workers.revoke(tickets, cancel=True):
+        return {"next": "drain-approved", "wave_id": wave["id"], "detail": "等待正在执行的只读页面操作退出。"}
+    roster = known_agents(s["parallel"])
+    completed, outcomes, rows = [], [], {}
+    unmatched = []
+    for ticket in tickets:
+        result = workers.read_result(ticket)
+        if result is None:
+            continue
+        slot = ticket["slot"]
+        identity = roster.get(str(slot))
+        if not identity or identity != result.get("agent_id"):
+            unmatched.append(ticket)
+            continue
+        row = {"slot": slot, "agent_id": identity, "receipt": result["receipt"]}
+        _verify(flow, ticket, result, row)
+        completed.append(ticket)
+        outcomes.append(result)
+        rows[slot] = row
+    held = s["phase"] == "halted"
+    incidents = _import_results(flow, wave, completed, outcomes, rows) if completed else []
+    if held:
+        s["phase"] = "halted"
+    wave["tickets"] = unmatched
+    if not unmatched:
+        del s["subagent_wave"]
+    _close_incidents(flow, incidents)
+    flow.save()
+    if unmatched:
+        return {**_offer(flow), "next": "subagent-join",
+                "detail": "仅余已交卷但未提前登记身份的工单，请用真实 Dot 句柄和回执汇总。"}
+    return None
 
 
 def cancel(flow):

@@ -315,6 +315,17 @@ class ParallelDiscovery(unittest.TestCase):
         self.assertIn(new, self.bridge.closed)
         self.assertEqual({self.bridge.user_tab}, set(self.bridge.tabs))
 
+    def test_releasing_last_used_page_does_not_block_the_next_candidates_own_tab(self):
+        self.bridge.pages = {"alpha": ["low"], "beta": ["high"]}
+        self.start(goal=2)
+        self.review_to_delivery()
+        tabs = {key: c["source_tab_id"] for key, c in self.state["cross_page"]["candidates"].items()}
+        self.assertEqual("high", self.step("read")["job"]["jobId"])
+        self.step("decide")
+        self.assertIn(tabs["high"], self.bridge.closed)
+        self.assertNotIn(tabs["low"], self.bridge.closed)
+        self.assertEqual("low", self.step("read")["job"]["jobId"])
+
     def test_crash_after_private_cursors_are_committed_resumes_saved_jds_without_rereading(self):
         self.start()
         with patch("parallel_coordinator._schedule", side_effect=RuntimeError("simulated process exit")):

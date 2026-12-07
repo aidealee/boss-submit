@@ -557,27 +557,4 @@ def close_lane(lane, *, account, session, round_id, daemon_url=None):
             lane.get("opening") or lane.get("pending_filter")):
         return False
     driver = _driver(lane, account, session, round_id, daemon_url)
-    tid, url = driver.tab_id, driver.expected_url
-
-    def disposable():
-        tabs = driver._command("list_tabs").get("tabs", [])
-        return any(row.get("tabId") == tid and row.get("borrowed") is False and row.get("active") is False
-                   and (driver.known_keep_metadata or "keep" in row) and not row.get("keep")
-                   and driver._page_key(row.get("url")) == url for row in tabs)
-
-    if not disposable():
-        return False
-    page = driver._op("inspect")
-    driver._check_bound_account(page.get("user"))
-    if driver._page_key(page.get("target_url")) != url or not disposable():
-        return False
-    # At this barrier no worker changes the session cursor. Select exactly the
-    # registered tab for older implementations and explicitly target the ID too.
-    selected = driver._command("attach_tab", {"tabId": tid})
-    if (selected.get("tabId") != tid or selected.get("borrowed") is not False or
-            driver._page_key(selected.get("url")) != url or not disposable()):
-        return False
-    reply = driver._command("close_tab", {"tabId": tid})
-    rows = driver._command("list_browser_tabs").get("tabs")
-    return bool(reply.get("success") and reply.get("closed") and isinstance(rows, list)
-                and all(t.get("tabId") != tid for t in rows))
+    return driver.close_idle_source(target, account, release_current=True)

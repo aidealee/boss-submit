@@ -64,6 +64,150 @@ def _preserve_receipt(flow):
                        detail="用户结束原轮时送达尚未确认，请凭原操作号核实。")
 
 
+def preserve_shortlist(previous, fresh):
+    """Bind re-review to the same approved IDs after an explicit criteria change."""
+    from copy import deepcopy
+    fresh["drain_approved"] = deepcopy(previous["drain_approved"])
+    if not fresh.get("cross_page") or not previous.get("cross_page"):
+        # Keep each original batch index so any later individual review retains the
+        # original operation ID and URL; superseded approvals cannot be used to send.
+        for key in ("queue", "page", "batch", "processed", "tab_id", "target_page", "borrowed_tab", "work_id"):
+            if key in previous:
+                fresh[key] = deepcopy(previous[key])
+        old_reviews = previous.get("jd_batch_reviews") or {}
+        fresh["jd_batch_reviews"] = {key: {"status": "incomplete"} for key in old_reviews}
+        ids = [key for key, row in old_reviews.items() if row.get("status") in {"approved", "immediate", "ready"}]
+        fresh["drain_approved"]["needs_review"] = ids
+        return
+    scope = fresh["cross_page"]
+    needed_tabs = set()
+    for key, candidate in previous["cross_page"]["candidates"].items():
+        if candidate["status"] not in {"ready", "incomplete"}:
+            continue
+        reason = "全轮要求已修订；原名单中的岗位须按新要求逐岗复审。"
+        updated = dict(candidate, status="incomplete", reason=reason)
+        scope["candidates"][key] = updated
+        scope["unread"][key] = updated
+        fresh.setdefault("jd_reviews", {})[key] = dict(jobId=key, status="incomplete", reason=reason,
+                                                      review_source=updated)
+        needed_tabs.add(str(candidate["source_tab_id"]))
+    needed_tabs.update(str(src["source_tab_id"]) for group in scope["conflicts"].values() for src in group)
+    for key in needed_tabs:
+        old = previous.get("source_tabs", {}).get(key)
+        if old:
+            fresh.setdefault("source_tabs", {})[key] = old
+            fresh.get("superseded_source_tabs", {}).pop(key, None)
+    if previous.get("parallel"):
+        fresh["parallel"] = deepcopy(previous["parallel"])
+        fresh["parallel"]["pending_reviews"] = {}
+
+
+def unsettled_contacts(flow):
+    s = flow.s
+    if s.get("round_id"):
+        return flow.ledger.pending_round_contacts(s["round_id"])
+    rows = flow.ledger.unresolved_attempts(session_id=s["session_id"])
+    return [{"jobId": row["jobId"], "operation_id": row["operation_id"]} for row in rows]
+
+
+def advance_approved(flow):
+    """Schedule only committed reviews. Discovery cursors stay available as unfinished evidence."""
+    import tiers
+    s = flow.s
+    if s.get("inflight") or s.get("subagent_wave") or s["phase"] == "halted":
+        return
+    plan = s.get("cross_page")
+    pending = unsettled_contacts(flow)
+    blockers = [{"kind": "unconfirmed", **row, "reason": "已尝试送达，须按原操作核账。"} for row in pending]
+    remaining = flow.target_progress()["remaining"]
+    job_blocks = []
+    if plan:
+        confirmed = flow.ledger.confirmed_job_ids()
+        quota = tiers.quota_snapshot(flow)
+        ready = []
+        for key, candidate in plan["candidates"].items():
+            if key in confirmed:
+                candidate.update(status="confirmed", reason="")
+                continue
+            status = candidate["status"]
+            if status == "confirmed":
+                continue
+            if status == "ready" and key not in plan["conflicts"]:
+                if not tiers.quota_allows(flow, candidate["tier"], quota):
+                    job_blocks.append(dict(kind="quota", jobId=key, reason="本轮已确认送达比例尚无该档额度。"))
+                else:
+                    ready.append(candidate)
+            elif key in plan["conflicts"] or status == "incomplete":
+                job_blocks.append(dict(kind="identity_conflict" if key in plan["conflicts"] else status,
+                                     jobId=key, reason=candidate.get("reason") or "原审批有待逐岗复核。"))
+        if remaining > len(pending) and ready:
+            candidate = min(ready, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]))
+            job = candidate["job"]
+            plan.update(current_tier=candidate["tier"], blockers=[])
+            s.update(phase="queue", jd_batch_stage="delivery", queue=[job], jd_batch_reviews={job["jobId"]: candidate},
+                     processed=[], next_index=1, current_index=0, jd_delivery_order=[1], current_jd=None, decision=None)
+            return
+        if remaining:
+            blockers.extend(job_blocks)
+        plan.update(current_tier=None, blockers=blockers)
+    elif remaining > len(pending):
+        # Preserve original indexes: single-source operation IDs include the batch and index.
+        approvals = [(i, s["jd_batch_reviews"].get(j["jobId"], {})) for i,j in enumerate(s["queue"], 1)
+                     if i not in s["processed"]]
+        indexes = [i for i, row in sorted(approvals, key=lambda pair: pair[1].get("decision", {}).get("priority", 0))
+                   if row.get("status") in {"approved", "immediate"}]
+        job_blocks = [dict(kind="incomplete", jobId=key, reason="本轮要求已修订，需重新审核该岗位。")
+                      for key in s["drain_approved"].get("needs_review", [])
+                      if s["jd_batch_reviews"].get(key, {}).get("status") == "incomplete"]
+        blockers.extend(job_blocks)
+        if indexes:
+            s.update(phase="queue", jd_batch_stage="delivery", jd_delivery_order=indexes, next_index=indexes[0],
+                     current_index=0, decision=None, current_jd=None)
+            return
+    s["drain_approved"]["blockers"] = blockers
+    s.update(phase="tier_hold" if blockers else "tier_done", jd_batch_stage="done",
+             next_index=0, current_index=0, decision=None, current_jd=None)
+
+
+def drain(flow):
+    s = flow.s
+    if not s or s.get("ended_explicitly"):
+        raise ValueError("需要尚未明确结束的原轮断点。")
+    if s.get("drain_approved") and s["phase"] == "finished":
+        return {"phase": "finished", "next": "init", **flow.target_progress()}
+    if not s.get("drain_approved"):
+        s["drain_approved"] = {"at": now().isoformat(), "reason": flow.args.reason or "只处理已有审批与待核回执"}
+        if not s.get("cross_page"):
+            s["drain_approved"]["needs_review"] = [key for key, row in s.get("jd_batch_reviews", {}).items()
+                                                    if row.get("status") in {"approved", "immediate"}]
+        flow.log("drain_approved", phase=s["phase"])
+    marker = s["drain_approved"]
+    if s.get("pending_page"):
+        marker["pending_page"] = s.pop("pending_page")
+    flow.cp.save(refresh_views=False)
+    if s.get("inflight"):
+        if s.get("subagent_wave"):
+            from subagent_worker import revoke
+            revoke(s["subagent_wave"]["tickets"], cancel=True)
+        return {"phase": s["phase"], "next": "reconcile", **flow.target_progress()}
+    if s.get("subagent_wave"):
+        from workflow import digest
+        if digest(flow.load_config()) != s.get("profile_hash"):
+            return flow.halt("profile_changed", "已保存收尾要求；原工单的画像待核实。")
+        import subagent_coordinator
+        try:
+            wait = subagent_coordinator.stop_discovery(flow)
+        except BrowserError as exc:
+            return flow.halt(exc.code, str(exc))
+        if wait:
+            return wait
+    if s["phase"] == "halted":
+        return {"phase": "halted", "next": flow.next_step(), "code": s.get("stop_reason"), **flow.target_progress()}
+    advance_approved(flow)
+    flow.save()
+    return {"phase": s["phase"], "next": flow.next_step(), "drain_approved": marker, **flow.target_progress()}
+
+
 def end(flow):
     s = flow.s
     if not s or s.get("ended_explicitly"):
@@ -116,6 +260,18 @@ def start(flow):
         result = end(flow)
         if result.get("code"):
             return result
+    # start may end and replace the old checkpoint inside a single CLI step.
+    # Release its idle tabs while its ownership and receipt evidence are still available.
+    if s.get("phase") == "finished" and s.get("account_name") and s.get("source_tabs"):
+        from source_lifecycle import cleanup
+        try:
+            cleanup(flow)
+        except BrowserError as exc:
+            flow.log("prior_round_cleanup", code=exc.code, detail=exc.detail)
+            if exc.code in PLATFORM:
+                incident = s.get("revision_cleanup_incident") or {"code": exc.code, "detail": exc.detail}
+                s.setdefault("ending_incidents", []).append(incident)
+                flow.cp.save(refresh_views=False)
     marker_path = flow.root / "batch_delivery_stop.json"
     marker = read_json(marker_path)
     stops = _stops(s, marker)

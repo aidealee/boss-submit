@@ -138,15 +138,19 @@ def _reviewable_contact(row):
     return row["status"] in {"skipped", "failed"} and any(word in detail for word in CONTACT_HISTORY_TEXT)
 
 
-def _confirmed_round_count(successes, round_id):
-    earlier_contacts, confirmed = set(), set()
+def _confirmed_round_receipts(successes, round_id):
+    earlier_contacts, confirmed = set(), {}
     for row in successes:
         job_id = row["jobId"]
         if row.get("round_id") != round_id:
             earlier_contacts.add(job_id)
         elif job_id not in earlier_contacts and is_confirmed_delivery(row):
-            confirmed.add(job_id)
-    return len(confirmed)
+            confirmed.setdefault(job_id, row)
+    return confirmed
+
+
+def _confirmed_round_count(successes, round_id):
+    return len(_confirmed_round_receipts(successes, round_id))
 
 
 class Ledger:
@@ -451,11 +455,14 @@ class Ledger:
         rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE outcome='success'")
         return rows[0][0] if rows else 0
 
-    def confirmed_round_success(self, round_id):
+    def confirmed_round_receipts(self, round_id):
         if not round_id:
-            return 0
+            return {}
         saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
-        return _confirmed_round_count((json.loads(row[0]) for row in saved), round_id)
+        return _confirmed_round_receipts((json.loads(row[0]) for row in saved), round_id)
+
+    def confirmed_round_success(self, round_id):
+        return len(self.confirmed_round_receipts(round_id))
 
     def confirmed_legacy_session(self, session_id):
         # Group the original session under a temporary key for counting only.

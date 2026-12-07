@@ -76,6 +76,37 @@ class RoundTiers(unittest.TestCase):
         self.assertEqual(("tier_done", 0), (self.s["phase"], self.s["next_index"]))
         self.assertNotEqual("后序", self.plan["current_tier"])
 
+    def test_approved_fill_tier_runs_during_early_delivery_despite_unrelated_unread_job(self):
+        self.plan.update(early_delivery={"action": "deliver"},
+                         discovery_policy={"start_delivery_when": {"fill_tiers": ["后序"]}})
+        self.stage("ready-job", "后序")
+        self.s["jd_reviews"]["unread-job"] = {"jobId": "unread-job", "status": "incomplete", "reason": "partial JD"}
+        tiers.advance(self.flow)
+        self.assertEqual("ready-job", self.s["queue"][0]["jobId"])
+        self.assertEqual("incomplete", self.s["jd_reviews"]["unread-job"]["status"])
+
+    def test_conflict_reread_requires_same_current_id_and_observed_identity_on_both_tabs(self):
+        original = dict(self.stage("shared", "先序"), title="Original title", company="Employer")
+        old = tiers.review_source(self.s, original)
+        new = tiers.review_source(self.s, dict(original, title="Updated title", source_tab_id=3))
+        self.plan["conflicts"]["shared"] = [old, new]
+        driver = Mock()
+        self.flow.browser = lambda: driver
+        self.flow.restore_candidate_source = Mock()
+        current = {"jobId": "shared", "job_title": "Updated title", "company": "Employer",
+                   "account_name": "account", "jd_text": "Current complete duties"}
+        driver.align_card.return_value = {"jobId": "shared", "title": "Unrelated title", "company": "Employer"}
+        driver.read_complete.side_effect = lambda job: current if job["title"] == "Updated title" else self._identity_error()
+        self.assertTrue(tiers.recheck_conflict(self.flow, "shared"))
+        driver.align_card.return_value["title"] = "Updated title"
+        self.assertIsNone(tiers.recheck_conflict(self.flow, "shared"))
+        self.assertEqual("Updated title", self.plan["unread"]["shared"]["job"]["title"])
+        self.assertNotIn("shared", self.plan["candidates"])
+
+    @staticmethod
+    def _identity_error():
+        raise BrowserError("job_identity_unverified", "registered title changed")
+
     def test_uncertified_page_and_unidentified_job_prevent_downgrade(self):
         self.stage("lower", "后序")
         self.end(verified=False)

@@ -129,6 +129,27 @@ def _discovery_policy(spec, tiers):
     return result
 
 
+def _delivery_policy(spec, tiers):
+    def members(values, name):
+        names = ordered_names(values, name)
+        if not names or any(name not in tiers for name in names):
+            raise ValueError(f"{name} 须使用本轮声明的一个或多个档位。")
+        return [name for name in tiers if name in names]
+
+    policy = {}
+    if "immediate_tiers" in spec:
+        policy["immediate_tiers"] = members(spec["immediate_tiers"], "immediate_tiers")
+    if "confirmed_share" in spec:
+        share = spec["confirmed_share"]
+        _fields(share, ("tiers", "gt_percent"), "本轮确认送达占比")
+        percent = share.get("gt_percent")
+        if type(percent) not in (int, float) or not 0 <= percent < 100:
+            raise ValueError("严格超过的百分比须在 0（含）到 100（不含）之间。")
+        policy["confirmed_share"] = {"tiers": members(share.get("tiers"), "confirmed_share.tiers"),
+                                     "gt_percent": percent}
+    return policy
+
+
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
     _fields(value, ("page_filters", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count"), "本轮计划")
@@ -197,7 +218,8 @@ def validate_round_plan(value):
     if "cross_page_priority" in value or coordinated:
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
-                       "switch_count_basis", "switch_when", "start_delivery_when", "recommendation_only", "recommendation_pages"),
+                       "switch_count_basis", "switch_when", "start_delivery_when", "recommendation_only",
+                       "recommendation_pages", "immediate_tiers", "confirmed_share"),
                 "cross_page_priority")
         implicit_sources = coordinated or spec.get("recommendation_only") is True
         tiers = ordered_names(spec.get("tiers", ["默认"] if implicit_sources else None), "tiers")
@@ -208,6 +230,7 @@ def validate_round_plan(value):
         if "recommendation_pages" in priority and not result.get("page_filters", {}).get("recommend"):
             raise ValueError("请在 page_filters.recommend 列出本轮各推荐页须核实的筛选条件。")
         priority.update(_discovery_policy(spec, tiers))
+        priority.update(_delivery_policy(spec, tiers))
         # Leave omitted fields absent so reloading an existing round file can
         # still match its pre-upgrade checkpoint exactly.
         if "source_strategy" in spec:

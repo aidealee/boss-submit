@@ -24,7 +24,7 @@ def from_scope(scope):
     adaptive_default = not scope.get("recommendation_only") or "start_delivery_when" in scope
     plan = new(scope["tiers"], scope["keywords"], include_recommendation=scope.get("include_recommendation", True),
                adaptive=scope.get("source_strategy", "adaptive" if adaptive_default else "fixed") == "adaptive")
-    for field in ("recommendation_pages", "recommendation_only"):
+    for field in ("recommendation_pages", "recommendation_only", "immediate_tiers", "confirmed_share"):
         if field in scope:
             plan[field] = scope[field]
     policy = {key: scope[key] for key in ("switch_after_no_new_top", "switch_count_basis",
@@ -67,6 +67,8 @@ def adaptive(state):
 
 
 def _sources(plan):
+    if plan.get("recommendation_only"):
+        return recommendation_keys(plan)
     return [*plan["keywords"], *recommendation_keys(plan)]
 
 
@@ -185,6 +187,88 @@ def _ready_counts(state):
     return counts
 
 
+def quota_snapshot(flow):
+    """Use the receipt's tier at send time, including manually reconciled attempts."""
+    s = flow.s
+    rule = s.get("cross_page", {}).get("confirmed_share")
+    if not rule:
+        return None
+    group = set(rule["tiers"])
+    rows = flow.ledger.confirmed_round_receipts(s["round_id"])
+    pending_outside = {row["jobId"] for row in flow.ledger.unresolved_round_attempts(s["round_id"])
+                       if row["jobId"] not in rows and row.get("tier") not in group}
+    return {"in_group": sum(row.get("tier") in group for row in rows.values()),
+            "total": len(rows) + s.get("legacy_round_confirmed", 0),
+            "reserved_outside": len(pending_outside)}
+
+
+def quota_allows(flow, tier, snapshot=None):
+    rule = flow.s.get("cross_page", {}).get("confirmed_share")
+    if not rule or tier in rule["tiers"]:
+        return True
+    counts = snapshot if snapshot is not None else quota_snapshot(flow)
+    # Unknown group receipts never grant credit. Unsettled outside sends can
+    # consume credit already reserved for them even if they confirm later.
+    possible_total = counts["total"] + counts["reserved_outside"] + 1
+    return counts["in_group"] * 100 > Decimal(str(rule["gt_percent"])) * possible_total
+
+
+def offer_stream(flow):
+    """Offer one already-reviewed job on a free source; leave quota-held candidates ready."""
+    s = flow.s
+    plan = s.get("cross_page") or {}
+    immediate = plan.get("immediate_tiers")
+    if not immediate or s.get("drain_approved") or s.get("inflight") or plan.get("retry"):
+        return False
+    options = [c for key, c in plan["candidates"].items()
+               if c["status"] == "ready" and c["tier"] in immediate and key not in plan["conflicts"]]
+    if not options or not flow.target_progress()["remaining"] or flow.round_wait():
+        return False
+    quota = quota_snapshot(flow)
+    blocked = flow.ledger.seen_job_ids(c["job"]["jobId"] for c in options)
+    if s.get("subagent_wave"):
+        from subagent_coordinator import occupied_jobs
+        blocked.update(occupied_jobs(s, options))
+    eligible = (c for c in options if c["job"]["jobId"] not in blocked and quota_allows(flow, c["tier"], quota))
+    candidate = min(eligible, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]), default=None)
+    if not candidate:
+        return False
+    if not s.get("parallel") and "stream_return" not in plan:
+        # Save the reviewed position with its exact source. Delivery may revisit a
+        # previously quota-held candidate from a different tab.
+        if s.get("pending_page") or s["phase"] in {"tier_hold", "tier_discovery", "tier_next_page"}:
+            plan["stream_return"] = {"phase": s["phase"], "jd_batch_stage": s["jd_batch_stage"],
+                                     "pending_page": s.pop("pending_page", None)}
+        else:
+            if s["phase"] in {"decide", "judgment"}:
+                s["phase"] = "queue"
+            flow.park_source()
+            plan["stream_return"] = {"phase": "tier_next_page", "jd_batch_stage": None,
+                                     "pending_page": {"keyword": s["page"]["current_keyword"]}}
+    job = candidate["job"]
+    plan["current_tier"] = candidate["tier"]
+    s.update(phase="queue", jd_batch_stage="stream", queue=[job], jd_batch_reviews={job["jobId"]: candidate},
+             next_index=1, current_index=0, jd_delivery_order=[1], processed=[], current_jd=None, decision=None)
+    return True
+
+
+def continue_stream(flow):
+    s = flow.s
+    s["cross_page"]["current_tier"] = None
+    if s.get("drain_approved"):
+        advance(flow)
+    elif s.get("parallel"):
+        from parallel_coordinator import _schedule
+        _schedule(flow)
+    elif not offer_stream(flow):
+        s.update(s["cross_page"].pop("stream_return"), queue=[], current_jd=None, decision=None,
+                 next_index=0, current_index=0)
+        if s.get("pending_page") is None:
+            s.pop("pending_page", None)
+        if s["phase"] == "tier_hold" and s["jd_batch_stage"] != "coverage_hold":
+            advance(flow)
+
+
 def trigger(flow, kind, reason=None, *, check_only=False):
     """Persist this boundary before switching lists or replacing the live queue for a delivery wave."""
     state, plan = flow.s, flow.s["cross_page"]
@@ -298,8 +382,11 @@ def conflicting_card(state, prior, card):
     if mismatches:
         sources = plan["conflicts"].setdefault(key, [origin])
         observation = review_source(state, card)
-        if not any((item["source_tab_id"], item["source_url"]) ==
-                   (observation["source_tab_id"], observation["source_url"]) for item in sources):
+        def identity(item):
+            job = item["job"]
+            return (item["source_tab_id"], item["source_url"], display_name_key(job.get("title")),
+                    display_name_key(job.get("company")))
+        if not any(identity(item) == identity(observation) for item in sources):
             sources.append(observation)
     return key in plan["conflicts"]
 
@@ -322,9 +409,14 @@ def stage(flow, job, jd, decision, status):
 def skip(flow, job, status, detail):
     state, key = flow.s, job["jobId"]
     plan = state["cross_page"]
-    if state["jd_batch_stage"] in {"immediate", "delivery"}:
-        candidate = plan["candidates"][key]
-        candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
+    if state["jd_batch_stage"] in {"immediate", "delivery", "stream"}:
+        candidate = plan["candidates"].get(key)
+        if candidate and candidate["status"] not in {"confirmed", "unconfirmed"}:
+            candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
+        elif not candidate and status == "incomplete":
+            prior = state.get("jd_reviews", {}).get(key, {}).get("review_source")
+            if prior:
+                plan["unread"][key] = {**prior, "reason": str(detail)}
     elif status == "incomplete":
         plan["unread"][key] = {**review_source(state, job), "reason": str(detail)}
         if key in plan["candidates"]:
@@ -333,7 +425,7 @@ def skip(flow, job, status, detail):
 
 def note_outcome(flow, row):
     state = flow.s
-    if not enabled(state) or state.get("jd_batch_stage") not in {"immediate", "delivery"}:
+    if not enabled(state) or state.get("jd_batch_stage") not in {"immediate", "delivery", "stream"}:
         return
     candidate = state["cross_page"]["candidates"][row["jobId"]]
     candidate.update(status="confirmed" if is_confirmed_delivery(row) else "unconfirmed",
@@ -377,7 +469,35 @@ def end_window(flow):
     """Finish a reviewed batch without releasing contacts while any source is open."""
     state = flow.s
     plan = state["cross_page"]
-    if plan.pop("retry", None) is not None:
+    retry = plan.pop("retry", None)
+    if retry is not None:
+        from job_review import restore_cursor
+        saved = restore_cursor(flow)
+        if saved and not state.get("drain_approved") and saved.get("jd_batch_stage") == "stream":
+            continue_stream(flow)
+            return
+        if (saved and not state.get("drain_approved") and saved["phase"] not in {"tier_hold", "tier_done"}
+                and saved.get("jd_batch_stage") != "delivery"):
+            # Keep the other source's work and decisions. Its own binding is rechecked on entry.
+            key = retry["job"]["jobId"]
+            if any(item["jobId"] == key for item in state["queue"]):
+                candidate = plan["candidates"].get(key)
+                fresh = candidate or {"status": state["jd_reviews"][key]["status"]}
+                state["jd_batch_reviews"][key] = fresh
+                if saved.get("jd_batch_stage") == "immediate" and state["queue"][state["next_index"] - 1]["jobId"] == key:
+                    if not candidate or candidate["status"] != "ready" or not candidate["decision"].get("immediate_match"):
+                        state.update(phase="queue", jd_batch_stage="review")
+                    else:
+                        state["phase"] = "queue"
+            state.update(current_jd=None, decision=None)
+            if state["phase"] in {"judgment", "decide"}:
+                state["phase"] = "queue"
+            if offer_stream(flow):
+                return
+            if state["phase"] == "queue" and state.get("jd_batch_stage") == "review":
+                from full_jd import advance as advance_review
+                advance_review(flow)
+            return
         advance(flow)
         return
     state.update(next_index=0, current_index=0, jd_batch_stage="done", jd_delivery_order=[])
@@ -412,6 +532,9 @@ def advance(flow):
     plan = state["cross_page"]
     if state.get("inflight") or state.get("phase") == "halted":
         return
+    if state.get("drain_approved"):
+        from round_lifecycle import advance_approved
+        return advance_approved(flow)
     confirmed = flow.ledger.confirmed_job_ids()
     pending_by_tier = {tier: [] for tier in plan["tiers"]}
     for key, candidate in plan["candidates"].items():
@@ -436,6 +559,9 @@ def advance(flow):
     plan.update(blockers=[], current_tier=None)
     allowed = ([plan["tiers"][0], *plan["discovery_policy"]["start_delivery_when"].get("fill_tiers", [])]
                if early else plan["tiers"])
+    quota = quota_snapshot(flow)
+    quota_holds = []
+    local_holds = []
     for tier in plan["tiers"]:
         pending = pending_by_tier[tier]
         if tier not in allowed:
@@ -447,7 +573,11 @@ def advance(flow):
         if not pending and not unknown:
             continue
         plan["current_tier"] = tier
-        eligible = (c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"])
+        eligible = [c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"]]
+        if eligible and not quota_allows(flow, tier, quota):
+            quota_holds.extend({"kind": "quota", "jobId": c["job"]["jobId"], "reason": "待本轮确认送达占比允许此档。"}
+                               for c in eligible)
+            continue
         rank = (lambda c: (c["priority"], c["job"]["jobId"])) if state.get("parallel") else (lambda c: c["priority"])
         candidate = min(eligible, key=rank, default=None)
         if candidate is not None:
@@ -458,7 +588,18 @@ def advance(flow):
             return
         blockers = [{"kind": c["status"], "jobId": c["job"]["jobId"], "reason": c["reason"],
                      "operation_id": c.get("operation_id")} for c in pending if c["job"]["jobId"] not in plan["conflicts"]]
-        _hold(state, unknown + blockers)
+        if early and all(row.get("jobId") for row in unknown) and all(row["kind"] == "incomplete" for row in blockers):
+            # These are identifiable, uncontacted jobs. Keep them for their own
+            # rechecks while offering other expressly authorized fill tiers.
+            local_holds.extend(blockers)
+            continue
+        _hold(state, unknown + local_holds + blockers)
+        return
+    if early and (unknown or local_holds):
+        _hold(state, unknown + local_holds + quota_holds)
+        return
+    if quota_holds and not early:
+        _hold(state, quota_holds + unknown)
         return
     if early:
         del plan["early_delivery"]
@@ -476,6 +617,50 @@ def retryable_reviews(state):
     plan = state["cross_page"]
     return [item for item in plan["blockers"] if item.get("jobId") and
             (item["kind"] in {"identity_conflict", "incomplete"} or item["jobId"] in plan["unread"])]
+
+
+def recheck_conflict(flow, key):
+    state = flow.s
+    plan = state["cross_page"]
+    sources = plan["conflicts"][key]
+    evidence = []
+    verified = []
+    # A stale name on the first source is not authoritative. Each live source
+    # must match a previously observed identity for this ID and agree on the JD.
+    for source in sources:
+        flow.restore_candidate_source(source)
+        job = source["job"]
+        try:
+            try:
+                jd = flow.browser().read_complete(job)
+            except BrowserError as exc:
+                if exc.code != "job_identity_unverified":
+                    raise
+                # Retry only with new visible evidence on the same ID. A new name
+                # must match another identity we actually recorded for this job.
+                mounted = flow.browser().align_card({"jobId": key})
+                if not isinstance(mounted, dict) or mounted.get("jobId") != key:
+                    return str(exc)
+                names = tuple(display_name_key(mounted.get(k)) for k in ("title", "company"))
+                known = {tuple(display_name_key(row["job"].get(k)) for k in ("title", "company")) for row in sources}
+                if not all(names) or names not in known or names == tuple(display_name_key(job.get(k)) for k in ("title", "company")):
+                    return str(exc)
+                job = dict(job, title=mounted["title"], company=mounted["company"])
+                jd = flow.browser().read_complete(job)
+        except BrowserError as exc:
+            if exc.code in {"incomplete_jd", "job_identity_unverified", "stale_job"}:
+                return str(exc)
+            raise
+        verified.append(dict(source, job=job))
+        evidence.append(dict(jd, salary=jd.get("salary_decrypted") or jd.get("salary")))
+    if any(not same_reviewed_job(evidence[0], item) for item in evidence[1:]):
+        return "各来源重新读取的岗位、账号、职责或审核字段仍不一致。"
+    del plan["conflicts"][key]
+    plan["candidates"].pop(key, None)
+    plan["unread"][key] = verified[0]
+    state.setdefault("jd_reviews", {}).setdefault(key, {"jobId": key}).update(
+        status="incomplete", reason="各来源身份已复核，等待按当前完整 JD 重审。")
+    return None
 
 
 def resume(flow):
@@ -502,30 +687,11 @@ def resume(flow):
         key = blocker.get("jobId")
         source = plan["unread"].get(key)
         if blocker["kind"] == "identity_conflict":
-            sources = plan["conflicts"][key]
-            original = sources[0]
-            evidence = []
-            for source in sources:
-                try:
-                    flow.restore_candidate_source(source)
-                    expected_job = dict(source["job"], title=original["job"].get("title"), company=original["job"].get("company"))
-                    jd = flow.browser().read_complete(expected_job)
-                except BrowserError as exc:
-                    if exc.code not in {"incomplete_jd", "job_identity_unverified", "stale_job"}:
-                        raise
-                    blocker["reason"] = str(exc)
-                    break
-                evidence.append(dict(jd, salary=jd.get("salary_decrypted") or jd.get("salary")))
-            if len(evidence) != len(sources):
+            reason = recheck_conflict(flow, key)
+            if reason:
+                blocker["reason"] = reason
                 continue
-            if any(not same_reviewed_job(evidence[0], item) for item in evidence[1:]):
-                blocker["reason"] = "各来源重新读取的岗位、账号、职责或审核字段仍不一致。"
-                continue
-            del plan["conflicts"][key]
-            plan["candidates"].pop(key, None)
-            source = original
-            plan["unread"][key] = original
-            state["jd_reviews"][key].update(status="incomplete", reason="各来源身份已复核，等待按当前完整 JD 重审。")
+            source = plan["unread"][key]
         if not source and blocker["kind"] == "incomplete":
             source = plan["candidates"].get(key)
         if source:
@@ -624,6 +790,9 @@ def summary(state):
             "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
             "source_strategy": plan.get("source_strategy", "fixed"),
             "include_recommendation": plan.get("include_recommendation", True)}
+    for key in ("immediate_tiers", "confirmed_share"):
+        if key in plan:
+            info[key] = plan[key]
     if adaptive(state) or plan.get("deferred_keywords"):
         exclude = None
         if (state.get("target_page") and state.get("phase") in {"confirm", "batch", "build", "queue", "judgment", "decide"}

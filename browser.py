@@ -317,8 +317,24 @@ class Browser:
         if worker_tab is not None or self.tab_id is not None:
             # An existing session-bound tab can witness its own browser without
             # an extra list/attach on a second session. A child never probes another tab.
-            reply = self._request("/command", {"session": self.session, "action": "evaluate",
-                                  "args": {"tabId": worker_tab if worker_tab is not None else self.tab_id, "code": CHROME_KIND_JS}})
+            try:
+                reply = self._request("/command", {"session": self.session, "action": "evaluate",
+                                      "args": {"tabId": worker_tab if worker_tab is not None else self.tab_id, "code": CHROME_KIND_JS}})
+            except HTTPError as exc:
+                # A coordinator can recover a missing tab via the existing Chrome
+                # witness checks. Workers cannot use another tab as a witness.
+                if worker_tab is not None or exc.code != 502:
+                    raise
+                try:
+                    issue = json.loads(exc.read(4096)).get("error", {})
+                except (ValueError, OSError, AttributeError):
+                    issue = {}
+                missing = f'session "{self.session}" has no tab {self.tab_id} — call list_tabs to see its tabs'
+                if not isinstance(issue, dict) or issue.get("code") != "tool_error" or issue.get("message") != missing:
+                    raise
+                # This only resets the browser witness. The saved page, account
+                # and platform checks still govern source recovery.
+                reply = {}
             brand = (reply.get("data") or {}).get("value") if reply.get("ok") else None
         else:
             brand = self._tab_brand(cached_tab) if cached_tab is not None else None
@@ -564,11 +580,11 @@ class Browser:
             return {**tab, **page, "workId": self.work_id, "list_unloaded": True}
         raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
 
-    def close_idle_source(self, source, account):
-        """Close only the registered, inactive task tab after the next source is bound."""
+    def close_idle_source(self, source, account, *, release_current=False):
+        """Release an idle tab by its binding and verify disappearance from the whole browser."""
         tid = source["tab_id"]
         url = self._page_key(source["url"])
-        if (not self.tab_id or type(tid) is not int or tid == self.tab_id or not url
+        if (not self.tab_id or type(tid) is not int or (tid == self.tab_id and not release_current) or not url
                 or not account or self.expected_user != account or self.session != source["session"]):
             return False
 
@@ -580,7 +596,14 @@ class Browser:
         def still_idle():
             return any(disposable(tab) for tab in self._command("list_tabs").get("tabs", []))
 
-        if not still_idle():
+        owned = self._command("list_tabs").get("tabs")
+        if not isinstance(owned, list):
+            raise BrowserError("bridge_error", "无法核实本会话的标签列表。")
+        if not any(disposable(tab) for tab in owned):
+            if source.get("created_in_round") and all(tab.get("tabId") != tid for tab in owned):
+                # A previous close may have succeeded just before checkpointing.
+                visible = self._command("list_browser_tabs").get("tabs")
+                return isinstance(visible, list) and all(tab.get("tabId") != tid for tab in visible)
             return False
         current = (self.tab_id, self.borrowed_tab, self.expected_url, self.page_filters)
         try:
@@ -601,8 +624,9 @@ class Browser:
                 return False
             # attach_tab selects the legacy cursor; the ID also targets newer daemons.
             closed = self._command("close_tab", {"tabId": tid})
-            return (closed.get("success") is True and closed.get("closed") is True
-                    and all(tab.get("tabId") != tid for tab in self._command("list_tabs").get("tabs", [])))
+            rows = self._command("list_browser_tabs").get("tabs")
+            return (closed.get("success") is True and closed.get("closed") is True and isinstance(rows, list)
+                    and all(tab.get("tabId") != tid for tab in rows))
         except BrowserError as exc:
             if exc.code != "bridge_error":
                 raise
@@ -617,9 +641,10 @@ class Browser:
             return False
         finally:
             self.tab_id, self.borrowed_tab, self.expected_url, self.page_filters = current
-            selected = self._command("attach_tab", {"tabId": self.tab_id})
-            if selected.get("tabId") != self.tab_id or self._page_key(selected.get("url")) != self.expected_url:
-                raise BrowserError("stale_page", "收起旧搜索页后无法核实当前来源标签和地址。")
+            if self.tab_id != tid:
+                selected = self._command("attach_tab", {"tabId": self.tab_id})
+                if selected.get("tabId") != self.tab_id or self._page_key(selected.get("url")) != self.expected_url:
+                    raise BrowserError("stale_page", "收起旧页后无法核实当前来源标签和地址。")
 
     def resume(self):
         page = self._verified_page()

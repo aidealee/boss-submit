@@ -1,16 +1,47 @@
 """Exercise the real workflow, checkpoint and ledger using a read-only page fixture."""
 import hashlib
+from contextlib import ExitStack
+from io import BytesIO
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from browser import Browser, BrowserError
 from scripts.serial_loop import parser
 from storage import Checkpoint, now, read_json, write_json
 from workflow import Workflow
+
+
+class DetachedChromeWitness(unittest.TestCase):
+    @staticmethod
+    def missing(message):
+        payload = json.dumps({"error": {"code": "tool_error", "message": message}}).encode()
+        return HTTPError("http://localhost/command", 502, "fixture", {}, BytesIO(payload))
+
+    def test_missing_bound_tab_can_use_independent_chrome_evidence_only_for_parent(self):
+        b = Browser(tab_id=21, session="test-round")
+        message = f'session "{b.session}" has no tab 21 — call list_tabs to see its tabs'
+        for worker, detail, permits_recovery in [(None, message, True), (21, message, False),
+                                                  (None, "an unrelated bridge error", False)]:
+            with self.subTest(worker=worker, detail=detail):
+                b.review_tab = worker
+                with ExitStack() as checks:
+                    error = self.missing(detail)
+                    checks.callback(error.close)
+                    checks.enter_context(patch.object(b, "_request", side_effect=error))
+                    visible = checks.enter_context(patch.object(b, "_identity_command", return_value={"tabs": []}))
+                    checks.enter_context(patch.object(b, "_native_witness", return_value=True))
+                    if permits_recovery:
+                        b._confirm_browser()
+                        visible.assert_called_once()
+                    else:
+                        with self.assertRaises(HTTPError):
+                            b._confirm_browser()
+                        visible.assert_not_called()
 
 
 class ListPage:

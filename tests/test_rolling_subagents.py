@@ -21,7 +21,7 @@ class RollingSubagents(unittest.TestCase):
     review = fixture.DotInbox.review
     register = fixture.DotInbox.register
 
-    def start(self, immediate=None, **policy):
+    def start(self, immediate=None, *, goal=1, **policy):
         plan = {"subagent_count": 2, "review_criteria": "Read the example duties.",
                 "cross_page_priority": {"tiers": [FIRST, LATER], "keywords": list(self.bridge.pages),
                                         "include_recommendation": False, "source_strategy": "adaptive", **policy}}
@@ -29,7 +29,7 @@ class RollingSubagents(unittest.TestCase):
             plan["immediate_categories"] = immediate
         path = self.root / "criteria.json"
         write_json(path, plan)
-        self.step("init", "--round-plan", str(path), "--additional", "1")
+        self.step("init", "--round-plan", str(path), "--additional", str(goal))
         self.step("confirm")
         group = self.step("subagent-dispatch")
         self.wave = group["wave_id"]

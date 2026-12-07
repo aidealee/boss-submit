@@ -138,7 +138,12 @@ def _request(flow):
     version = base + 1
     # Compare the final requirements with the live checkpoint. Changes superseded
     # while a receipt or an active worker blocks revision need no duplicate review.
-    rediscover = merged != plan or revised != (profile | {"daily_target": revised["daily_target"]})
+    # Changing only dispatch quotas in an approved-only round never invalidates a JD decision.
+    def review_plan(value):
+        if not s.get("drain_approved") or "cross_page_priority" not in value:
+            return value
+        return _merge(value, {"cross_page_priority": {"immediate_tiers": None, "confirmed_share": None}})
+    rediscover = review_plan(merged) != review_plan(plan) or revised != (profile | {"daily_target": revised["daily_target"]})
     pool = s.get("parallel", {})
     rebound_workers = revised != profile and (pool.get("registered_agents") or pool.get("agents"))
     s["pending_revision"] = dict(version=version, plan=merged, profile=revised, round_target=goal,
@@ -176,13 +181,25 @@ def _apply(flow):
     historical = directory / f"prior-to-{version}.json"
     write_json(historical, {k: v for k, v in s.items() if k != "pending_revision"})
     binding = _bind(flow, path, effective)
+    if s.get("drain_approved") and not pending["rediscover"] and tiers.enabled(s):
+        scope = plan["cross_page_priority"]
+        s["round_plan"] = plan
+        for name in ("immediate_tiers", "confirmed_share"):
+            if name in scope:
+                s["cross_page"][name] = scope[name]
+            else:
+                s["cross_page"].pop(name, None)
     if pending["rediscover"]:
         fresh = fresh_state(effective, digest(effective), effective.get("direction_groups") or {})
         for name in ("round_id", "round_target", "session_id", "bridge_session", "account_name", "started_at",
                      "results", "direction_makeup", "total_scrolls_all", "total_batches_all", "total_new_all",
-                     "unknown_streak", "selector_streak", "source_tabs", "revision_digests", "legacy_round_confirmed"):
+                     "unknown_streak", "selector_streak", "source_tabs", "revision_digests", "legacy_round_confirmed", "retained_tab_ids"):
             if name in s:
                 fresh[name] = s[name]
+        # Keep job-scoped user criteria across round amendments; reviews must be renewed.
+        if s.get("job_requirements"):
+            fresh["job_requirements"] = {key: {k: v for k, v in value.items() if k != "completed"}
+                                         for key, value in s["job_requirements"].items()}
         if "round_discovered_ids" in s or "recommendation_pages" in plan.get("cross_page_priority", {}):
             fresh["round_discovered_ids"] = tiers.observed_ids(s)
         if not pending.get("groups_changed"):
@@ -217,6 +234,11 @@ def _apply(flow):
                     for key, sources in conflicts.items() if sources}
         elif conflicts:
             fresh["held_identity_sources"] = conflicts
+        if s.get("drain_approved"):
+            # Fresh criteria invalidate old approvals. Keep the named shortlist and its
+            # sources for individual re-review; the user already closed discovery.
+            from round_lifecycle import preserve_shortlist
+            preserve_shortlist(s, fresh)
         fresh["review_epoch"] = version
         s.clear()
         s.update(fresh)
@@ -246,44 +268,18 @@ def _apply(flow):
         phase = s.get("halted_from") or "opening"
         s.update(phase=phase, target_met=False, stop_reason="", stop_manual=False, stop_label="",
                  stop_detail="", stop_at="", halted_from="", stop_config=None)
-        if phase == "tier_done" and tiers.enabled(s):
+        if s.get("drain_approved"):
+            from round_lifecycle import advance_approved
+            advance_approved(flow)
+        elif tiers.enabled(s) and (phase == "tier_done" or s["cross_page"].get("early_delivery")):
             tiers.advance(flow)
+    if s.get("drain_approved") and s["phase"] != "halted":
+        from round_lifecycle import advance_approved
+        advance_approved(flow)
     flow.save()
     flow.log("round_revised", round_id=task, revision=version, criteria_rechecked=pending["rediscover"],
              profile_sha256=binding.get("profile_sha256"))
     return dict(phase=s["phase"], next=flow.next_step(), **status(flow), **flow.target_progress())
-
-
-def release_old_tabs(flow):
-    """After a new binding (or at finish), recheck original tab ownership before disposal."""
-    s = flow.s
-    old = s.get("superseded_source_tabs")
-    if not old or s.get("subagent_wave") or s.get("inflight") or _outstanding(flow) or _hard_stop(flow):
-        return
-    import parallel_lanes
-    from browser import BrowserError
-    current = set(s.get("source_tabs", {}))
-    if s.get("tab_id"):
-        current.add(str(s["tab_id"]))
-    for key, src in list(old.items()):
-        if key not in current:
-            lane = {"keyword": src.get("keyword") or "", "target": src}
-            try:
-                closed = parallel_lanes.close_lane(lane, account=s.get("account_name"), session=s["bridge_session"],
-                                                   round_id=s.get("round_id"), daemon_url=flow.args.daemon_url)
-            except BrowserError as exc:
-                if exc.code not in {"wrong_landing", "stale_page", "page_filter_unverified"}:
-                    if exc.code in parallel_lanes.GLOBAL_STOPS:
-                        s["revision_cleanup_incident"] = dict(code=exc.code, detail=str(exc), at=now().isoformat(),
-                                                              source=src, incident_tab=getattr(exc, "incident_tab", None))
-                        flow.cp.save(refresh_views=False)
-                    raise
-                continue
-            if not closed:
-                continue
-            flow.log("release_superseded_tab", tab_id=src["tab_id"])
-        del old[key]
-        flow.cp.save(refresh_views=False)
 
 
 def _ack(flow):

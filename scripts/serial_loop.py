@@ -16,11 +16,11 @@ from reporting import write_report
 from storage import RunLocked, exclusive, file_stamp, work_dir
 from workflow import Workflow
 
-STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache",
-         "init", "revise-round", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump",
+STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache", "retain-tab",
+         "init", "revise-round", "recheck-job", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump",
          "next-batch", "build-queue", "read", "write-decision",
          "decide", "deliver-reviewed", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
-         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "import-history", "finish", "end-round", "status")
+         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "drain-approved", "import-history", "finish", "end-round", "status")
 
 
 def parser():
@@ -30,10 +30,12 @@ def parser():
     p.add_argument("--new-round", action="store_true", help="用户明确结束旧任务并要求重新开始。旧回执仍归原轮。")
     p.add_argument("--additional", type=int, metavar="N",
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
+    p.add_argument("--tab-id", type=int, help="需保留的本轮来源标签编号。")
+    p.add_argument("--clear-retention", action="store_true", help="撤销本轮对该标签的额外保留要求。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
     p.add_argument("--round-plan", type=Path, help="init 时读取本轮页面筛选及可选跨页分档计划 JSON。")
-    p.add_argument("--revision-file", type=Path, help="revise-round 的同轮增量要求 JSON。")
+    p.add_argument("--revision-file", type=Path, help="本轮增量修订或指定岗位复审的 JSON 文件。")
     p.add_argument("--wave-id", help="当前活动工单组。")
     p.add_argument("--wait-seconds", type=int, help="subagent-pump 最多服务的秒数（0 至 60），空闲时释放协调锁。")
     p.add_argument("--drain", action="store_true", help="收回在途审核，保留结果，返回协调入口再调整搜索或转投。")
@@ -69,20 +71,21 @@ def parser():
 
 # Options that change a decision or scope must never be silently ignored by a different step.
 OPTION_STEPS = {
-    "new_round": ("init",), "revision_file": ("revise-round",), "round_plan": ("init",), "screening_mode": ("init",),
+    "tab_id": ("retain-tab",), "clear_retention": ("retain-tab",),
+    "new_round": ("init",), "revision_file": ("revise-round", "recheck-job"), "round_plan": ("init",), "screening_mode": ("init",),
     "additional": ("init",), "ack_risk": ("init",), "index": ("read", "write-decision", "decide"),
     "priority": ("write-decision",), "decision": ("write-decision",), "decision_file": ("write-decision",),
     "evidence_json": ("write-decision",), "evidence_file": ("write-decision",),
     "sub_json": ("write-decision",), "sub_file": ("write-decision",),
-    "reason": ("write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "subagent-cancel", "finish", "end-round"),
-    "job_id": ("reconcile", "resume", "deliver-reviewed"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
+    "reason": ("recheck-job", "write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "drain-approved", "subagent-cancel", "finish", "end-round"),
+    "job_id": ("recheck-job", "reconcile", "resume", "deliver-reviewed"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
     "wave_id": ("subagent-inbox", "subagent-pump"), "drain": ("subagent-pump",), "wait_seconds": ("subagent-pump",), "agents_file": ("subagent-register", "subagent-join"),
     "keywords_file": ("set-keywords",), "groups_file": ("evolve", "confirm"),
     "keyword": ("probe-read", "navigate-search", "add-keyword", "revisit-source", "evolve"),
     "direction_makeup": ("confirm",), "direction": ("add-keyword",), "reread": ("read",),
     "include_terminal": ("reset-failed",), "source_dir": ("import-history",),
 }
-REQUIRED_INPUT = {"deliver-reviewed": "job_id", "revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-pump": "wave_id", "subagent-register": "agents_file",
+REQUIRED_INPUT = {"retain-tab": "tab_id", "recheck-job": "job_id", "deliver-reviewed": "job_id", "revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-pump": "wave_id", "subagent-register": "agents_file",
                   "subagent-join": "agents_file", "set-keywords": "keywords_file", "import-history": "source_dir"}
 
 

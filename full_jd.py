@@ -1,6 +1,7 @@
 """Full-JD review, ranked delivery, and explicitly matched immediate deliveries."""
 from collections import Counter
 import tiers
+import job_review
 
 from browser import BrowserError, MissingCardError, approved_detail_matches, display_name_key
 from policy import apply_review_policy, salary_bounds, validate_full_jd_decision, validate_immediate_match
@@ -57,10 +58,13 @@ def reviewing(state):
 
 
 def delivering(state):
-    return state.get("jd_batch_stage") in {"delivery", "immediate"}
+    return state.get("jd_batch_stage") in {"delivery", "immediate", "stream"}
 
 
 def advance_after_attempt(flow):
+    if flow.s.get("jd_batch_stage") == "stream":
+        tiers.continue_stream(flow)
+        return
     if flow.s.get("jd_batch_stage") == "immediate":
         if flow.s.get("parallel"):
             from parallel_coordinator import _schedule
@@ -182,6 +186,9 @@ def build_queue(flow):
 def advance(flow, *, observed_window=False):
     # A transition can replace the active queue only after the previous review
     # has been staged and the next resumable position has been established.
+    if flow.s.get("drain_approved") and not flow.s.get("cross_page", {}).get("retry"):
+        from round_lifecycle import advance_approved
+        return advance_approved(flow)
     if (flow.s.get("parallel") and flow.s.get("jd_batch_stage") == "review"
             and not flow.s["cross_page"].get("retry")):
         from parallel_coordinator import after_review
@@ -262,6 +269,15 @@ def incomplete(flow, job, code, detail):
     return skip(flow, job, "incomplete", code, detail)
 
 
+def pending_approval(state, job):
+    plan = state.get("cross_page")
+    if plan and delivering(state):
+        key = job["jobId"]
+        candidate = plan["candidates"].get(key)
+        if key in plan["conflicts"] or not candidate or candidate["status"] != "ready":
+            return "该岗位的原审批已失效或仍有来源冲突，需重核后再发送。"
+
+
 def read(flow, *, prepare_delivery=False):
     state, job = flow.s, flow.job()
     if state["phase"] != "queue" and not flow.args.reread and not prepare_delivery:
@@ -271,6 +287,9 @@ def read(flow, *, prepare_delivery=False):
         previous = flow.ledger.get_operation(flow.operation_id())
         if previous:
             return flow.complete(previous)
+        reason = pending_approval(state, job)
+        if reason:
+            return incomplete(flow, job, "job_identity_unverified", reason)
     try:
         if tiers.enabled(state):
             plan = state["cross_page"]
@@ -279,7 +298,7 @@ def read(flow, *, prepare_delivery=False):
                 flow.restore_candidate_source(source)
         driver = flow.browser()
         rules = state.get("round_plan", {}).get("card_exclusions", [])
-        if rules and not delivery and job["jobId"] not in state.get("jd_reviews", {}):
+        if rules and not delivery and not job_review.current(state, job["jobId"]) and job["jobId"] not in state.get("jd_reviews", {}):
             match = card_match(job, rules)
             previous = state.get("card_exclusions", {}).get(job["jobId"])
             if previous and match and (previous["rule"] != match["rule"] or previous["evidence"] != match["evidence"]):
@@ -309,7 +328,7 @@ def read(flow, *, prepare_delivery=False):
         if not approved_detail_matches(prior, current):
             return incomplete(flow, job, "changed_jd", "发送前核对发现岗位、来源、正文或审核条件已变更，原审批已失效。")
         decision = review["decision"]
-        if state["jd_batch_stage"] == "immediate":
+        if decision.get("immediate_match"):
             try:
                 validate_immediate_match(decision, current, state["round_plan"]["immediate_categories"])
             except ValueError:
@@ -330,7 +349,8 @@ def archive_review(flow, job, jd, decision):
     validate_full_jd_decision(decision, jd)
     validate_immediate_match(decision, jd, state.get("round_plan", {}).get("immediate_categories", {}))
     tiers.validate_decision(state, decision)
-    effective, gate = apply_review_policy(job, flow.profile, jd, decision)
+    instruction = job_review.current(state, job["jobId"])
+    effective, gate = apply_review_policy(job, job_review.effective_profile(flow.profile, instruction), jd, decision)
     flow.audit(decision, gate)
     decision = effective
     reason = decision["reason"]
@@ -348,6 +368,8 @@ def archive_review(flow, job, jd, decision):
         flow.commit(job, decision, "rejected", reason, flow.operation_id())
     record(flow, job["jobId"], job, status, reason, priority=decision.get("priority"),
            duties=decision["sub"]["function"]["evidence"])
+    if instruction:
+        instruction["completed"] = True
     state["jd_batch_reviews"][job["jobId"]] = review
     state.update(current_jd=None, decision=None)
     return status
@@ -357,12 +379,15 @@ def review_decision(flow, job, jd, decision):
     state = flow.s
     status = archive_review(flow, job, jd, decision)
     review = state["jd_batch_reviews"][job["jobId"]]
-    if (status == "approved" and decision.get("immediate_match") and not state.get("parallel")
-            and not state.get("cross_page", {}).get("retry")):
-        review["status"] = "immediate"
-        state.update(jd_batch_stage="immediate", phase="queue")
-    else:
-        advance(flow)
+    streamed = not state.get("parallel") and tiers.offer_stream(flow)
+    if not streamed:
+        if (status == "approved" and decision.get("immediate_match") and not state.get("parallel")
+                and tiers.quota_allows(flow, decision.get("tier"))
+                and not state.get("cross_page", {}).get("retry")):
+            review["status"] = "immediate"
+            state.update(jd_batch_stage="immediate", phase="queue")
+        else:
+            advance(flow)
     flow.save()
     result = {"status":status, "stage":state["jd_batch_stage"], "next":flow.next_step(), **flow.target_progress()}
     if state.get("parallel") and state["phase"] == "judgment":
