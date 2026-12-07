@@ -2,7 +2,7 @@
 import unittest
 
 import tiers
-from insights import recommendation_coverage
+from insights import recommendation_coverage, recommendation_rotation
 from reporting import _cross_page, _status
 from round_plan import recommendation_keys
 
@@ -40,3 +40,28 @@ class RecommendationCoverage(unittest.TestCase):
         scope.update(recommendation_only=True, parked_sources={"": {"progress": {"seen_ids": ["a", "b"]}}})
         counts = recommendation_coverage({"cross_page": scope, "seen_ids": ["b", "c"]})
         self.assertEqual((3, 3, 0), (counts["pages"][0]["distinct"], counts["unique_ids"], counts["extra_vs_first"]))
+
+    def test_rotated_serial_sources_keep_their_own_observations(self):
+        scope = tiers.new(["tier"], [])
+        scope.update(recommendation_only=True, recommendation_source_count=3,
+                     recommendation_successors={"": "@recommend/2", "@recommend/2": "@recommend/3"},
+                     recommendation_seen_ids={"": ["first", "shared"]},
+                     parked_sources={"@recommend/2": {"progress": {"seen_ids": ["second", "shared"]}}})
+        state = {"cross_page": scope, "round_target": 4,
+                 "page": {"page_type": "recommend", "current_keyword": "@recommend/3"},
+                 "seen_ids": ["shared", "third"]}
+        coverage = recommendation_coverage(state)
+        self.assertEqual([2, 1, 1], [page["new_vs_previous"] for page in coverage["pages"]])
+        self.assertEqual((4, 1), (coverage["unique_ids"], coverage["overlapping_ids"]))
+        self.assertEqual(recommendation_rotation(state), {"used": 2, "limit": 4, "remaining": 2,
+                                                         "budget_exhausted": False})
+        html = _cross_page(state)
+        self.assertIn("推荐页补位已用 2 次", html)
+        self.assertIn("接替的推荐来源", html)
+        self.assertIn("推荐页 3", _status(state, ""))
+        self.assertNotIn("@recommend/", html)
+        scope["deferred_keywords"] = {"@recommend/3": {"code": "coverage_unverified"}}
+        self.assertEqual(["@recommend/3"], recommendation_rotation(state)["paused_without_new_ids"])
+        scope["recommendation_replacement_limit"] = 1
+        self.assertEqual(2, recommendation_rotation(state)["used"])
+        self.assertTrue(recommendation_rotation(state)["budget_exhausted"])

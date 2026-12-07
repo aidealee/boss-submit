@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from policy import normalize_profile
-from round_plan import _unique_object, validate_round_plan
+from round_plan import _unique_object, recommendation_replacements_used, validate_round_plan
 from storage import load_run_profile, now, read_json, recheckable_profile_stop, write_json
 import tiers
 
@@ -117,6 +117,9 @@ def _request(flow):
         merged.pop("parallel_pages", None)
     scope_patch = plan_patch.get("cross_page_priority") or {}
     scope = merged.get("cross_page_priority") or {}
+    if (isinstance(scope, dict) and isinstance(scope_patch, dict)
+            and scope_patch.get("recommendation_only") is False and "recommendation_replacement_limit" not in scope_patch):
+        scope.pop("recommendation_replacement_limit", None)
     if isinstance(scope, dict) and isinstance(scope_patch, dict) and scope.get("recommendation_only"):
         if "subagent_count" in plan_patch or "parallel_pages" in plan_patch:
             if "recommendation_pages" not in scope_patch:
@@ -138,11 +141,14 @@ def _request(flow):
     version = base + 1
     # Compare the final requirements with the live checkpoint. Changes superseded
     # while a receipt or an active worker blocks revision need no duplicate review.
-    # Changing only dispatch quotas in an approved-only round never invalidates a JD decision.
+    # A replacement budget controls discovery scheduling, not the meaning of a JD.
     def review_plan(value):
-        if not s.get("drain_approved") or "cross_page_priority" not in value:
+        if "cross_page_priority" not in value:
             return value
-        return _merge(value, {"cross_page_priority": {"immediate_tiers": None, "confirmed_share": None}})
+        omit = {"recommendation_replacement_limit": None}
+        if s.get("drain_approved"):
+            omit.update(immediate_tiers=None, confirmed_share=None)
+        return _merge(value, {"cross_page_priority": omit})
     rediscover = review_plan(merged) != review_plan(plan) or revised != (profile | {"daily_target": revised["daily_target"]})
     pool = s.get("parallel", {})
     rebound_workers = revised != profile and (pool.get("registered_agents") or pool.get("agents"))
@@ -181,10 +187,10 @@ def _apply(flow):
     historical = directory / f"prior-to-{version}.json"
     write_json(historical, {k: v for k, v in s.items() if k != "pending_revision"})
     binding = _bind(flow, path, effective)
-    if s.get("drain_approved") and not pending["rediscover"] and tiers.enabled(s):
+    if not pending["rediscover"] and tiers.enabled(s):
         scope = plan["cross_page_priority"]
         s["round_plan"] = plan
-        for name in ("immediate_tiers", "confirmed_share"):
+        for name in ("recommendation_replacement_limit", "immediate_tiers", "confirmed_share"):
             if name in scope:
                 s["cross_page"][name] = scope[name]
             else:
@@ -225,15 +231,24 @@ def _apply(flow):
         if plan:
             fresh["round_plan"] = plan
         scope = plan.get("cross_page_priority")
+        # A criteria revision starts fresh source cursors. Earlier replacement
+        # attempts still count against this round's allowance across review epochs.
+        old_cross = s.get("cross_page") or {}
+        spent = s.get("prior_recommendation_replacements", 0) + recommendation_replacements_used(old_cross)
         if scope:
             cross = fresh["cross_page"] = tiers.from_scope(scope)
+            if spent:
+                cross["prior_recommendation_replacements"] = spent
             if conflicts:
                 cross["conflicts"] = conflicts
                 fresh["jd_reviews"] = {key: {"jobId": key, "status": "incomplete", "code": "job_identity_unverified",
                     "reason": "原来源记录的岗位身份冲突仍待核实。", "review_source": sources[0]}
                     for key, sources in conflicts.items() if sources}
-        elif conflicts:
-            fresh["held_identity_sources"] = conflicts
+        else:
+            if conflicts:
+                fresh["held_identity_sources"] = conflicts
+            if spent:
+                fresh["prior_recommendation_replacements"] = spent
         if s.get("drain_approved"):
             # Fresh criteria invalidate old approvals. Keep the named shortlist and its
             # sources for individual re-review; the user already closed discovery.
@@ -254,6 +269,8 @@ def _apply(flow):
         if not s.get("round_id"):
             s.update(round_id=task, legacy_round_confirmed=flow.ledger.confirmed_legacy_session(task))
         s["round_target"] = target
+    if s.get("phase") == "tier_discovery" and tiers.enabled(s) and not pending["rediscover"]:
+        tiers.reserve_serial_replacement(s)
     s.update(requirement_revision=version, revision_profile_path=str(path), profile_binding=dict(binding),
              effective_profile=effective, profile_hash=digest(effective), daily_target=effective["daily_target"],
              revision_digests={**s.get("revision_digests", {}), **pending["digests"]})

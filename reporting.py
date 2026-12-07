@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ledger import Ledger, atomic_text
 from policy import keyword_evaluation
-from insights import recommendation_coverage
+from insights import recommendation_coverage, recommendation_rotation
 from round_plan import recommendation_keys, source_label
 import tiers
 from storage import Checkpoint, exclusive, read_json, work_dir
@@ -126,7 +126,7 @@ def _status(state, plan_version):
     key = page.get("current_keyword")
     scope = state.get("cross_page") or {}
     source = ("关键词", key)
-    if page.get("page_type") == "recommend" and scope.get("recommendation_pages", 1) > 1:
+    if page.get("page_type") == "recommend" and len(recommendation_keys(scope)) > 1:
         source = ("推荐来源", source_label(key, scope))
     fields = [
         ("本地指令包", plan_version), ("运行阶段", state.get("phase")),
@@ -217,6 +217,19 @@ def _cross_page(state):
         rows.append(row)
     columns = ("本轮页面", "核查进度", "本页已发现岗位", "本页待处理名片") if lanes else ("本轮页面", "核查进度")
     pages = _table(columns, rows)
+    rotation = recommendation_rotation(state)
+    if rotation:
+        pages += (f'<p>推荐页补位已用 {rotation["used"]} 次，本轮上限 {rotation["limit"]} 次，'
+                  f'剩余 {rotation["remaining"]} 次。</p>')
+        successors = plan.get("recommendation_successors", {})
+        if successors:
+            pages += _table(("已保存断点的来源", "接替的推荐来源"),
+                            ((_text(source_label(old, plan)), _text(source_label(new, plan)))
+                             for old, new in successors.items()))
+        held = rotation.get("paused_without_new_ids", [])
+        if held:
+            labels = "、".join(source_label(key, plan) for key in held)
+            pages += f"<p>以下补位来源已暂缓，本轮未记录到由它们首次发现的岗位：{_text(labels)}。</p>"
     coverage = recommendation_coverage(state)
     if coverage:
         pages += (f'<h3>推荐页覆盖</h3><p>各推荐页岗位数合计 {coverage["sum_page_ids"]}，'

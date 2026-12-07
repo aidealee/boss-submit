@@ -90,10 +90,17 @@ def _retired(flow, src, lane, finished):
         return finished or bool(s.get("drain_approved")) or lane["status"] in {"parked", "exhausted"}
     if finished:
         return True
-    if tid == s.get("tab_id") or s.get("pending_page") or not s.get("target_page"):
+    if s.get("pending_page") or not s.get("target_page"):
         return False
     kw = src.get("keyword") or ""
     plan = s.get("cross_page")
+    if tid == s.get("tab_id"):
+        # A serial recommendation cursor can remain parked even after the last
+        # replacement attempt. Only its saved source is needed for a revisit.
+        if not (plan and plan.get("recommendation_only") and not s.get("parallel")
+                and s.get("phase") in {"tier_next_page", "tier_discovery"}
+                and kw in plan.get("deferred_keywords", {}) and kw in plan.get("parked_sources", {})):
+            return False
     if not plan:
         return "saved_progress" in src
     if s.get("drain_approved"):
@@ -139,6 +146,12 @@ def cleanup(flow):
     flow.cp.save(refresh_views=False)
     closed = []
     for key, src, lane in retiring:
+        if s.get("subagent_wave"):
+            # A worker may publish a platform incident while the coordinator
+            # is checkpointing the previous source or closing another tab.
+            from subagent_coordinator import wave_incident
+            if wave_incident(s):
+                break
         tid = src["tab_id"]
         try:
             if lane or key not in sources:
@@ -164,6 +177,11 @@ def cleanup(flow):
                 lane["target"]["released"] = True
             if tid == s.get("tab_id") and s.get("target_page"):
                 s["target_page"]["released"] = True
+                if not lane and not finished and s.get("phase") in {"tier_next_page", "tier_discovery"}:
+                    # resume can now return the saved next step without
+                    # reopening this source. Explicit revisits use source_tabs.
+                    s.update(tab_id=None, borrowed_tab=None)
+                    flow.driver = None
             superseded.pop(key, None)
             closed.append(tid)
             flow.cp.save(refresh_views=False)

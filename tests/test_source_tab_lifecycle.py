@@ -5,7 +5,7 @@ from unittest.mock import patch
 import test_conditional_discovery as conditional
 import test_round_workflow as fixture
 from ledger import Ledger
-from storage import Checkpoint
+from storage import Checkpoint, write_json
 
 from browser import Browser, BrowserError
 
@@ -238,6 +238,13 @@ class SharedRecommendationTabs(unittest.TestCase):
         s["cross_page"]["conflicts"] = {"held": [{"source_tab_id": 6, "source_url": url}]}
         with TemporaryDirectory() as temp, patch("parallel_lanes.close_lane", return_value=True):
             flow = SimpleNamespace(root=Path(temp), s=s, ledger=db, cp=Mock(), args=SimpleNamespace(daemon_url=None), log=Mock())
+            wave_dir = Path(temp) / "wave"
+            wave_dir.mkdir()
+            s["subagent_wave"]["tickets"][0]["ticket"] = str(wave_dir / "work" / "ticket.json")
+            stop = wave_dir / "incident-fixture.json"
+            write_json(stop, {"code": "risk_control"})
+            self.assertEqual({}, cleanup(flow))
+            stop.unlink()
             self.assertEqual([1], cleanup(flow)["closed"])
             self.assertEqual("parked", s["parallel"]["lanes"][""]["status"])
             db.unresolved_round_attempts.return_value = []
@@ -246,3 +253,53 @@ class SharedRecommendationTabs(unittest.TestCase):
             self.assertEqual([3, 5, 6], cleanup(flow)["closed"])
             self.assertNotIn("released", s["source_tabs"]["2"])
             self.assertNotIn("released", s["source_tabs"]["4"])
+
+
+class SerialRecommendationTab(unittest.TestCase):
+    setUp = fixture.RoundWorkflow.setUp
+    step = fixture.RoundWorkflow.step
+    state = fixture.RoundWorkflow.state
+    review = fixture.RoundWorkflow.review
+    review_card = fixture.RoundWorkflow.review_card
+
+    @staticmethod
+    def approval(key):
+        result = fixture.RoundWorkflow.approval(key)
+        result.update(decision="REJECT", reason=fixture.DUTIES)
+        return result
+
+    def test_parked_last_serial_tab_closes_after_save_and_reopens_only_on_explicit_revisit(self):
+        self.plan["cross_page_priority"].update(keywords=[], recommendation_only=True, recommendation_replacement_limit=0)
+        write_json(self.criteria, self.plan)
+        self.site.pages = {"": ["observed"]}
+        self.site.verified_end = False
+        open_page = fixture.OfflineDriver.open
+
+        def owned(driver, *args, **kw):
+            info = open_page(driver, *args, **kw)
+            driver.created_tab_id = info["tabId"]
+            return info
+
+        def close_current(driver, source, account, *, release_current):
+            self.assertTrue(release_current)
+            self.assertEqual((source["tab_id"], self.state["account_name"]), (driver.tab_id, account))
+            parked = self.state["cross_page"]["parked_sources"][""]
+            self.assertEqual(["observed"], parked["progress"]["seen_ids"])
+            self.assertEqual(driver.tab_id, parked["target"]["tab_id"])
+            del self.site.tabs[driver.tab_id]
+            return True
+
+        with patch.object(fixture.OfflineDriver, "open", owned), patch.object(
+                fixture.OfflineDriver, "close_idle_source", close_current, create=True):
+            self.step("init", "--round-plan", str(self.criteria), "--additional", "3")
+            original = self.state["tab_id"]
+            self.review(["observed"])
+            self.assertTrue(self.state["source_tabs"][str(original)]["released"])
+            self.assertIsNone(self.state["tab_id"])
+            self.assertEqual([], self.state["cross_page"]["finished_pages"])
+            self.step("resume")
+            self.assertEqual({}, self.site.tabs)
+            self.step("revisit-source", "--keyword", "", "--reason", "Fresh local evidence")
+            self.assertNotEqual(original, self.state["tab_id"])
+            self.assertEqual(["observed"], self.state["seen_ids"])
+            self.assertEqual("rejected", self.state["jd_reviews"]["observed"]["status"])

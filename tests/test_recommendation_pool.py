@@ -1,5 +1,6 @@
 """Native review tickets on independent, identically addressed recommendation feeds."""
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import RLock
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -8,7 +9,7 @@ from unittest.mock import patch
 import test_dot_inbox as inbox
 import test_round_workflow as serial_fixture
 from test_round_workflow import FIRST, LATER
-from storage import write_json
+from storage import Checkpoint, write_json
 
 
 class RecommendationPool(unittest.TestCase):
@@ -19,7 +20,8 @@ class RecommendationPool(unittest.TestCase):
     review = inbox.DotInbox.review
     register = inbox.DotInbox.register
 
-    def start(self, feeds, *, more=None, employer=None, fail_filter=False):
+    def start(self, feeds, *, more=None, employer=None, fail_filter=False, replacements=(), stalled=(),
+              replacement_limit=None, goal=1):
         self.bridge.plan["urls"]["recommend"] = self.bridge.plan["urls"]["recommend"].split("?")[0]
         self.feed_tabs = []
         self.scrolled = set()
@@ -36,7 +38,8 @@ class RecommendationPool(unittest.TestCase):
                 if tid not in self.feed_tabs:
                     self.feed_tabs.append(tid)
                 page = self.feed_tabs.index(tid)
-                ids = feeds[page % len(feeds)]
+                pages = [*feeds, *replacements]
+                ids = pages[page % len(pages)]
                 if more and tid in self.scrolled:
                     ids = ids + more[page]
                 self.bridge.pages[""] = ids
@@ -51,7 +54,7 @@ class RecommendationPool(unittest.TestCase):
                 if employer:
                     self.bridge.employers["", "shared"] = employer[page]
                 out = old_dom(tid, op, args)
-                if op == "cards" and more and tid not in self.scrolled:
+                if op == "cards" and (page in stalled or (more and tid not in self.scrolled)):
                     out.update(list_end_verified=False, at_end=False)
                 return out
 
@@ -64,8 +67,10 @@ class RecommendationPool(unittest.TestCase):
                     {"group": "type", "value": "training", "query_key": "exampleType"}]},
                 "cross_page_priority": {"tiers": [FIRST, LATER], "recommendation_only": True}}
         path = self.root / "plan.json"
+        if replacement_limit is not None:
+            plan["cross_page_priority"]["recommendation_replacement_limit"] = replacement_limit
         write_json(path, plan)
-        self.step("init", "--round-plan", str(path), "--additional", "1")
+        self.step("init", "--round-plan", str(path), "--additional", str(goal))
         self.step("confirm")
         group = self.step("subagent-dispatch")
         if fail_filter:
@@ -143,6 +148,141 @@ class RecommendationPool(unittest.TestCase):
         result = self.start([["one"], ["two"]], fail_filter=True)
         self.assertNotIn("tickets", result)
         self.assertFalse(self.bridge.details)
+        self.assertFalse(self.bridge.contacts)
+
+    def test_idle_slot_rotates_without_waiting_for_peer_and_closes_only_unneeded_feed(self):
+        first, slow = self.start([["same"], ["other"]], replacements=[["same", "fresh"]], stalled=[0])
+        current = first
+        for _ in range(5):
+            item = self.worker(current, "read")
+            if item["status"] == "review":
+                decision = serial_fixture.RoundWorkflow.approval("same")
+                decision.update(decision="REJECT", reason="Fixture JD outside this round")
+                self.worker(current, "submit", decision=decision)
+            self.step("subagent-pump", "--wave-id", self.wave)
+            current, waiting = self.state["subagent_wave"]["tickets"]
+            self.assertEqual(slow, waiting)
+            if current["keyword"] != first["keyword"]:
+                break
+        self.assertEqual("@recommend/3", current["keyword"])
+        self.assertEqual((1, "fixture-child-1"), (current["slot"], current["agent_id"]))
+        self.assertEqual({"example", "training"}, self.selections[current["tab_id"]])
+        self.assertNotIn("query", parse_qs(urlsplit(self.bridge.tabs[current["tab_id"]]["url"]).query))
+        self.assertEqual([first["tab_id"]], self.bridge.closed)
+        self.assertIn(self.bridge.user_tab, self.bridge.tabs)
+        scope = self.state["cross_page"]
+        self.assertEqual({"": "@recommend/3"}, scope["recommendation_successors"])
+        self.assertIn("", scope["deferred_keywords"])
+        self.assertNotIn("", scope["finished_pages"])
+        self.drain([current, waiting])
+        self.assertCountEqual(["same", "other", "fresh"], self.state["jd_reviews"])
+        self.assertEqual(3, self.state["total_new_all"])
+        self.assertEqual(1, self.state["parallel"]["lanes"]["@recommend/3"]["global_new_count"])
+        self.assertEqual(1, sum(key == "same" for _, key in self.bridge.details))
+        self.assertFalse(self.bridge.contacts)
+
+    def test_default_stops_duplicate_only_chain_and_keeps_its_unfinished_range(self):
+        tickets = self.start([["same"]], replacements=[["same"]], stalled=[0, 1], goal=8)
+        result = self.drain(tickets)
+        self.assertEqual("parallel_wait", self.state["phase"])
+        self.assertEqual("revisit-source", result["next"])
+        self.assertEqual({"": "@recommend/2"}, self.state["cross_page"]["recommendation_successors"])
+        self.assertEqual(0, self.state["parallel"]["lanes"]["@recommend/2"]["global_new_count"])
+        self.assertFalse(self.state["cross_page"]["finished_pages"])
+        self.assertEqual(2, len(self.feed_tabs))
+        self.assertEqual("revisit-source", self.step("resume")["next"])
+        self.assertEqual(1, self.state["total_new_all"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_fast_productive_chain_preserves_first_replacement_for_slow_peer(self):
+        current, slow = self.start([["first"], ["second"]], replacements=[["fresh"], ["fourth"]], stalled=[0, 1, 2])
+        for _ in range(10):
+            self.review(current)
+            self.step("subagent-pump", "--wave-id", self.wave)
+            tickets = self.state["subagent_wave"]["tickets"]
+            if tickets == [slow]:
+                break
+            current = tickets[0]
+        self.assertEqual([slow], self.state["subagent_wave"]["tickets"])
+        self.assertEqual(1, self.state["parallel"]["lanes"]["@recommend/3"]["global_new_count"])
+        self.assertEqual({"": "@recommend/3"}, self.state["cross_page"]["recommendation_successors"])
+        self.drain([slow])
+        self.assertEqual("@recommend/4", self.state["cross_page"]["recommendation_successors"][slow["keyword"]])
+        self.assertEqual(4, self.state["total_new_all"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_explicit_budget_allows_finite_duplicate_only_replacements(self):
+        tickets = self.start([["same"]], stalled=[0, 1, 2], replacement_limit=2)
+        result = self.drain(tickets)
+        self.assertEqual("parallel_wait", self.state["phase"])
+        self.assertEqual("revisit-source", result["next"])
+        self.assertEqual({"": "@recommend/2", "@recommend/2": "@recommend/3"},
+                         self.state["cross_page"]["recommendation_successors"])
+        self.assertTrue(result["parallel"]["recommendation_rotation"]["budget_exhausted"])
+        self.assertEqual(1, self.state["total_new_all"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_old_all_parked_checkpoint_dispatches_fresh_verified_feeds(self):
+        tickets = self.start([["one"], ["two"]], replacements=[["three"], ["four"]],
+                             stalled=[0, 1], replacement_limit=0)
+        self.drain(tickets)
+        checkpoint = Checkpoint(self.root)
+        self.assertEqual("parallel_wait", checkpoint.state["phase"])
+        # Previous versions stored the two parked cursors and no replacement policy or history.
+        for scope in (checkpoint.state["cross_page"], checkpoint.state["round_plan"]["cross_page_priority"]):
+            scope.pop("recommendation_replacement_limit")
+            scope.pop("recommendation_source_count", None)
+        checkpoint.save()
+        self.assertEqual("subagent-dispatch", self.step("resume")["next"])
+        batch = self.step("subagent-dispatch")
+        self.assertEqual(["@recommend/3", "@recommend/4"], [t["keyword"] for t in batch["tickets"]])
+        self.assertEqual(["fixture-child-1", "fixture-child-2"], [t["agent_id"] for t in batch["tickets"]])
+        self.assertEqual({"one", "two"}, set(self.state["jd_reviews"]))
+        self.assertEqual(set(), set(self.state["cross_page"]["finished_pages"]))
+        self.assertCountEqual(["", "@recommend/2"], self.state["cross_page"]["deferred_keywords"])
+        self.assertEqual(batch["tickets"], self.step("resume")["tickets"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_unverified_replacement_is_not_issued_or_replaced_again(self):
+        tickets = self.start([["one"]], replacements=[["two"]], stalled=[0], goal=3)
+        original = self.bridge.dom
+
+        def missing_filter(tid, op, args):
+            if op == "filter_state" and tid != tickets[0]["tab_id"]:
+                original(tid, op, args)
+                return {"error": "page_filter_unverified", "detail": "Fixture replacement facet absent"}
+            return original(tid, op, args)
+
+        with patch.object(self.bridge, "dom", side_effect=missing_filter):
+            answer = self.drain(tickets)
+        self.assertEqual("revisit-source", answer["next"])
+        lane = self.state["parallel"]["lanes"]["@recommend/2"]
+        self.assertEqual(("parked", "page_filter_unverified"), (lane["status"], lane["code"]))
+        self.assertEqual(["one"], list(self.state["jd_reviews"]))
+        self.assertEqual(2, len(self.feed_tabs))
+        self.assertFalse(self.bridge.contacts)
+
+    def test_peer_stop_arriving_during_replacement_binding_prevents_new_lease(self):
+        current, slow = self.start([["one"], ["two"]], stalled=[0])
+        marker = Path(slow["ticket"]).parents[1] / "STOP"
+        first_tabs = {current["tab_id"], slow["tab_id"], self.bridge.user_tab}
+        original = self.bridge.dom
+
+        def stop_during_binding(tid, op, args):
+            out = original(tid, op, args)
+            if tid not in first_tabs and op == "filter_state":
+                marker.touch()
+            return out
+
+        with patch.object(self.bridge, "dom", side_effect=stop_during_binding):
+            for _ in range(5):
+                self.review(current)
+                self.step("subagent-pump", "--wave-id", self.wave)
+                if marker.exists():
+                    break
+                current = self.state["subagent_wave"]["tickets"][0]
+        self.assertTrue(marker.exists())
+        self.assertEqual([slow], self.state["subagent_wave"]["tickets"])
         self.assertFalse(self.bridge.contacts)
 
     def test_different_jd_after_a_rejection_is_held_for_recheck_on_both_tabs(self):

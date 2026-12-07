@@ -6,6 +6,7 @@ from browser import BrowserError
 from storage import Checkpoint, write_json
 from workflow import Workflow
 import test_round_workflow as fixture
+import test_parallel_discovery as bridge_fixture
 from test_full_jd_browser import ReviewTab
 from test_page_filters import FilterTabs, PROFILE, CHOICE
 
@@ -92,9 +93,9 @@ class EmptySearch(unittest.TestCase):
         for stage in ("delivery", "immediate"):
             with self.subTest(stage=stage):
                 flow.s["jd_batch_stage"] = stage
-                self.assertFalse(flow.defer_unloaded_search("blank"))
+                self.assertFalse(flow.defer_unloaded_source("blank"))
         flow.s.update(jd_batch_stage="review", inflight={"operation_id": "pending"})
-        self.assertFalse(flow.defer_unloaded_search("blank"))
+        self.assertFalse(flow.defer_unloaded_source("blank"))
         self.assertEqual("queue", flow.s["phase"])
         self.assertNotIn("deferred_keywords", original["cross_page"])
 
@@ -109,6 +110,53 @@ class EmptySearch(unittest.TestCase):
             self.assertEqual("evolve", self.step("next-batch")["next"])
         self.assertFalse(self.state["page"]["keyword_runs"][-1]["exhausted"])
         self.assertEqual("blank", self.state["page"]["keyword_runs"][-1]["incomplete_reason"])
+
+
+class SerialRecommendationRotation(unittest.TestCase):
+    setUp = bridge_fixture.ParallelDiscovery.setUp
+    step = bridge_fixture.ParallelDiscovery.step
+    state = bridge_fixture.ParallelDiscovery.state
+
+    def test_blank_verified_feeds_and_lost_open_reply_reuse_the_reserved_source(self):
+        self.bridge.plan["urls"]["recommend"] = self.bridge.plan["urls"]["recommend"].split("?")[0]
+        self.bridge.pages[""] = []
+        original = self.bridge.dom
+        required = [{"group": "group", "value": "choice", "query_key": "facet"}]
+        criteria = self.root / "criteria.json"
+        write_json(criteria, {"page_filters": {"recommend": required}, "cross_page_priority": {"recommendation_only": True}})
+        def blank(tid, action, args):
+            row = original(tid, action, args)
+            if action == "inspect":
+                row.update(rows=0, empty=False)
+            return row
+        with patch.object(self.bridge, "dom", side_effect=blank):
+            first = self.step("init", "--additional", "5", "--round-plan", str(criteria))
+            self.assertEqual("evolve", first["next"])
+            first_tab = self.state["cross_page"]["parked_sources"][""]["target"]["tab_id"]
+            self.assertEqual({"": "@recommend/2"}, self.state["cross_page"]["recommendation_successors"])
+            request = self.bridge.request
+            def lost_reply(driver, route, payload=None, timeout=None):
+                reply = request(driver, route, payload, timeout)
+                if route == "/command" and payload["action"] == "navigate":
+                    raise RuntimeError("Synthetic process interruption after opening the requested tab")
+                return reply
+            with patch.object(self.bridge, "request", side_effect=lost_reply), self.assertRaises(RuntimeError):
+                self.step("evolve")
+            opened = self.bridge.next_tab
+            self.assertIn("opening", self.state["pending_page"]["lane"])
+            self.step("resume")
+            stopped = self.state
+            self.assertEqual("tier_discovery", stopped["phase"])
+            self.assertEqual(self.bridge.next_tab, opened)
+            self.assertEqual({"", "@recommend/2"}, set(stopped["cross_page"]["parked_sources"]))
+            replacement = stopped["cross_page"]["parked_sources"]["@recommend/2"]["target"]
+            self.assertNotEqual(first_tab, replacement["tab_id"])
+            self.assertEqual(required, replacement["applied_filters"])
+            self.assertEqual("recommend", replacement["source_kind"])
+            self.assertEqual([], stopped["cross_page"]["finished_pages"])
+            self.assertEqual("revisit-source", self.step("init")["next"])
+            self.assertEqual(self.bridge.next_tab, opened)
+        self.assertFalse(self.bridge.contacts)
 
 
 class EmptyListEvidence(unittest.TestCase):

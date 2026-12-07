@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from round_plan import configure_round, load_round_plan, recommendation_keys, source_label, source_query, validate_round_plan
+from round_plan import (configure_round, load_round_plan, recommendation_keys, recommendation_replacements_left,
+                        reserve_recommendation, source_label, source_query, validate_round_plan)
 import tiers
 from scripts.serial_loop import parser
 
@@ -101,6 +102,20 @@ class RoundPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "重名"):
             tiers.set_pending_keywords(state, ["@recommend/2"])
 
+    def test_replacement_keys_are_runtime_only_and_do_not_change_mixed_search_routing(self):
+        scope = {"recommendation_only": True, "recommendation_pages": 2, "tiers": ["first"], "keywords": []}
+        live = tiers.from_scope(scope)
+        self.assertEqual(4, recommendation_replacements_left(live, 4))
+        key = reserve_recommendation(live, 4)
+        self.assertEqual("@recommend/3", key)
+        self.assertIsNone(source_query(key, {"cross_page_priority": scope}))
+        self.assertEqual(key, source_query(key, {"recommendation_pages": 2}))
+        self.assertNotIn(key, recommendation_keys(scope))
+        self.assertIn(key, recommendation_keys(live))
+        self.assertEqual(3, recommendation_replacements_left(live, 4))
+        for invalid in ("@recommend/01", "@recommend/1", "@recommend/-2", "@recommend/3a"):
+            self.assertEqual(invalid, source_query(invalid, scope))
+
     def test_recommendation_plan_fails_closed_on_conflicting_sources_or_missing_filters(self):
         filters = {"recommend": [{"group": "Example", "value": "Value"}]}
         for spec in ({"recommendation_pages": 0}, {"recommendation_pages": 3}, {"recommendation_pages": True},
@@ -108,7 +123,10 @@ class RoundPlanTests(unittest.TestCase):
                      {"recommendation_only": True, "keywords": ["term"]},
                      {"recommendation_only": True, "include_recommendation": False},
                      {"recommendation_only": True, "recommendation_pages": 1},
-                     {"recommendation_only": True, "switch_when": "criterion"}):
+                     {"recommendation_only": True, "switch_when": "criterion"},
+                     {"recommendation_replacement_limit": 2},
+                     {"recommendation_only": True, "recommendation_replacement_limit": -1},
+                     {"recommendation_only": True, "recommendation_replacement_limit": True}):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 validate_round_plan({"subagent_count": 2, "page_filters": filters, "cross_page_priority": spec})
         with self.assertRaisesRegex(ValueError, "page_filters.recommend"):

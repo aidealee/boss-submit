@@ -7,7 +7,7 @@ from unittest.mock import patch
 from browser import Browser, BrowserError
 from scripts.serial_loop import parser, serve_pump
 from storage import exclusive, file_stamp, write_json
-from subagent_worker import mailbox
+from subagent_worker import mailbox, revoke
 import test_dot_inbox as fixture
 from test_round_workflow import DUTIES, FIRST, LATER
 import test_round_workflow as serial_fixture
@@ -38,6 +38,40 @@ class RollingSubagents(unittest.TestCase):
 
     def pump(self, *args):
         return self.step("subagent-pump", "--wave-id", self.wave, *args)
+
+    def test_cancel_interrupted_after_fencing_completed_tickets_cannot_renew(self):
+        tickets = self.start()
+        for ticket in tickets:
+            self.review(ticket)
+
+        def interrupt(handles, **options):
+            self.assertTrue(revoke(handles, **options))
+            raise OSError("interrupted before cancellation checkpoint")
+
+        with patch("subagent_worker.revoke", side_effect=interrupt), self.assertRaises(OSError):
+            self.step("subagent-cancel", "--reason", "Stop the active wave")
+        before = self.state
+        self.assertEqual("subagent-cancel", self.step("resume")["next"])
+        self.assertEqual("subagent-cancel", self.pump()["next"])
+        self.assertEqual(before["subagent_wave"], self.state["subagent_wave"])
+        self.assertEqual(before["parallel"], self.state["parallel"])
+        self.step("subagent-cancel", "--reason", "Finish withdrawing the fenced work")
+        self.assertNotIn("subagent_wave", self.state)
+        self.assertFalse(self.bridge.contacts)
+
+    def test_interrupted_join_keeps_published_reviews_for_the_original_join(self):
+        tickets = self.start()
+        for ticket in tickets:
+            self.review(ticket)
+        manifest = self.step("subagent-inbox", "--wave-id", self.wave)["join_manifest"]
+        path = self.root / "attested.json"
+        write_json(path, manifest)
+        self.assertTrue(revoke(tickets))
+        self.assertEqual("subagent-join", self.pump()["next"])
+        self.step("subagent-join", "--agents-file", str(path))
+        self.assertNotIn("subagent_wave", self.state)
+        self.assertTrue(self.state["parallel"]["last_agent_tickets"])
+        self.assertFalse(self.bridge.contacts)
 
     def test_fast_slot_renews_without_slow_slot_or_double_importing_old_work(self):
         self.bridge.pages["alpha"] = ["one", "two", "three"]

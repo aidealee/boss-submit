@@ -5,22 +5,57 @@ from collections import Counter
 from pathlib import Path
 
 from policy import rules
-from round_plan import recommendation_keys
+from round_plan import (recommendation_keys, recommendation_replacement_limit,
+                        recommendation_replacements_left, recommendation_replacements_used)
+
+
+def recommendation_rotation(state):
+    scope = state.get("cross_page") or {}
+    if not scope.get("recommendation_only"):
+        return None
+    target = state.get("round_target") or state.get("daily_target")
+    limit = recommendation_replacement_limit(scope, target)
+    remaining = recommendation_replacements_left(scope, target)
+    used = recommendation_replacements_used(scope)
+    result = {"limit": limit, "used": used, "remaining": remaining, "budget_exhausted": remaining == 0}
+    if "recommendation_replacement_limit" not in scope:
+        successors = scope.get("recommendation_successors", {})
+        lanes = state.get("parallel", {}).get("lanes", {})
+        held = []
+        for key in successors.values():
+            if key in successors or key not in scope.get("deferred_keywords", {}):
+                continue
+            if key in lanes:
+                lane = lanes[key]
+                if lane.get("code") not in {"coverage_unverified", "empty_list"}:
+                    continue
+                gain = lane.get("global_new_count")
+            else:
+                gain = scope.get("recommendation_global_gains", {}).get(key)
+            if not gain:
+                held.append(key)
+        if held:
+            result["paused_without_new_ids"] = held
+    return result
 
 
 def recommendation_coverage(state):
-    """Compare ID sets on the planned recommendation tabs in page-number order."""
+    """Compare observed IDs for every recommendation source, including retired pages."""
     scope = state.get("cross_page") or {}
     keys = recommendation_keys(scope)
     if not scope.get("recommendation_only") and len(keys) < 2:
         return None
     lanes = state.get("parallel", {}).get("lanes", {})
     by_page = [set(lanes.get(key, {}).get("seen_ids", ())) for key in keys]
-    if scope.get("recommendation_only") and len(keys) == 1 and not lanes:
-        # A single recommendation source can also run without a native worker pool.
-        by_page[0].update(state.get("seen_ids", ()))
-        parked = scope.get("parked_sources", {}).get("", {}).get("progress", {})
-        by_page[0].update(parked.get("seen_ids", ()))
+    if scope.get("recommendation_only") and not lanes:
+        page = state.get("page") or {}
+        current = page.get("current_keyword") or ""
+        for key, ids in zip(keys, by_page):
+            ids.update(scope.get("recommendation_seen_ids", {}).get(key, ()))
+            saved = scope.get("parked_sources", {}).get(key, {})
+            ids.update(saved.get("progress", {}).get("seen_ids", ()))
+            if key == current and page.get("page_type", "recommend") == "recommend":
+                ids.update(state.get("seen_ids", ()))
     occurrences = Counter(job_id for ids in by_page for job_id in ids)
     earlier, pages = set(), []
     for page, (key, ids) in enumerate(zip(keys, by_page), 1):

@@ -84,6 +84,17 @@ def guard(flow):
         if step in {"reconcile", "status"}:
             return None
         return {"next": "reconcile", "wave_id": wave["id"]}
+    if step in {"resume", "subagent-dispatch", "subagent-pump", "deliver-reviewed"}:
+        # The host can stop after fencing workers and before committing the
+        # join/cancellation. Its durable marker belongs to the wave, including
+        # a checkpoint with no tickets between import and renewal.
+        directory = Path(flow.root) / "subagent_rounds" / s["round_id"] / wave["id"]
+        cancelled = (directory / "CANCELLED").is_file()
+        if cancelled or (directory / "STOP").is_file():
+            action = "subagent-cancel" if cancelled else "subagent-join"
+            return {"wave_id": wave["id"], "code": "lane_cancelled",
+                    "next": "drain-approved" if s.get("drain_approved") else action,
+                    "detail": "原工单已停止。按已保存的收回或汇总操作继续。"}
     if s.get("jd_batch_stage") == "stream" and s.get("phase") in {"queue", "decide"}:
         if step in {"resume", "subagent-dispatch"}:
             return {**_offer(flow), "next": flow.next_step()}
@@ -135,10 +146,10 @@ def dispatch(flow):
     if retry:
         flow.require("queue")
     else:
-        flow.require("parallel_discovery")
+        pages.require_discovery(flow)
     if s.get("inflight") or pool.get("pending_reviews") or ("safety_source" in pool):
         raise ValueError("本轮尚有待核验状态，不能发出新的分身工单。")
-    keys = [retry["keyword"]] if retry else pages._work(s)
+    keys = [retry["keyword"]] if retry else pages.discovery_work(flow)
     count = s["round_plan"]["subagent_count"]
     assignments = _assignments(flow, keys, count)
     starting = not pool.get("agents") and not pool.get("replacing_agents")
@@ -438,13 +449,17 @@ def _claim(ticket, cursor, claimed):
 
 def _renew(flow, wave):
     s, pool = flow.s, flow.s["parallel"]
+    if wave_incident(s):
+        return []
     occupied = {t["slot"]: t["keyword"] for t in wave["tickets"]}
-    assignments = _assignments(flow, pages._work(s), s["round_plan"]["subagent_count"], occupied)
+    assignments = _assignments(flow, pages.discovery_work(flow), s["round_plan"]["subagent_count"], occupied)
     if not assignments:
         return []
     roster = known_agents(pool)
     assignments = {slot: key for slot, key in assignments.items() if str(slot) in roster}
-    ready = pages.prepare_sources(flow, assignments.values())
+    ready = pages.prepare_sources(flow, assignments.values(), suspended=lambda: wave_incident(s))
+    if wave_incident(s):
+        return []
     result = []
     claimed = {t["claim_card"]["jobId"]: t["claim_card"] for t in wave["tickets"] if t.get("claim_card")}
     for slot, kw in assignments.items():
@@ -459,6 +474,8 @@ def _renew(flow, wave):
                                        agent_id=roster[str(slot)], lane=cursor)
         _claim(ticket, cursor, claimed)
         result.append(ticket)
+    if wave_incident(s):
+        return []
     wave["tickets"].extend(result)
     wave["tickets"].sort(key=lambda t: t["slot"])
     if result:

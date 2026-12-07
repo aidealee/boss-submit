@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_CEILING
 
 from browser import BrowserError, display_name_key, same_reviewed_job
 from ledger import is_confirmed_delivery
-from round_plan import ordered_names, recommendation_keys, source_query
+from round_plan import ordered_names, recommendation_keys, reserve_recommendation, source_query
 
 
 def new(tier_order, keywords, *, adaptive=False, include_recommendation=True):
@@ -24,7 +24,8 @@ def from_scope(scope):
     adaptive_default = not scope.get("recommendation_only") or "start_delivery_when" in scope
     plan = new(scope["tiers"], scope["keywords"], include_recommendation=scope.get("include_recommendation", True),
                adaptive=scope.get("source_strategy", "adaptive" if adaptive_default else "fixed") == "adaptive")
-    for field in ("recommendation_pages", "recommendation_only", "immediate_tiers", "confirmed_share"):
+    for field in ("recommendation_pages", "recommendation_only", "recommendation_replacement_limit",
+                  "immediate_tiers", "confirmed_share"):
         if field in scope:
             plan[field] = scope[field]
     policy = {key: scope[key] for key in ("switch_after_no_new_top", "switch_count_basis",
@@ -42,7 +43,13 @@ def count_new_discoveries(state, job_ids):
         return
     before = len(index)
     index.update(dict.fromkeys(job_ids, True))
-    state["total_new_all"] += len(index) - before
+    gained = len(index) - before
+    state["total_new_all"] += gained
+    scope = state.get("cross_page", {})
+    if gained and scope.get("recommendation_only") and not state.get("parallel"):
+        key = state.get("page", {}).get("current_keyword") or ""
+        gains = scope.setdefault("recommendation_global_gains", {})
+        gains[key] = gains.get(key, 0) + gained
 
 
 def observed_ids(state):
@@ -437,12 +444,36 @@ def _hold(state, blockers):
     state.update(phase="tier_hold", next_index=0, current_index=0, decision=None, current_jd=None)
 
 
-def defer_search_coverage(flow, reason=None):
-    """Park an unverified search frontier without counting it as a completed source."""
+def reserve_serial_replacement(state):
+    """Refill the single discovery slot from a saved, stalled frontier at most once."""
+    scope = state["cross_page"]
+    if (not scope.get("recommendation_only") or state.get("parallel") or state.get("inflight")
+            or state.get("drain_approved") or scope.get("early_delivery") or scope.get("retry")
+            or scope.get("discovery_sealed") or state.get("target_met") or next_source(state) is not None):
+        return False
+    successors = scope.get("recommendation_successors", {})
+    for source in scope.get("deferred_keywords", {}):
+        if source in successors or source not in scope.get("parked_sources", {}):
+            continue
+        if (source in successors.values() and "recommendation_replacement_limit" not in scope
+                and not scope.get("recommendation_global_gains", {}).get(source)):
+            continue
+        new = reserve_recommendation(scope, state.get("round_target") or state.get("daily_target"))
+        if new is None:
+            return False
+        scope.setdefault("recommendation_successors", {})[source] = new
+        state["phase"] = "tier_next_page"
+        return True
+    return False
+
+
+def defer_source_coverage(flow, reason=None):
+    """Park a bounded, unverified frontier without counting it as a completed source."""
     state = flow.s
     plan = state["cross_page"]
     keyword = state["page"]["current_keyword"]
-    if state["page"]["page_type"] != "search" or not keyword:
+    serial_feed = state["page"]["page_type"] == "recommend" and plan.get("recommendation_only") and not state.get("parallel")
+    if not serial_feed and (state["page"]["page_type"] != "search" or not keyword):
         return False
     reason = reason or state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
     event = {"action": "defer_coverage", "keyword": keyword, "reason": reason,
@@ -453,6 +484,8 @@ def defer_search_coverage(flow, reason=None):
     plan.setdefault("deferred_keywords", {})[keyword] = event
     plan["blockers"] = []
     state["phase"] = "tier_next_page" if next_source(state) is not None else "tier_discovery"
+    if serial_feed:
+        reserve_serial_replacement(state)
     return True
 
 
@@ -460,7 +493,7 @@ def resume_coverage(state):
     """Keep the collection cursor and cumulative scrolls, with a fresh bounded attempt."""
     batch = state["batch"]
     batch.update(exhausted=False, exhaust_reason="", exhaust_verified=False, stable=0)
-    if state["page"]["page_type"] == "search":
+    if state["page"]["page_type"] == "search" or state.get("cross_page", {}).get("recommendation_only"):
         batch["scroll_budget_start"] = batch.get("total_scrolls", 0)
     state.update(jd_batch_stage="collect_more", phase="batch")
 
@@ -509,9 +542,11 @@ def end_window(flow):
         state["jd_batch_stage"] = "coverage_hold"
         reason = state["batch"].get("exhaust_reason") or "未取得明确的列表结束或空结果证据"
         _hold(state, [{"kind": "page", "keyword": keyword, "reason": reason}])
-        defer_search_coverage(flow)
+        defer_source_coverage(flow)
         return
     flow.end_page()
+    if plan.get("recommendation_only") and not state.get("parallel"):
+        plan.setdefault("recommendation_seen_ids", {})[keyword] = list(state.get("seen_ids", ()))
     if keyword not in plan["finished_pages"]:
         plan["finished_pages"].append(keyword)
     if next_source(state) is not None:
@@ -670,7 +705,7 @@ def resume(flow):
     if state.get("phase") != "tier_hold":
         return
     if state.get("jd_batch_stage") == "coverage_hold":
-        if not defer_search_coverage(flow):
+        if not defer_source_coverage(flow):
             resume_coverage(state)
             plan["blockers"] = []
         return
@@ -790,6 +825,9 @@ def summary(state):
             "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
             "source_strategy": plan.get("source_strategy", "fixed"),
             "include_recommendation": plan.get("include_recommendation", True)}
+    if plan.get("recommendation_only") and not state.get("parallel"):
+        from insights import recommendation_rotation
+        info["recommendation_rotation"] = recommendation_rotation(state)
     for key in ("immediate_tiers", "confirmed_share"):
         if key in plan:
             info[key] = plan[key]

@@ -68,7 +68,7 @@ class OfflineDriver:
         self.expected_user = page["user"]
         return page
 
-    def open(self, profile, keyword, *, page_filters=None):
+    def open(self, profile, keyword, *, page_filters=None, prefer_current=True):
         keyword = keyword or ""
         self.tab_id = self.site.allocate_tab_id()
         base = self.site.url(keyword, [])
@@ -203,6 +203,28 @@ class RoundWorkflow(unittest.TestCase):
         result = self.step("init", "--additional", "1", "--round-plan", str(self.criteria))
         self.assertEqual("confirm", result["next"])
         self.assertEqual(QUERY, self.state["target_page"]["keyword"])
+        self.assertEqual([], self.contacts())
+
+    def test_raise_only_replacement_budget_keeps_saved_jds_and_legacy_scope(self):
+        self.plan["cross_page_priority"].update(keywords=[], recommendation_only=True, recommendation_replacement_limit=0)
+        write_json(self.criteria, self.plan)
+        self.site.pages = {"": ["early-card"]}
+        self.site.verified_end = False
+        self.step("init", "--additional", "3", "--round-plan", str(self.criteria))
+        self.review(["early-card"])
+        before = self.state
+        self.assertEqual("tier_discovery", before["phase"])
+        revision = self.root / "revision.json"
+        write_json(revision, {"round_id": before["round_id"], "base_revision": 0,
+                              "plan": {"cross_page_priority": {"recommendation_replacement_limit": 1}}})
+        self.step("revise-round", "--revision-file", str(revision))
+        after = self.state
+        self.assertEqual(before["jd_reviews"], after["jd_reviews"])
+        self.assertEqual(before["cross_page"]["candidates"], after["cross_page"]["candidates"])
+        self.assertEqual("tier_next_page", after["phase"])
+        self.assertEqual(1, after["round_plan"]["cross_page_priority"]["recommendation_pages"])
+        self.assertNotIn("recommendation_source_count", after["round_plan"]["cross_page_priority"])
+        self.assertEqual("evolve", self.step("resume")["next"])
         self.assertEqual([], self.contacts())
 
     def test_unbound_decision_file_cannot_inherit_the_current_job_id(self):

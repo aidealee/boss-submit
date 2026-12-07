@@ -7,7 +7,7 @@ from threading import Event
 from browser import BrowserError, review_fingerprint, same_reviewed_job
 import full_jd
 import parallel_lanes
-from round_plan import recommendation_keys, source_query
+from round_plan import recommendation_keys, recommendation_replacements_left, reserve_recommendation, source_query
 import tiers
 from storage import check_stop_requested
 
@@ -37,6 +37,8 @@ def next_step(state):
     if phase == "parallel_discovery":
         return "parallel-discover"
     if phase == "parallel_wait":
+        if _replacement_parents(state):
+            return "subagent-dispatch" if state["round_plan"].get("subagent_count") else "parallel-discover"
         if state["cross_page"].get("recommendation_only"):
             return "revisit-source"
         if state["cross_page"].get("deferred_keywords"):
@@ -90,6 +92,10 @@ def summary(state):
     if (state["cross_page"].get("recommendation_only") or len(recommendation_keys(state["round_plan"])) > 1):
         from insights import recommendation_coverage
         native["recommendation_coverage"] = recommendation_coverage(state)
+    scope = state["cross_page"]
+    if scope.get("recommendation_only"):
+        from insights import recommendation_rotation
+        native["recommendation_rotation"] = recommendation_rotation(state)
     return {**native, "parallel_pages": state["round_plan"]["parallel_pages"],
             "safety_incidents": list(_incidents(pool)),
             "pending_review_ids": list(pool.get("pending_reviews", {})),
@@ -154,6 +160,84 @@ def _work(state):
     sources = _sources(state)
     return ([k for k in sources if k in lanes and lanes[k]["status"] == "active"]
             + [k for k in sources if k not in lanes])
+
+
+def _replacement_parents(state):
+    """Return stalled, verified feeds whose slot is free and has no successor yet."""
+    plan, pool = state["cross_page"], state["parallel"]
+    target = state.get("round_target") or state.get("daily_target")
+    remaining = recommendation_replacements_left(plan, target)
+    if (not plan.get("recommendation_only") or not remaining
+            or state.get("phase") not in {"parallel_discovery", "parallel_wait"}
+            or state.get("inflight") or state.get("drain_approved") or state.get("pending_revision")
+            or state.get("target_met") or plan.get("retry") or plan.get("early_delivery")
+            or plan.get("discovery_sealed") or "safety_source" in pool):
+        return []
+    wave = state.get("subagent_wave") or {}
+    if wave.get("draining"):
+        return []
+    lanes = pool["lanes"]
+    active = set(_work(state)) | {t["keyword"] for t in wave.get("tickets", ())}
+    vacancies = state["round_plan"]["parallel_pages"] - len(active)
+    if vacancies <= 0:
+        return []
+    busy_slots = {lanes[k]["agent_slot"] for k in active if k in lanes and lanes[k].get("agent_slot")}
+    successors = plan.get("recommendation_successors", {})
+    replaced_feeds = set(successors.values())
+    keys = recommendation_keys(plan)
+    initial = keys[:plan.get("recommendation_pages", 1)]
+    # Preserve the first replacement for initial feeds which are still working or can rotate.
+    # An early, productive chain can use any surplus as soon as its own slot is idle.
+    stalls = {"coverage_unverified", "empty_list"}
+    reserved = {key for key in initial if key not in successors and (key in active or
+                (lanes.get(key, {}).get("status") == "parked" and lanes[key].get("code") in stalls))}
+    parents = []
+    for key in keys:
+        lane = lanes.get(key, {})
+        slot = lane.get("agent_slot")
+        if (lane.get("status") != "parked" or lane.get("code") not in stalls
+                or not lane.get("target") or lane.get("opening") or lane.get("pending_filter")
+                or key in successors or key in active or slot in busy_slots):
+            continue
+        if (key in replaced_feeds and "recommendation_replacement_limit" not in plan and
+                (not lane.get("global_new_count") or remaining <= len(reserved))):
+            continue
+        parents.append(key)
+        reserved.discard(key)
+        remaining -= 1
+        if slot:
+            busy_slots.add(slot)
+        if len(parents) == vacancies or not remaining:
+            break
+    return parents
+
+
+def discovery_work(flow):
+    """Allocate under the coordinator lock, before opening a tab or publishing its lease."""
+    s = flow.s
+    lanes = s["parallel"]["lanes"]
+    for key in _replacement_parents(s):
+        scope = s["cross_page"]
+        new = reserve_recommendation(scope, s.get("round_target") or s.get("daily_target"))
+        if new is None:
+            break
+        s["page"]["pages_processed"] += 1
+        lane = lanes[key]
+        successor = {"keyword": new, "status": "active", "number": s["page"]["pages_processed"]}
+        if lane.get("agent_slot"):
+            successor["agent_slot"] = lane["agent_slot"]
+        scope.setdefault("recommendation_successors", {})[key] = new
+        lanes[new] = successor
+        flow.cp.save(refresh_views=False)
+        flow.log("recommendation_source_replaced", previous=key, keyword=new, code=lane["code"])
+    return _work(s)
+
+
+def require_discovery(flow):
+    # A previous version may have parked every lane before fresh feeds could be allocated.
+    if flow.s["phase"] == "parallel_wait" and _replacement_parents(flow.s):
+        flow.s["phase"] = "parallel_discovery"
+    flow.require("parallel_discovery")
 
 
 def _select(flow, lane):
@@ -270,7 +354,7 @@ def _merge(flow, lane, event):
     earlier_jd = (pool["pending_reviews"].get(key) or plan["candidates"].get(key) or {}).get("jd")
     changed_details = kind == "jd" and earlier_jd and not same_reviewed_job(earlier_jd, event["jd"])
     signature = None
-    if kind == "jd" and len(recommendation_keys(plan)) > 1:
+    if kind == "jd" and (plan.get("recommendation_only") or len(recommendation_keys(plan)) > 1):
         signature = review_fingerprint(event["jd"])
         if not earlier_jd and prior and prior.get("status") in {"rejected", "duplicate"}:
             # A different or unprovable full JD on a second tab must not silently
@@ -361,7 +445,7 @@ def _schedule(flow):
         return
     if plan.get("discovery_policy") and tiers.trigger(flow, "deliver"):
         return
-    if _work(s):
+    if _work(s) or _replacement_parents(s):
         return
     if (plan.get("recommendation_only") and not plan.get("deferred_keywords")
             and all(kw in plan["finished_pages"] for kw in _sources(s))):
@@ -467,7 +551,7 @@ def recheck_safety(flow):
         return page
 
 
-def prepare_sources(flow, keywords):
+def prepare_sources(flow, keywords, *, suspended=None):
     s = flow.s
     lanes = s["parallel"]["lanes"]
     ready = []
@@ -475,6 +559,8 @@ def prepare_sources(flow, keywords):
     # or navigation invalidates it; every reader still verifies its real page.
     inventory = {}
     for kw in keywords:
+        if suspended and suspended():
+            break
         check_stop_requested()
         if kw not in lanes:
             s["page"]["pages_processed"] += 1
@@ -510,6 +596,10 @@ def accept_observation(flow, keyword, cursor, observation):
     s["total_scrolls_all"] += max(0, new_batch.get("total_scrolls", 0) - old_batch.get("total_scrolls", 0))
     s["total_batches_all"] += max(0, new_batch.get("batch_num", 0) - old_batch.get("batch_num", 0))
     new_ids = set(cursor.get("seen_ids", [])) - set(old.get("seen_ids", []))
+    index = s.get("round_discovered_ids")
+    if index is not None and s["cross_page"].get("recommendation_only"):
+        # Only the first committed observation earns this feed credit, including across restarts.
+        cursor["global_new_count"] = old.get("global_new_count", 0) + sum(key not in index for key in new_ids)
     tiers.count_new_discoveries(s, new_ids)
     # The list window was already cached when its jobs entered pending. Append
     # only newly observed or changed surfaces, including changes to an existing ID.
@@ -532,7 +622,7 @@ def accept_observation(flow, keyword, cursor, observation):
 
 def discover(flow):
     s = flow.s
-    flow.require("parallel_discovery")
+    require_discovery(flow)
     if "safety_source" in s["parallel"]:
         incident = s["parallel"].get("safety_error", {})
         raise BrowserError(incident.get("code", "risk_control"), incident.get("detail", "原标签待核验。"))
@@ -548,7 +638,7 @@ def discover(flow):
         flow.save()
         return _result(flow)
     lanes = s["parallel"]["lanes"]
-    ready = prepare_sources(flow, _work(s)[:s["round_plan"]["parallel_pages"]])
+    ready = prepare_sources(flow, discovery_work(flow)[:s["round_plan"]["parallel_pages"]])
     # A worker can mutate only its private lane copy. The coordinator commits the
     # returned cursor and observation together; a crash can replay a read, never a click.
     stop = Event()
@@ -560,7 +650,7 @@ def discover(flow):
             claimed = {}
             for kw in ready:
                 cursor = deepcopy(lanes[kw])
-                if len(recommendation_keys(s["round_plan"])) > 1:
+                if len(recommendation_keys(s["cross_page"])) > 1:
                     if not parallel_lanes.prepare_reader_work(cursor, s, claimed):
                         continue
                     claim = parallel_lanes.claim_card(cursor)

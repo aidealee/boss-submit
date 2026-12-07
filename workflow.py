@@ -32,7 +32,7 @@ SOURCE_PROGRESS = ("batch", "seen_ids", "page_done_ids", "queue", "window", "pro
                    "next_index", "current_index", "jd_batch_stage", "jd_batch_loaded",
                    "jd_batch_reviews", "jd_delivery_order")
 # These stops permit a fresh source check. They never certify the page or a send.
-UNLOADED_SEARCH = "多次核查后，当前搜索页仍无岗位卡片，也没有可核实的无结果提示。"
+UNLOADED_SOURCE = "多次核查后，当前来源仍无岗位卡片，也没有可核实的无结果提示。"
 RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list", "account_unverified"}
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录", "account_unverified": "当前页面尚未核实账号",
@@ -297,6 +297,10 @@ class Workflow:
             self.driver.retain_source_tabs = True
             self.driver.allow_unloaded_search = self.args.step in {
                 "init", "resume", "evolve", "revisit-source", "next-batch", "confirm", "navigate-search"}
+            scope = self.s.get("cross_page", {})
+            self.driver.allow_unloaded_recommendation = bool(scope.get("recommendation_only")
+                    and not (scope.get("retry") or scope.get("early_delivery") or self.s.get("drain_approved")
+                             or self.s.get("inflight") or full_jd.delivering(self.s)))
             self.driver.card_screening = bool(self.s.get("round_plan", {}).get("card_exclusions"))
             self.driver.page_filters = (self.s.get("target_page") or {}).get("applied_filters", [])
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
@@ -643,7 +647,7 @@ class Workflow:
         planned = self.s.get("round_plan")
         if self.s.get("drain_approved"):
             raise ValueError("本轮仅处理已有审批与回执。")
-        scope = (planned or {}).get("cross_page_priority") or self.s.get("cross_page", {})
+        scope = self.s.get("cross_page") or (planned or {}).get("cross_page_priority", {})
         if scope.get("recommendation_only") and (keyword or "") not in recommendation_keys(scope):
             raise ValueError("仅推荐轮次不能打开搜索来源。")
         previous = self.s.get("source_tabs", {}).get(str(self.s.get("tab_id")))
@@ -678,7 +682,7 @@ class Workflow:
             if self.s.get("source_confirmation_pending") and self.s["phase"] == "batch":
                 self.s["phase"] = "confirm"
             if info.get("list_unloaded"):
-                self.defer_unloaded_search(UNLOADED_SEARCH)
+                self.defer_unloaded_source(UNLOADED_SOURCE)
             if self.s["phase"] == "queue" and self.s.get("jd_batch_stage") == "review":
                 full_jd.advance(self)
             self.save()
@@ -691,9 +695,11 @@ class Workflow:
         scope = self.s.get("cross_page", {})
         owned_recommend = query is None and (scope.get("recommendation_pages", 1) > 1 or scope.get("recommendation_only"))
         open_options = {"prefer_current": False} if owned_recommend else {}
-        if parallel.enabled(self.s) and self.s.get("parallel_bootstrap_deferred") and not self.s.get("parallel"):
-            # A previous source is still waiting for a local repair. Open an
-            # independently owned page without selecting or navigating that tab.
+        recovering_bootstrap = parallel.enabled(self.s) and self.s.get("parallel_bootstrap_deferred") and not self.s.get("parallel")
+        replacement = keyword in scope.get("recommendation_successors", {}).values()
+        if recovering_bootstrap or replacement:
+            # Persist the opening intent before navigate and the new tab ID before
+            # filtering. A restart must recover the same replacement and allowance.
             import parallel_lanes
             lane = pending.setdefault("lane", {"keyword": keyword or ""})
             target = parallel_lanes.prepare_lane(lane, profile=self.profile, plan=planned, filters=filters,
@@ -704,7 +710,8 @@ class Workflow:
             driver.created_tab_id = driver.tab_id if target.get("created_in_round") == self.s["round_id"] else None
             driver.expected_url, driver.page_filters = target["url"], target["applied_filters"]
             info = dict(tabId=driver.tab_id, target_url=target["url"], user=self.s["account_name"],
-                        borrowed=bool(driver.borrowed_tab), applied_filters=driver.page_filters)
+                        borrowed=bool(driver.borrowed_tab), applied_filters=driver.page_filters,
+                        list_unloaded=bool(target.get("list_unloaded")))
         elif planned and filters:
             def save_pending(page):
                 pending["filter_page"] = dict(page)
@@ -762,7 +769,7 @@ class Workflow:
             p["keyword_runs"].append(dict(keyword=keyword, direction=direction, exhausted=False, delivered=0))
         self.save()
         if info.get("list_unloaded") and not parallel.enabled(self.s):
-            self.defer_unloaded_search(UNLOADED_SEARCH)
+            self.defer_unloaded_source(UNLOADED_SOURCE)
         self.log("open_page", keyword=keyword, tab_id=self.s["tab_id"])
         return {"page": info, "profile": self.profile, "next": self.next_step(), **self.target_progress()}
 
@@ -947,12 +954,14 @@ class Workflow:
     def read_groups(self):
         return self.valid_groups(read_json(Path(self.args.groups_file))) if self.args.groups_file else None
 
-    def defer_unloaded_search(self, reason):
+    def defer_unloaded_source(self, reason):
         """Leave a verified but unpopulated discovery list with its original obligations intact."""
         s = self.s
         keyword = s["page"]["current_keyword"]
         plan = s.get("cross_page") or {}
-        if (not keyword or s["page"]["page_type"] != "search" or s.get("inflight")
+        serial_feed = plan.get("recommendation_only") and not parallel.enabled(s) and s["page"]["page_type"] == "recommend"
+        search = bool(keyword) and s["page"]["page_type"] == "search"
+        if (not (search or serial_feed) or s.get("inflight")
                 or s.get("phase") not in {"confirm", "batch", "queue"} or s.get("pending_page")
                 or full_jd.delivering(s) or plan.get("retry") or plan.get("early_delivery")):
             return False
@@ -962,7 +971,7 @@ class Workflow:
                 # confirmation, whether it is a new search or a revisited one.
                 s["source_confirmation_pending"] = True
                 s["phase"] = "batch"
-            tiers.defer_search_coverage(self, reason)
+            tiers.defer_source_coverage(self, reason)
         else:
             # Ordinary batches lack a parked queue. Leave any outstanding JD
             # or approved candidate in place for the existing recovery path.
@@ -977,7 +986,7 @@ class Workflow:
                     break
             s["phase"] = "evolve"
         self.save()
-        self.log("empty_search_deferred", keyword=keyword, reason=reason)
+        self.log("empty_recommendation_deferred" if serial_feed else "empty_search_deferred", keyword=keyword, reason=reason)
         return True
 
     def next_batch(self):
@@ -995,7 +1004,7 @@ class Workflow:
         try:
             result = driver.collect(seen, old.copy(), loaded_only=check_window)
         except BrowserError as exc:
-            if exc.code != "empty_list" or not self.defer_unloaded_search(str(exc)):
+            if exc.code != "empty_list" or not self.defer_unloaded_source(str(exc)):
                 raise
             return {"batch": s["batch"], "new_count": 0, "next": self.next_step()}
         jobs = [*result.get("new_jobs", result["jobs"]), *result.get("changed_cards", [])]
@@ -1567,7 +1576,7 @@ class Workflow:
         keyword, reason = self.args.keyword.strip(), self.args.reason.strip()
         if (keyword not in plan.get("deferred_keywords", {}) or keyword not in plan.get("parked_sources", {})
                 or not reason or plan.get("early_delivery") or plan.get("discovery_sealed")):
-            raise ValueError("需指明已暂缓的原搜索词及值得续查的新依据。")
+            raise ValueError("需指明已暂缓的原来源及值得续查的新依据。")
         plan["condition_events"].append({"action": "revisit", "keyword": keyword, "reason": reason,
                                          "counts": dict(plan.get("condition_counts", {}).get(keyword, {}))})
         del plan["deferred_keywords"][keyword]
@@ -1657,19 +1666,23 @@ class Workflow:
             raise ValueError("关键词为空或已搜索。")
         return self.open_page(kw)
 
-    def recheck_unloaded_search(self, info, old_empty):
+    def recheck_unloaded_source(self, info, old_empty):
         """Revalidate a legacy empty-list stop without scrolling or consuming newly visible work."""
         s = self.s
         if s["phase"] in {"tier_next_page", "tier_discovery"}:
             return
         if info.get("list_unloaded"):
-            if not self.defer_unloaded_search(UNLOADED_SEARCH):
-                raise BrowserError("empty_list", UNLOADED_SEARCH)
+            if (s["phase"] == "tier_hold" and s.get("jd_batch_stage") == "coverage_hold"
+                    and s.get("cross_page", {}).get("recommendation_only") and not parallel.enabled(s)):
+                tiers.resume(self)
+                return
+            if not self.defer_unloaded_source(UNLOADED_SOURCE):
+                raise BrowserError("empty_list", UNLOADED_SOURCE)
         elif old_empty and s["phase"] == "batch" and s["page"]["page_type"] == "search":
             try:
                 self.browser().collect([], {}, loaded_only=True)
             except BrowserError as exc:
-                if exc.code != "empty_list" or not self.defer_unloaded_search(str(exc)):
+                if exc.code != "empty_list" or not self.defer_unloaded_source(str(exc)):
                     raise
 
     def resume_planned(self):
@@ -1759,7 +1772,7 @@ class Workflow:
             if info.get("restored_source") and phase in {"judgment", "decide"}:
                 phase = "queue"
             s["phase"] = phase
-            self.recheck_unloaded_search(info, code == "empty_list")
+            self.recheck_unloaded_source(info, code == "empty_list")
             if phase == "tier_hold":
                 tiers.resume(self)
             result = {"page": info}
@@ -1836,7 +1849,7 @@ class Workflow:
         if s["phase"] == "halted" and (city_hold or day_hold or recheck_page or same_jd_batch):
             s.update(phase=s["halted_from"], stop_reason="", stop_label="", stop_detail="",
                      stop_at="", stop_manual=False, stop_config=None, halted_from="", target_met=False)
-        self.recheck_unloaded_search(info, previously_empty and recheck_page)
+        self.recheck_unloaded_source(info, previously_empty and recheck_page)
         s["date"] = today
         s["profile_binding"] = dict(self.binding)
         self.save()
@@ -2065,9 +2078,9 @@ class Workflow:
                     and not (s.get("parallel") and a.step in {"read", "decide"} and s.get("jd_batch_stage") == "review")):
                 info = self.check_current_page()
                 if info.get("list_unloaded") and not (parallel.enabled(s) and a.step == "confirm"):
-                    if self.defer_unloaded_search(UNLOADED_SEARCH):
+                    if self.defer_unloaded_source(UNLOADED_SOURCE):
                         return {"phase": s["phase"], "next": self.next_step()}
-                    raise BrowserError("empty_list", UNLOADED_SEARCH)
+                    raise BrowserError("empty_list", UNLOADED_SOURCE)
             result = parallel.dispatch(self) if parallel.enabled(s) else None
             if result is None:
                 if a.step.startswith("subagent-"):

@@ -199,6 +199,7 @@ class Browser:
         self.pending_filter_page = None
         self.retain_source_tabs = False
         self.allow_unloaded_search = False
+        self.allow_unloaded_recommendation = False
         self.work_id = None
         self.session = session if session.startswith("boss-submit") else f"boss-submit-{session}"
         self.http = build_opener(ProxyHandler({}), _NoRedirect())
@@ -575,7 +576,7 @@ class Browser:
                 time.sleep(self.timing["landing_poll_seconds"])
         if search_shell and self.allow_unloaded_search:
             # Only source discovery can bind a blank shell. The caller validates
-            # its account and search route before recording any incomplete source.
+            # its account, route and selected filters before parking the source.
             self._owned_tab(tidy=True)
             return {**tab, **page, "workId": self.work_id, "list_unloaded": True}
         raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
@@ -1029,7 +1030,8 @@ class Browser:
             time.sleep(self.timing["panel_poll_seconds"])
         self.expected_url = current
         self.page_filters = filters
-        page = self._verified_page(require_cards=True, allow_empty=True, search_shell=keyword is not None)
+        discovery_shell = keyword is not None or self.allow_unloaded_recommendation
+        page = self._verified_page(require_cards=True, allow_empty=True, search_shell=discovery_shell)
         self.check_profile(page, profile, search=keyword is not None)
         self.pending_filter_page = None
         return dict(page, applied_filters=filters, borrowed=self.borrowed_tab == self.tab_id)

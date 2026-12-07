@@ -96,6 +96,7 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
                  checkpoint=None, scan_foreground=True, tab_inventory=None):
     """Called serially. Persist the creation intent, returned ID and filter transitions before collection."""
     driver = _driver(lane, account, session, round_id, daemon_url)
+    driver.allow_unloaded_recommendation = bool(plan.get("cross_page_priority", {}).get("recommendation_only"))
     def remember_challenge(tid):
         lane["incident_tab"] = tid
         if checkpoint:
@@ -246,6 +247,8 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
     target = dict(session=session, tab_id=driver.tab_id, url=url, keyword=lane["keyword"] or None,
                   applied_filters=info.get("applied_filters") or saved_filters,
                   borrowed=driver.borrowed_tab == driver.tab_id)
+    if info.get("list_unloaded"):
+        target["list_unloaded"] = True
     if lane["keyword"] and keyword is None:
         target["source_kind"] = "recommend"
     if not target["borrowed"] and (driver.created_tab_id == driver.tab_id or
@@ -355,7 +358,7 @@ def reviewed_card(review, job):
 
 def prepare_reader_work(cursor, state, claimed):
     """Choose one distinct review or advance an overlapping feed, keeping every pending card."""
-    scope = state["round_plan"]
+    scope = state.get("cross_page") or state["round_plan"]
     sources = recommendation_keys(scope)
     key = cursor["keyword"]
     if key not in sources or len(sources) < 2:
@@ -440,7 +443,9 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     seen = lane.setdefault("seen_ids", [])
     forced = lane.get("force_full_ids", [])
     unidentified = []
-    recommendation_pool = (len(recommendation_keys(plan)) > 1 and source_query(lane["keyword"], plan) is None)
+    scope = plan.get("cross_page_priority", {})
+    multiple_feeds = scope.get("recommendation_only") or len(recommendation_keys(plan)) > 1
+    recommendation_pool = multiple_feeds and source_query(lane["keyword"], plan) is None
     scan_ahead = lane.pop("scan_ahead", False)
     try:
         if not queue or scan_ahead:

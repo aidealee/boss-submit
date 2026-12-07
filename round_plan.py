@@ -33,12 +33,42 @@ def recommendation_keys(scope):
     scope = scope.get("cross_page_priority", scope)
     if not scope.get("include_recommendation", True):
         return []
-    return ["", *(f"@recommend/{n}" for n in range(2, scope.get("recommendation_pages", 1) + 1))]
+    count = scope.get("recommendation_source_count", scope.get("recommendation_pages", 1))
+    return ["", *(f"@recommend/{n}" for n in range(2, count + 1))]
+
+
+def recommendation_replacement_limit(scope, target=None):
+    if not scope.get("recommendation_only"):
+        return 0
+    return scope.get("recommendation_replacement_limit", max(scope.get("recommendation_pages", 1), target or 0))
+
+
+def recommendation_replacements_left(scope, target=None):
+    return max(0, recommendation_replacement_limit(scope, target) - recommendation_replacements_used(scope))
+
+
+def recommendation_replacements_used(scope):
+    initial = scope.get("recommendation_pages", 1)
+    return scope.get("recommendation_source_count", initial) - initial + scope.get("prior_recommendation_replacements", 0)
+
+
+def reserve_recommendation(scope, target=None):
+    """Allocate a durable distinct source key inside the coordinator's checkpoint lock."""
+    if not recommendation_replacements_left(scope, target):
+        return None
+    count = scope.get("recommendation_source_count", scope.get("recommendation_pages", 1)) + 1
+    scope["recommendation_source_count"] = count
+    return f"@recommend/{count}"
 
 
 def source_query(source_key, scope):
     """Translate a planned source to its browser query only at the browser boundary."""
     if not source_key:
+        return None
+    scope = scope.get("cross_page_priority", scope)
+    # A reader receives the immutable round plan. Only a recommendation-only
+    # plan reserves subsequent source IDs; mixed plans may use them as literal queries.
+    if scope.get("recommendation_only") and re.fullmatch(r"@recommend/(?:[2-9]|[1-9][0-9]+)", source_key):
         return None
     return None if source_key in recommendation_keys(scope) else source_key
 
@@ -68,6 +98,11 @@ def _recommendation_options(spec, priority, pages):
             raise ValueError("搜索词与本轮推荐页标识重名，请更换该词。")
     if only:
         priority["recommendation_only"] = True
+    if "recommendation_replacement_limit" in spec:
+        limit = spec["recommendation_replacement_limit"]
+        if not only or type(limit) is not int or limit < 0:
+            raise ValueError("recommendation_replacement_limit 仅用于仅推荐轮次，须为非负整数。")
+        priority["recommendation_replacement_limit"] = limit
 
 
 def _filter_list(items, reserved):
@@ -219,7 +254,7 @@ def validate_round_plan(value):
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
                        "switch_count_basis", "switch_when", "start_delivery_when", "recommendation_only",
-                       "recommendation_pages", "immediate_tiers", "confirmed_share"),
+                       "recommendation_pages", "recommendation_replacement_limit", "immediate_tiers", "confirmed_share"),
                 "cross_page_priority")
         implicit_sources = coordinated or spec.get("recommendation_only") is True
         tiers = ordered_names(spec.get("tiers", ["默认"] if implicit_sources else None), "tiers")
