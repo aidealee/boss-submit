@@ -127,6 +127,27 @@ class FullJdBrowserTests(unittest.TestCase):
                 expected_actions = {"send_button": ["begin", "send"], "stay_dialog": ["begin", "stay"]}
                 self.assertEqual(expected_actions.get(kind, ["begin"]), interactions)
 
+    def test_existing_contact_at_preflight_or_atomic_begin_never_clicks_send(self):
+        for contact_at in ("inspect_delivery", "begin"):
+            with self.subTest(contact_at=contact_at):
+                job = dict(card("prior"), source_tab_id=42)
+                tab = ReviewTab([{"jobs": [job]}])
+                jd = tab.read_complete(job)
+                original = tab._op
+                def current(name, arg=None):
+                    if name == "inspect_delivery":
+                        return {"verified": True, "button": "继续沟通" if contact_at == name else "立即沟通"}
+                    if name == "begin":
+                        return {"skipped": True, "detail": "已沟通过"}
+                    return original(name, arg)
+                with patch.object(tab, "_op", side_effect=current) as commands:
+                    result = tab.deliver(job, jd)
+                ops = [call.args[0] for call in commands.call_args_list]
+                self.assertNotIn("send", ops)
+                self.assertEqual(int(contact_at == "begin"), ops.count("begin"))
+                self.assertEqual(("skip", "preexisting_contact"), (result["status"], result["evidence_kind"]))
+                self.assertFalse(tab.attempted)
+
     def test_first_batch_includes_all_observed_ids_even_above_batch_size(self):
         first = [card(str(i)) for i in range(60)]
         tab = ReviewTab([{"jobs":first + [first[0]], "end":"end", "virtual":True},

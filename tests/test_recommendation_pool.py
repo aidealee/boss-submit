@@ -136,8 +136,9 @@ class RecommendationPool(unittest.TestCase):
         self.assertEqual("success", ledger.get_operation(contact_op + "/employment-recheck")["status"])
         self.assertEqual(1, len(self.bridge.contacts))
 
-    def test_three_identical_urls_contribute_distinct_jobs_and_deliver_from_original_tab(self):
-        tickets = self.start([["shared", "one"], ["shared", "high"], ["shared", "three"]])
+    def test_three_identical_urls_count_distinct_jobs_and_reverify_reopened_candidate(self):
+        feeds = [["shared", "one"], ["shared", "high"], ["shared", "three"]]
+        tickets = self.start(feeds)
         self.assertEqual(3, len({t["tab_id"] for t in tickets}))
         urls = [self.bridge.tabs[t["tab_id"]]["url"] for t in tickets]
         self.assertEqual(1, len(set(urls)))
@@ -149,8 +150,13 @@ class RecommendationPool(unittest.TestCase):
         self.assertCountEqual(["shared", "one", "high", "three"], [job for _, job in self.bridge.details])
         self.assertEqual("deliver-reviewed --job-id high", result["next"])
         self.assertEqual([], self.bridge.contacts)
+        self.assertNotIn(tickets[1]["tab_id"], self.bridge.tabs)
+        feeds[0] = ["high"]  # The new page must establish the job again under the original filters.
         self.step("deliver-reviewed", "--job-id", "high")
-        self.assertEqual([(tickets[1]["tab_id"], "high")], self.bridge.contacts)
+        (new, key), = self.bridge.contacts
+        self.assertEqual("high", key)
+        self.assertNotIn(new, {t["tab_id"] for t in tickets})
+        self.assertEqual(tickets[1]["tab_id"], self.state["cross_page"]["candidates"][key]["job"]["original_source_tab_id"])
 
     def test_late_identical_feed_checks_all_mounted_repeats_in_one_readonly_ticket(self):
         all_ids = ["a", "b", "c"]
@@ -170,13 +176,28 @@ class RecommendationPool(unittest.TestCase):
         self.assertEqual(3, len(self.bridge.details))
         self.assertEqual(3, self.state["total_new_all"])
 
+    def test_recruiter_presence_differs_across_tabs_but_job_is_read_and_counted_once(self):
+        tickets = self.start([["shared"], ["shared"]])
+        old_dom = self.bridge.dom
+        def different_presence(tid, op, args):
+            out = old_dom(tid, op, args)
+            if op == "cards":
+                for card in out["jobs"]:
+                    card["online"] = "active" if tid == tickets[0]["tab_id"] else "recent"
+            return out
+        with patch.object(self.bridge, "dom", side_effect=different_presence):
+            self.drain(tickets)
+        self.assertEqual(["shared"], [key for _, key in self.bridge.details])
+        self.assertEqual({"shared"}, set(self.state["jd_reviews"]))
+        self.assertEqual(1, self.state["total_new_all"])
+
     def test_recover_lost_candidate_feed_keeps_other_identical_address_binding(self):
         feeds = [["first"], ["high"]]
         tickets = self.start(feeds)
         self.drain(tickets)
         first, lost = [t["tab_id"] for t in tickets]
         key = tickets[1]["keyword"]
-        self.bridge.tabs.pop(lost)
+        self.assertNotIn(lost, self.bridge.tabs)
         feeds[0] = ["high"]  # live replacement feed again surfaces this approved ID
         result = self.step("read")
         self.assertEqual("high", result["job"]["jobId"])
@@ -197,6 +218,19 @@ class RecommendationPool(unittest.TestCase):
     def test_idle_slot_rotates_without_waiting_for_peer_and_closes_only_unneeded_feed(self):
         first, slow = self.start([["same"], ["other"]], replacements=[["same", "fresh"]], stalled=[0])
         current = first
+        request = self.bridge.request
+        replacement_opens = []
+        def audit(event_driver, route, payload=None, timeout=None):
+            if payload and payload["action"] == "navigate" and payload["args"].get("newTab"):
+                self.assertNotIn(first["tab_id"], self.bridge.tabs)
+                self.assertTrue(self.state["source_tabs"][str(first["tab_id"])]["released"])
+                self.assertIn(slow["tab_id"], self.bridge.tabs)
+                self.assertLess(len(set(self.bridge.tabs) - {self.bridge.user_tab}), 2)
+                replacement_opens.append(payload["args"]["url"])
+            return request(event_driver, route, payload, timeout)
+        trace = patch.object(self.bridge, "request", side_effect=audit)
+        trace.start()
+        self.addCleanup(trace.stop)
         for _ in range(5):
             item = self.worker(current, "read")
             if item["status"] == "review":
@@ -208,6 +242,8 @@ class RecommendationPool(unittest.TestCase):
             self.assertEqual(slow, waiting)
             if current["keyword"] != first["keyword"]:
                 break
+        self.assertEqual(1, len(replacement_opens))
+        trace.stop()
         self.assertEqual("@recommend/3", current["keyword"])
         self.assertEqual((1, "fixture-child-1"), (current["slot"], current["agent_id"]))
         self.assertEqual({"example", "training"}, self.selections[current["tab_id"]])
@@ -223,6 +259,22 @@ class RecommendationPool(unittest.TestCase):
         self.assertEqual(3, self.state["total_new_all"])
         self.assertEqual(1, self.state["parallel"]["lanes"]["@recommend/3"]["global_new_count"])
         self.assertEqual(1, sum(key == "same" for _, key in self.bridge.details))
+        self.assertFalse(self.bridge.contacts)
+
+    def test_retained_feed_holds_slot_until_released_then_resumes_replacement(self):
+        first, = self.start([["same"]], replacements=[["new"]], stalled=[0], goal=3)
+        self.step("retain-tab", "--tab-id", str(first["tab_id"]))
+        self.drain([first])
+        s = self.state
+        self.assertEqual([first["tab_id"]], self.feed_tabs)
+        self.assertEqual("page_limit_reached", s["parallel"]["lanes"]["@recommend/2"]["code"])
+        self.assertNotIn("", s["cross_page"]["finished_pages"])
+        self.assertIn("same", s["jd_reviews"])
+        self.step("retain-tab", "--tab-id", str(first["tab_id"]), "--clear-retention")
+        self.assertNotIn(first["tab_id"], self.bridge.tabs)
+        result = self.step("subagent-dispatch")
+        self.assertEqual(["@recommend/2"], [t["keyword"] for t in result["tickets"]])
+        self.assertIn(self.bridge.user_tab, self.bridge.tabs)
         self.assertFalse(self.bridge.contacts)
 
     def test_default_stops_duplicate_only_chain_and_keeps_its_unfinished_range(self):

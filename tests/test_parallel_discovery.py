@@ -242,8 +242,11 @@ class ParallelDiscovery(unittest.TestCase):
         self.step("resume")
         self.assertNotEqual(0, self.step("status")["remaining"])
         self.assertEqual(["high"], [key for _, key in self.bridge.contacts])
-        self.assertIn(self.bridge.contacts[0][0], self.bridge.tabs)
-        self.assertEqual(0, Ledger(self.root).cumulative_success())
+        self.assertIn(self.bridge.contacts[0][0], self.bridge.closed)
+        ledger = Ledger(self.root)
+        [pending] = ledger.pending_round_contacts(self.state["round_id"])
+        self.assertEqual("high", pending["jobId"])
+        self.assertEqual(0, ledger.cumulative_success())
 
     def test_round_authorized_early_wave_stops_active_and_unopened_sources_at_target(self):
         self.bridge.pages["gamma"] = ["unopened"]
@@ -257,25 +260,23 @@ class ParallelDiscovery(unittest.TestCase):
         self.assertNotIn("shared", [key for _, key in self.bridge.details])
         self.assertEqual({self.bridge.user_tab}, set(self.bridge.tabs))
 
-    def test_explicit_immediate_category_still_waits_for_both_reviews_in_this_wave(self):
+    def test_category_match_sends_before_the_next_parallel_semantic_review(self):
         category = "Fixture category"
-        self.start(immediate={category: DUTIES})
+        self.start(goal=2, immediate={category: DUTIES})
         self.step("parallel-discover")
         first = self.state["current_jd"]["jobId"]
-        for index in range(2):
-            self.assertEqual("judgment", self.state["phase"])
-            key = self.state["current_jd"]["jobId"]
-            decision = dict(serial_fixture.RoundWorkflow.approval(key), tier=FIRST)
-            if index == 0:
-                decision["immediate_match"] = {"category": category, "evidence": [DUTIES]}
-            dest = self.root / "proposal.json"
-            write_json(dest, decision)
-            self.step("write-decision", "--decision-file", str(dest))
-            self.step("decide")
-        self.assertEqual([], self.bridge.contacts)
+        decision = dict(serial_fixture.RoundWorkflow.approval(first), tier=FIRST,
+                        immediate_match={"category": category, "evidence": [DUTIES]})
+        dest = self.root / "proposal.json"
+        write_json(dest, decision)
+        self.step("write-decision", "--decision-file", str(dest))
+        self.step("decide")
+        waiting, = self.state["parallel"]["pending_reviews"]
         self.assertEqual(first, self.step("read")["job"]["jobId"])
         self.step("decide")
         self.assertEqual([first], [key for _, key in self.bridge.contacts])
+        self.assertEqual("judgment", self.state["phase"])
+        self.assertEqual(waiting, self.state["current_jd"]["jobId"])
         self.assertNotIn("shared", [key for _, key in self.bridge.details])
 
     def test_one_blocked_detail_does_not_lose_another_pages_completed_jd(self):
@@ -304,7 +305,7 @@ class ParallelDiscovery(unittest.TestCase):
         self.start()
         self.assertCountEqual(self.review_to_delivery(), ["low", "shared", "high"])
         old = self.state["cross_page"]["candidates"]["high"]["source_tab_id"]
-        self.bridge.tabs.pop(old)
+        self.assertIn(old, self.bridge.closed)
         self.step("resume")
         result = self.step("read")
         self.assertEqual("high", result["job"]["jobId"])
@@ -323,8 +324,12 @@ class ParallelDiscovery(unittest.TestCase):
         self.assertEqual("high", self.step("read")["job"]["jobId"])
         self.step("decide")
         self.assertIn(tabs["high"], self.bridge.closed)
-        self.assertNotIn(tabs["low"], self.bridge.closed)
-        self.assertEqual("low", self.step("read")["job"]["jobId"])
+        self.assertIn(tabs["low"], self.bridge.closed)
+        restored = self.step("read")["job"]
+        self.assertEqual("low", restored["jobId"])
+        self.assertNotEqual(tabs["low"], restored["source_tab_id"])
+        self.step("decide")
+        self.assertEqual(["high", "low"], [key for _, key in self.bridge.contacts])
 
     def test_crash_after_private_cursors_are_committed_resumes_saved_jds_without_rereading(self):
         self.start()

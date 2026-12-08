@@ -33,7 +33,7 @@ SOURCE_PROGRESS = ("batch", "seen_ids", "page_done_ids", "queue", "window", "pro
                    "jd_batch_reviews", "jd_delivery_order")
 # These stops permit a fresh source check. They never certify the page or a send.
 UNLOADED_SOURCE = "多次核查后，当前来源仍无岗位卡片，也没有可核实的无结果提示。"
-RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list", "account_unverified"}
+RECHECKABLE_PAGE_STOPS = {"wrong_landing", "stale_page", "page_filter_unverified", "bridge_error", "empty_list", "account_unverified", "page_limit_reached"}
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录", "account_unverified": "当前页面尚未核实账号",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
@@ -121,6 +121,7 @@ class Workflow:
         self.upgraded_queue = not fresh_task and full_jd.upgrade_checkpoint(self.s, self.ledger)
         if not fresh_task:
             round_lifecycle.upgrade_button_receipts(self)
+            tiers.restore_precontact_skips(self)
 
     def log(self, event, **data):
         append_log(self.root / "run.jsonl", dict(event=event, session_id=self.s.get("session_id"), **data))
@@ -186,8 +187,10 @@ class Workflow:
             raise BrowserError("wrong_landing", "恢复中的标签与原断点来源或账号不符")
         def recover(previous_id):
             driver.recover_list_tab(previous_id, url)
+            self.driver = driver
             pending[str(old_id)] = dict(tab_id=driver.tab_id, borrowed=driver.borrowed_tab == driver.tab_id,
                                         url=url, account_name=s["account_name"])
+            self.adopt_allocation(driver.tab_id)
             self.cp.save(refresh_views=False)
         if marker:
             driver.tab_id, driver.expected_url = marker["tab_id"], url
@@ -229,6 +232,7 @@ class Workflow:
         for key in ("queue", "window", "jd_batch_reviews", "jd_reviews", "card_exclusions", "cross_page", "parallel"):
             remap(s.get(key))
         binding = dict(source, tab_id=new_id)
+        source_lifecycle.inherit_verified_tabs(binding, source)
         if s.get("parallel"):
             binding["borrowed"] = bool(borrowed)
         binding.pop("released", None)
@@ -282,6 +286,31 @@ class Workflow:
             return search_url(self.plan, profile, keyword)
         return self.plan["urls"]["recommend"]
 
+    def adopt_allocation(self, tab_id):
+        marker = self.s.get("opening_source_tab")
+        if marker and marker.get("tab_id") == tab_id:
+            del self.s["opening_source_tab"]
+
+    def allocate_list_tab(self, driver, url, *, missing=None):
+        import parallel_lanes
+        s = self.s
+        field = "opening_source_tab"
+        source = {"missing_tab": missing, "keyword": (s.get("pending_page") or {}).get("keyword")}
+        if field in s and s[field].get("source") != source:
+            raise BrowserError("page_limit_reached", "另一个来源的开页回执仍待核对，保留原开页断点。")
+
+        def save_opening():
+            s[field]["source"] = source
+            self.cp.save(refresh_views=False)
+
+        address = driver._page_key(url)
+        if not address:
+            raise BrowserError("wrong_landing", "无法核实待打开的岗位列表地址")
+        return parallel_lanes.new_source_tab(driver, address, s, field=field, round_id=s.get("round_id") or s["session_id"],
+            checkpoint=save_opening, before_open=lambda visible, owned_ids: source_lifecycle.before_open(
+                self, exclude_tab=missing, visible_ids=visible, owned_ids=owned_ids,
+                allow_suspend=missing is not None, opening=s.get(field)))
+
     def browser(self):
         if self.driver is None:
             if self.has_legacy_tab():
@@ -293,8 +322,10 @@ class Workflow:
                 self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
+            driver = self.driver
+            driver.allocate_list_tab = lambda url, **kwargs: self.allocate_list_tab(driver, url, **kwargs)
+            driver.pending_list_allocation = bool(self.s.get("opening_source_tab"))
             if self.s.get("parallel"):
-                driver = self.driver
                 driver.before_contact = lambda: self.check_parallel_contact_context(driver)
             self.driver.retain_source_tabs = True
             self.driver.allow_unloaded_search = self.args.step in {
@@ -603,6 +634,7 @@ class Workflow:
         return self.s.get("round_plan", {}).get("page_filters", {}).get(page, [])
 
     def bind_planned_page(self, info, keyword, *, source_kind=None):
+        self.adopt_allocation(info["tabId"])
         self.set_tab(info)
         target = self.s["target_page"]
         target.update(keyword=keyword, applied_filters=info.get("applied_filters") or self.page_filters(keyword))
@@ -677,11 +709,15 @@ class Workflow:
                 "seen_ids": list(self.s["seen_ids"]), "processed": list(self.s["processed"]),
                 "next_index": self.s["next_index"], "queue_ids": [j["jobId"] for j in self.s["queue"]]}
             self.cp.save(refresh_views=False)
-        if planned:
+        if planned or self.s.get("pending_page") or previous and (previous.get("keyword") or "") != (keyword or ""):
             pending = self.s.setdefault("pending_page", {"keyword": keyword})
             if keyword != pending["keyword"]:
                 raise ValueError("请先恢复本轮正在核验的目标页面。")
             self.save()
+        if previous and (previous.get("keyword") or "") != (keyword or ""):
+            source_lifecycle.before_open(self, replacing=previous, reserve=False)
+            if previous.get("released"):
+                self.driver = None
         parked = self.s.get("cross_page", {}).get("parked_sources", {})
         if (keyword or "") in parked:
             snapshot = parked[keyword or ""]
@@ -721,7 +757,9 @@ class Workflow:
             lane = pending.setdefault("lane", {"keyword": keyword or ""})
             target = parallel_lanes.prepare_lane(lane, profile=self.profile, plan=planned, filters=filters,
                     account=self.s["account_name"], session=self.s["bridge_session"], round_id=self.s["round_id"],
-                    daemon_url=self.args.daemon_url, checkpoint=lambda _: self.cp.save(refresh_views=False))
+                    daemon_url=self.args.daemon_url, checkpoint=lambda _: self.cp.save(refresh_views=False),
+                    before_open=lambda visible, owned_ids: source_lifecycle.before_open(
+                        self, visible_ids=visible, owned_ids=owned_ids, opening=lane.get("opening")))
             driver.tab_id = target["tab_id"]
             driver.borrowed_tab = driver.tab_id if target.get("borrowed") else None
             driver.created_tab_id = driver.tab_id if target.get("created_in_round") == self.s["round_id"] else None
@@ -732,6 +770,7 @@ class Workflow:
         elif planned and filters:
             def save_pending(page):
                 pending["filter_page"] = dict(page)
+                self.adopt_allocation(page["tabId"])
                 if page.get("account_name") and not self.s.get("account_name"):
                     self.s["account_name"] = page["account_name"]
                 self.save()
@@ -1732,6 +1771,9 @@ class Workflow:
             return self.halt("wrong_landing", "本轮计划绑定的 Chrome 标签页无法核实。")
         if self.args.ack_risk:
             self.browser().check()
+        if code == "page_limit_reached" and s["phase"] == "halted":
+            # Re-evaluate capacity after existing safety gates using the saved source/queue.
+            s["phase"] = phase
         scope = s.get("cross_page", {})
         if job_review.displaced_retry(s, phase):
             s["phase"] = phase
@@ -1809,7 +1851,7 @@ class Workflow:
 
     def resume(self):
         s = self.s
-        if s.get("round_plan") or s.get("requirement_revision") or s.get("drain_approved"):
+        if s.get("round_plan") or s.get("requirement_revision") or s.get("drain_approved") or s.get("pending_page"):
             return self.resume_planned()
         if not s:
             return self.init() if self.city_marker else {"next":"init"}

@@ -286,18 +286,21 @@ class RollingSubagents(unittest.TestCase):
         self.assertEqual("risk_control", self.pump()["code"])
         self.assertFalse(self.bridge.contacts)
 
-    def test_immediate_approval_drains_inflight_before_exposing_single_reviewed_candidate(self):
-        fast, slow = self.start(immediate={"Fixture category": DUTIES})
+    def test_immediate_category_sends_without_waiting_for_unrelated_lease(self):
+        fast, slow = self.start(immediate={"Fixture category": DUTIES}, goal=3)
         key = self.worker(fast, "read")["job"]["jobId"]
         proposal = dict(serial_fixture.RoundWorkflow.approval(key), tier=LATER,
                         immediate_match={"category": "Fixture category", "evidence": [DUTIES]})
         self.worker(fast, "submit", decision=proposal)
-        self.assertEqual("delivery_check", self.pump()["draining"])
+        result = self.pump()
+        self.assertEqual([slow], result["tickets"])
+        self.assertEqual(f"deliver-reviewed --job-id {key}", result["next"])
+        self.assertEqual("success", self.step("deliver-reviewed", "--job-id", key)["status"])
+        self.assertEqual([(fast["tab_id"], key)], self.bridge.contacts)
         self.review(slow)
-        self.assertTrue(self.pump()["drained"])
-        self.assertEqual("immediate", self.state["jd_batch_stage"])
-        self.assertEqual(key, self.state["queue"][0]["jobId"])
-        self.assertFalse(self.bridge.contacts)
+        self.pump()
+        self.assertEqual("ready", self.state["cross_page"]["candidates"]["high"]["status"])
+        self.assertEqual(1, self.step("status")["round_confirmed"])
 
     def test_ended_round_revokes_renewed_ticket_without_replaying_a_contact(self):
         fast, _ = self.start()

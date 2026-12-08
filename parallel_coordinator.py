@@ -7,6 +7,7 @@ from threading import Event
 from browser import BrowserError, review_fingerprint, same_reviewed_job
 import full_jd
 import parallel_lanes
+import source_lifecycle
 from round_plan import recommendation_keys, recommendation_replacements_left, reserve_recommendation, source_query
 import tiers
 from storage import check_stop_requested
@@ -37,7 +38,7 @@ def next_step(state):
     if phase == "parallel_discovery":
         return "parallel-discover"
     if phase == "parallel_wait":
-        if _replacement_parents(state):
+        if _replacement_parents(state) or _capacity_waiters(state):
             return "subagent-dispatch" if state["round_plan"].get("subagent_count") else "parallel-discover"
         if state["cross_page"].get("recommendation_only"):
             return "revisit-source"
@@ -154,11 +155,25 @@ def _sources(state):
     return sources
 
 
+def _capacity_waiters(state):
+    lanes = state["parallel"]["lanes"]
+    waiting = [key for key in _sources(state) if key in lanes and lanes[key]["status"] == "parked"
+               and lanes[key].get("code") == "page_limit_reached"]
+    if not waiting:
+        return []
+    count = source_lifecycle.checkpoint_page_count(state)
+    limit = state["round_plan"]["parallel_pages"]
+    # An unverified close or unbound owned page may require the user to resolve
+    # its ownership. Do not repeatedly allocate against the very same evidence.
+    return [key for key in waiting if count < min(limit, lanes[key].get("waiting_page_count", limit))]
+
+
 def _work(state):
     lanes = state["parallel"]["lanes"]
     # Continue bound sources before opening another, keeping the live readers bounded by N.
     sources = _sources(state)
     return ([k for k in sources if k in lanes and lanes[k]["status"] == "active"]
+            + _capacity_waiters(state)
             + [k for k in sources if k not in lanes])
 
 
@@ -235,7 +250,7 @@ def discovery_work(flow):
 
 def require_discovery(flow):
     # A previous version may have parked every lane before fresh feeds could be allocated.
-    if flow.s["phase"] == "parallel_wait" and _replacement_parents(flow.s):
+    if flow.s["phase"] == "parallel_wait" and (_replacement_parents(flow.s) or _capacity_waiters(flow.s)):
         flow.s["phase"] = "parallel_discovery"
     flow.require("parallel_discovery")
 
@@ -282,6 +297,7 @@ def _binding(flow, lane, old_target):
             remap(s.get(key))
         remap(s["parallel"]["pending_reviews"])
         s["source_tabs"].pop(str(old_id), None)
+    source_lifecycle.inherit_verified_tabs(target, old_target)
     s.setdefault("source_tabs", {})[str(tid)] = dict(target)
 
 
@@ -291,6 +307,8 @@ def _park(flow, lane, code, reason):
                  keyword=lane["keyword"], code=code, reason=str(reason),
                  counts=dict(s["cross_page"].get("condition_counts", {}).get(lane["keyword"], {})))
     lane.update(status="parked", reason=str(reason), code=code)
+    if code == "page_limit_reached":
+        lane["waiting_page_count"] = source_lifecycle.checkpoint_page_count(s)
     s["cross_page"].setdefault("deferred_keywords", {})[lane["keyword"]] = event
     s["cross_page"].setdefault("condition_events", []).append(event)
     flow.log("parallel_source_parked", **event)
@@ -448,16 +466,6 @@ def _schedule(flow):
     plan = s["cross_page"]
     if s.get("subagent_wave"):
         return
-    # Even an explicitly authorized immediate category is released only after
-    # every semantic decision in this group has been merged by the one writer.
-    immediate = [c for key, c in plan["candidates"].items() if c["status"] == "ready"
-                 and c["decision"].get("immediate_match") and key not in plan["conflicts"]
-                 and tiers.quota_allows(flow, c["tier"])]
-    if immediate:
-        c = min(immediate, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]))
-        s.update(phase="queue", jd_batch_stage="immediate", queue=[c["job"]], next_index=1,
-                 jd_batch_reviews={c["job"]["jobId"]: c}, processed=[], jd_delivery_order=[1])
-        return
     if plan.get("discovery_policy") and tiers.trigger(flow, "deliver"):
         return
     if _work(s) or _replacement_parents(s):
@@ -588,8 +596,14 @@ def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False):
         old = deepcopy(lane.get("target"))
         try:
             registered = old is not None and s.get("source_tabs", {}).get(str(old["tab_id"])) == old
+            parent_key = next((key for key, successor in s["cross_page"].get("recommendation_successors", {}).items()
+                               if successor == kw), None)
+            replacing = (lanes.get(parent_key) or {}).get("target") if parent_key is not None else None
             parallel_lanes.prepare_lane(lane, **_params(flow, lane), scan_foreground=not ready, tab_inventory=inventory,
-                                        checkpoint=lambda _: flow.cp.save(refresh_views=False))
+                                        checkpoint=lambda _: flow.cp.save(refresh_views=False),
+                                        before_open=lambda ids, owned_ids: source_lifecycle.before_open(
+                                            flow, replacing=replacing, visible_ids=ids, owned_ids=owned_ids,
+                                            allow_suspend=single_recheck, opening=lane.get("opening")))
             _binding(flow, lane, old)
         except BrowserError as exc:
             if exc.code not in LOCAL_STOPS:
@@ -598,6 +612,12 @@ def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False):
                 raise
             _unavailable(flow, lane, exc.code, str(exc))
         else:
+            if lane.get("code") == "page_limit_reached":
+                lane.update(status="active")
+                lane.pop("code")
+                lane.pop("waiting_page_count", None)
+                lane.pop("reason", None)
+                s["cross_page"].get("deferred_keywords", {}).pop(kw, None)
             ready.append(kw)
             if registered and inventory.get("unchanged"):
                 continue

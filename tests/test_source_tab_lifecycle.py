@@ -129,12 +129,14 @@ class ParkedSourceTabs(unittest.TestCase):
             driver.created_tab_id = page["tabId"]
             return page
 
-        def close(driver, source, account):
+        def close(driver, source, account, *, release_current=False):
             disk = self.state
             self.assertEqual(disk["target_page"]["tab_id"], driver.tab_id)
-            self.assertNotEqual(driver.tab_id, source["tab_id"])
+            self.assertEqual(driver.tab_id == source["tab_id"], release_current)
             self.assertEqual(disk["account_name"], account)
-            self.assertNotIn("pending_page", disk)
+            if release_current and disk.get("pending_page"):
+                self.assertFalse(any(tab.get("keyword") == disk["pending_page"]["keyword"]
+                                     for tab in self.site.tabs.values() if isinstance(tab, dict)))
             if source["keyword"] not in disk["cross_page"]["finished_pages"]:
                 saved = disk["cross_page"]["parked_sources"][source["keyword"]]
                 self.assertEqual(source, saved["target"])
@@ -153,14 +155,13 @@ class ParkedSourceTabs(unittest.TestCase):
         self.original = self.state["tab_id"]
         self.review("approved")
 
-    def test_resume_after_user_closes_parked_tab_keeps_cursor_approvals_and_provenance(self):
+    def test_resume_after_closing_parked_tab_keeps_cursor_approvals_and_provenance(self):
         self.step("evolve")
-        self.assertEqual([], self.closed)
+        self.assertEqual([self.original], self.closed)
         saved_plan = self.state["cross_page"]
         self.assertNotIn(fixture.QUERY, saved_plan["finished_pages"])
         self.assertEqual(2, saved_plan["parked_sources"][fixture.QUERY]["progress"]["next_index"])
-        # The user closes the source independently; its saved ID still requires a fresh live match.
-        del self.site.tabs[self.original]
+        self.assertNotIn(self.original, self.site.tabs)
         self.step("next-batch")
         self.step("build-queue")
         self.step("next-batch")
@@ -175,7 +176,7 @@ class ParkedSourceTabs(unittest.TestCase):
                              (observation["original_source_tab_id"], observation["source_tab_id"]))
         self.assertEqual([], self.contacts())
 
-    def test_unresolved_receipt_protects_tab_until_reviewed(self):
+    def test_unresolved_receipt_keeps_original_operation_without_holding_its_tab(self):
         db = Ledger(self.root)
         state = self.state
         job = state["cross_page"]["candidates"]["approved"]["job"]
@@ -184,38 +185,58 @@ class ParkedSourceTabs(unittest.TestCase):
         disk.state["cross_page"]["candidates"]["approved"]["status"] = "unconfirmed"
         disk.save()
         self.step("evolve")
-        self.assertEqual([], self.closed)
+        self.assertEqual([self.original], self.closed)
+        self.assertEqual(pending["operation_id"], db.unresolved_round_attempts(state["round_id"])[0]["operation_id"])
         db.review_attempt(pending["operation_id"], "failed", "Synthetic receipt resolved as a failed attempt.")
         self.step("resume")
         self.assertEqual([self.original], self.closed)
         self.assertEqual([], self.contacts())
 
-    def test_failed_new_binding_save_keeps_parked_tab(self):
-        save = Checkpoint.save
-        def fail_at_binding(checkpoint, **kwargs):
-            if checkpoint.state["target_page"].get("keyword") == "second" and not checkpoint.state.get("pending_page"):
-                raise OSError("Fixture disk unavailable")
-            return save(checkpoint, **kwargs)
-        with patch.object(Checkpoint, "save", fail_at_binding), self.assertRaises(OSError):
+    def test_failed_source_checkpoint_prevents_both_close_and_replacement(self):
+        with patch.object(Checkpoint, "save", side_effect=OSError("Fixture disk unavailable")), self.assertRaises(OSError):
             self.step("evolve")
         self.assertIn(self.original, self.site.tabs)
         self.assertEqual([], self.closed)
-        self.assertEqual(self.original, self.state["target_page"]["tab_id"])
 
-    def test_user_retention_survives_switch_and_clear_releases_an_idle_source(self):
+    def test_user_retention_is_explicit(self):
         self.step("retain-tab", "--tab-id", str(self.original))
         self.step("evolve")
         self.assertEqual([], self.closed)
+        self.assertIn(self.original, self.site.tabs)
         self.step("retain-tab", "--tab-id", str(self.original), "--clear-retention")
-        self.assertEqual([], self.closed)  # The pending approval still depends on it.
-        disk = Checkpoint(self.root)
-        disk.state["cross_page"]["candidates"]["approved"]["status"] = "confirmed"
-        disk.save()
-        self.step("resume")
-        self.assertEqual([self.original], self.closed)
+        self.assertNotIn(self.original, self.state["retained_tab_ids"])
 
 
 class SharedRecommendationTabs(unittest.TestCase):
+    def test_unacknowledged_close_blocks_unrelated_search_create_even_with_spare_capacity(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from source_lifecycle import before_open
+
+        old = dict(tab_id=8, keyword="previous", url="https://www.zhipin.com/web/geek/job?query=previous",
+                   session="fixture", created_in_round="round")
+        lane = dict(keyword="previous", status="parked", target=old.copy())
+        s = dict(round_id="round", bridge_session="fixture", account_name="account", round_plan={"parallel_pages": 3},
+                 source_tabs={"8": old}, parallel={"lanes": {"previous": lane}})
+        with TemporaryDirectory() as tmp, patch("parallel_lanes.close_lane", return_value=False) as close:
+            flow = SimpleNamespace(s=s, root=Path(tmp), cp=Mock(), args=SimpleNamespace(daemon_url=None), log=Mock())
+            with self.assertRaises(BrowserError) as hold:
+                before_open(flow, visible_ids={8, 9}, owned_ids={8: {"keep": None}})
+            self.assertEqual("page_limit_reached", hold.exception.code)
+            self.assertEqual(1, close.call_count)
+            # A user-held handoff still consumes one slot and may stay when another is free.
+            before_open(flow, visible_ids={8, 9}, owned_ids={8: {"keep": "handoff"}})
+            # Unbound session-owned pages also consume capacity. Unrelated browser tabs do not.
+            s["round_plan"]["parallel_pages"] = 2
+            with self.assertRaises(BrowserError):
+                before_open(flow, visible_ids={8, 9, 10}, owned_ids={8: {"keep": "handoff"}, 10: {}})
+            self.assertFalse(old.get("released"))
+            close.return_value = True
+            before_open(flow, visible_ids={8, 9, 10}, owned_ids={8: {}, 10: {}})
+            self.assertTrue(old["released"])
+
     def test_saved_retired_tabs_release_independently_of_new_dispatch_and_shared_url(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -245,12 +266,12 @@ class SharedRecommendationTabs(unittest.TestCase):
             write_json(stop, {"code": "risk_control"})
             self.assertEqual({}, cleanup(flow))
             stop.unlink()
-            self.assertEqual([1], cleanup(flow)["closed"])
+            self.assertEqual([1, 3, 5, 6], cleanup(flow)["closed"])
             self.assertEqual("parked", s["parallel"]["lanes"][""]["status"])
             db.unresolved_round_attempts.return_value = []
             s["cross_page"]["conflicts"].clear()
             s["cross_page"]["candidates"]["approved"]["status"] = "confirmed"
-            self.assertEqual([3, 5, 6], cleanup(flow)["closed"])
+            self.assertEqual({}, cleanup(flow))
             self.assertNotIn("released", s["source_tabs"]["2"])
             self.assertNotIn("released", s["source_tabs"]["4"])
 

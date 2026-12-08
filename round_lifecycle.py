@@ -160,7 +160,7 @@ def advance_approved(flow):
                 candidate.update(status="confirmed", reason="")
                 continue
             status = candidate["status"]
-            if status == "confirmed":
+            if status in {"confirmed", "previously_contacted"}:
                 continue
             if status == "ready" and key not in plan["conflicts"]:
                 if not tiers.quota_allows(flow, candidate["tier"], quota):

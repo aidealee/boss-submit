@@ -32,54 +32,25 @@ def retain(flow):
     return {"retained_tab_ids": sorted(keep), "next": flow.next_step()}
 
 
-def _dependencies(flow, finished):
-    s = flow.s
-    plan, pool = s.get("cross_page", {}), s.get("parallel", {})
-    rows = (flow.ledger.unresolved_round_attempts(s["round_id"]) if s.get("round_id")
-            else flow.ledger.unresolved_attempts(session_id=s["session_id"]))
-    candidates = plan.get("candidates", {})
-    if s.get("inflight"):
-        intent = s["inflight"]
-        rows.append(next((job for job in s.get("queue", []) if job["jobId"] == intent["jobId"]), intent))
-    for key, candidate in candidates.items():
-        if candidate["status"] == "unconfirmed" and flow.ledger.reviewable_contacts(key):
-            rows.append(candidate)
-        elif not finished and candidate["status"] in {"ready", "incomplete"}:
-            # Both search and recommendation lists can reorder at the same URL.
-            rows.append(candidate)
-    if not finished:
-        if not plan:
-            rows.extend(row for row in s.get("jd_reviews", {}).values() if row.get("status") == "incomplete")
-            processed = set(s.get("processed", ()))
-            decisions = s.get("jd_batch_reviews", {})
-            rows.extend(job for index, job in enumerate(s.get("queue", ()), 1)
-                        if index not in processed and decisions.get(job.get("jobId"), {}).get("status") == "approved")
-        rows.extend(src for group in plan.get("conflicts", {}).values() for src in group)
-        rows.extend(src for group in s.get("held_identity_sources", {}).values() for src in group)
-        rows.extend(plan.get("unread", {}).values())
-        if plan.get("retry"):
-            rows.append(plan["retry"])
-        rows.extend(snap["review_source"] for snap in pool.get("pending_reviews", {}).values()
-                    if snap.get("review_source"))
-    needed = set(s.get("retained_tab_ids", []))
-    needed.update(t["tab_id"] for t in (s.get("subagent_wave") or {}).get("tickets", []))
-    review_return = (s.get("job_review_return") or {}).get("target_page") or {}
-    if review_return:
-        needed.add(review_return.get("tab_id"))
-    if not finished and s.get("phase") in {"judgment", "decide", "sending"}:
+def _dependencies(s):
+    # Durable approvals, unread observations and recorded unknown receipts can
+    # be recovered by their source binding/job or reconciled by operation ID.
+    # Only a live operation or explicit user retention requires a physical tab.
+    needed = set(s.get("retained_tab_ids", ()))
+    needed.update(t["tab_id"] for t in (s.get("subagent_wave") or {}).get("tickets", ()))
+    if s.get("inflight") or s.get("phase") in {"judgment", "decide", "sending"}:
         needed.add(s.get("tab_id"))
-    urls = set()
-    known = {**s.get("superseded_source_tabs", {}), **s.get("source_tabs", {})}
-    for row in rows:
-        tid, url = row.get("source_tab_id"), row.get("source_url")
-        if (tid is None and not url) and row.get("jobId") in candidates:
-            origin = candidates[row["jobId"]]
-            tid, url = origin.get("source_tab_id"), origin.get("source_url")
-        if str(tid) in known and (not url or known[str(tid)]["url"] == url):
-            needed.add(tid)
-        else:
-            urls.add(url)  # An unattributable pending receipt protects all possible sources.
-    return needed, urls
+    intent = s.get("inflight") or {}
+    if intent:
+        origin = {s.get("tab_id"), intent.get("source_tab_id")}
+        origin.update(j.get("source_tab_id") for j in s.get("queue", ()) if j["jobId"] == intent.get("jobId"))
+        if not any(origin):
+            origin.update(src["tab_id"] for registered in ("source_tabs", "superseded_source_tabs")
+                          for src in s.get(registered, {}).values())
+        needed.update(origin)
+    for marker in s.get("reopening_sources", {}).values():
+        needed.add(marker.get("tab_id"))
+    return needed
 
 
 def _retired(flow, src, lane, finished):
@@ -114,10 +85,11 @@ def _retired(flow, src, lane, finished):
             and all(key in parked.get("progress", {}) for key in SOURCE_PROGRESS))
 
 
-def cleanup(flow):
+def cleanup(flow, *, retiring_tab=None, before_navigation=False, unclosed=None):
     s = flow.s
     pool = s.get("parallel", {})
-    if (s.get("reopening_sources") or s.get("pending_revision") or s.get("serial_safety_incident") or s.get("ending_incidents")
+    if ((s.get("reopening_sources") and not before_navigation) or s.get("pending_revision")
+            or s.get("serial_safety_incident") or s.get("ending_incidents")
             or s.get("revision_cleanup_incident") or "safety_source" in pool
             or s.get("phase") == "halted" and not s.get("target_met")):
         return {}
@@ -126,20 +98,33 @@ def cleanup(flow):
     superseded = s.get("superseded_source_tabs", {})
     sources = s.get("source_tabs", {})
     retiring = []
+    unfinished = {}
+    for kw, lane in pool.get("lanes", {}).items():
+        marker = lane.get("opening") or {}
+        tid = marker.get("tab_id")
+        if (type(tid) is int and tid not in marker.get("before", [tid]) and not lane.get("target")
+                and lane.get("status") == "parked" and lane.get("code") == "account_unverified"
+                and marker.get("round_id") == task and marker.get("session") == s.get("bridge_session")):
+            # The create was journaled before navigation. This is not a binding
+            # for reading jobs; it only identifies our unused tab for disposal.
+            src = dict(tab_id=tid, session=marker["session"], url=marker["url"], keyword=kw,
+                       created_in_round=task, borrowed=False)
+            unfinished[tid] = lane
+            retiring.append((str(tid), src, lane))
     for key, source in {**superseded, **sources}.items():
         if (source.get("created_in_round") != task or source.get("session") != s.get("bridge_session")
                 or source.get("borrowed") or source.get("released") or not task):
             continue
         lane = pool.get("lanes", {}).get(source.get("keyword") or "") if key in sources else None
-        if key not in sources or _retired(flow, source, lane, finished):
+        if lane and (lane.get("target") or {}).get("tab_id") != source["tab_id"]:
+            # A newer binding for the same keyword must never be closed in place of this one.
+            lane = None
+        if source["tab_id"] == retiring_tab or key not in sources or _retired(flow, source, lane, finished):
             retiring.append((key, source, lane))
     if not retiring or read_json(flow.root / "batch_delivery_stop.json"):
         return {}
-    protected, urls = _dependencies(flow, finished)
-    if not all(urls):
-        return {}
-    retiring = [(key, src, lane) for key, src, lane in retiring
-                if src["tab_id"] not in protected and src["url"] not in urls]
+    protected = _dependencies(s)
+    retiring = [(key, src, lane) for key, src, lane in retiring if src["tab_id"] not in protected]
     if not retiring:
         return {}
     # All cursors, approvals, leases and reconciled receipts precede the first close.
@@ -154,7 +139,14 @@ def cleanup(flow):
                 break
         tid = src["tab_id"]
         try:
-            if lane or key not in sources:
+            if tid in unfinished:
+                witnesses = (row["target"] for row in pool["lanes"].values() if row.get("target")
+                             and row["status"] == "active" and not row["target"].get("released")
+                             and row["target"]["tab_id"] not in protected)
+                done = parallel_lanes.close_lane({"keyword": lane["keyword"], "target": src},
+                        account=s["account_name"], session=s["bridge_session"], round_id=task,
+                        daemon_url=flow.args.daemon_url, account_witness=next(witnesses, None))
+            elif lane or key not in sources or not s.get("tab_id"):
                 done = parallel_lanes.close_lane(lane or {"keyword": src.get("keyword") or "", "target": src},
                         account=s["account_name"], session=s["bridge_session"], round_id=task, daemon_url=flow.args.daemon_url)
             elif tid == s.get("tab_id"):
@@ -163,9 +155,15 @@ def cleanup(flow):
                 done = flow.browser().close_idle_source(src, s["account_name"])
         except BrowserError as exc:
             if exc.code in parallel_lanes.LOCAL_STOPS:
+                if unclosed is not None:
+                    unclosed.add(tid)
                 continue
             if lane:
                 from parallel_coordinator import _mark_incident
+                incident_tab = getattr(exc, "incident_tab", None)
+                if incident_tab and incident_tab != tid:
+                    lane = next((other for other in pool["lanes"].values()
+                                 if (other.get("target") or {}).get("tab_id") == incident_tab), lane)
                 _mark_incident(flow, lane, exc)
             else:
                 s["revision_cleanup_incident"] = dict(code=exc.code, detail=str(exc), source=src, incident_tab=tid)
@@ -173,11 +171,14 @@ def cleanup(flow):
             raise
         if done:
             src["released"] = True
-            if lane:
+            if tid in unfinished:
+                lane.pop("opening")
+                lane.pop("pending_filter", None)
+            elif lane:
                 lane["target"]["released"] = True
             if tid == s.get("tab_id") and s.get("target_page"):
                 s["target_page"]["released"] = True
-                if not lane and not finished and s.get("phase") in {"tier_next_page", "tier_discovery"}:
+                if not lane and not finished and (before_navigation or s.get("phase") in {"tier_next_page", "tier_discovery"}):
                     # resume can now return the saved next step without
                     # reopening this source. Explicit revisits use source_tabs.
                     s.update(tab_id=None, borrowed_tab=None)
@@ -186,4 +187,127 @@ def cleanup(flow):
             closed.append(tid)
             flow.cp.save(refresh_views=False)
             flow.log("release_source_tab", tab_id=tid, keyword=src.get("keyword"))
+        elif unclosed is not None:
+            unclosed.add(tid)
     return {"closed": closed} if closed else {}
+
+
+def _preparations(s):
+    pending = s.get("pending_page") or {}
+    lanes = [*s.get("parallel", {}).get("lanes", {}).values(),
+             *s.get("parallel_bootstrap_deferred", {}).values(), pending.get("lane") or {}]
+    openings = [s.get("opening_source_tab") or {}, *(lane.get("opening") or {} for lane in lanes)]
+    partials = [pending.get("filter_page") or {}, *s.get("reopening_sources", {}).values(),
+                *(lane.get("pending_filter") or {} for lane in lanes)]
+    return openings, partials
+
+
+def _used_pages(s, *, visible_ids, exclude_tab, opening=None, owned_ids=()):
+    task = s.get("round_id") or s.get("session_id")
+    lanes = s.get("parallel", {}).get("lanes", {})
+    tabs = {**s.get("superseded_source_tabs", {}), **s.get("source_tabs", {})}
+    used = {src["tab_id"] for src in tabs.values()
+            if not src.get("released") and src.get("created_in_round") == task and task}
+    used.update(owned_ids)
+    used.update(s.get("retained_tab_ids", ()))
+    used.update(t["tab_id"] for t in (s.get("subagent_wave") or {}).get("tickets", ()))
+    for lane in lanes.values():
+        target = lane.get("target") or {}
+        if lane.get("status") == "active" and not target.get("released"):
+            used.add(target.get("tab_id"))
+    if not lanes:
+        current = s.get("target_page") or {}
+        if not current.get("released") and "pending_page" not in s:
+            used.add(s.get("tab_id"))
+    # A new tab may already exist before the final binding or filter check is saved.
+    markers, partials = _preparations(s)
+    unknown = 0
+    partials.extend(markers)
+    for marker in markers:
+        if (marker is not opening and "before" in marker and not marker.get("tab_id")
+                and (visible_ids is None or visible_ids - set(marker["before"]))):
+            unknown += 1
+    used.update(row.get("tab_id") or row.get("tabId") for row in partials)
+    used.discard(None)
+    used.discard(exclude_tab)
+    if visible_ids is not None:
+        used.intersection_update(visible_ids)
+    return len(used) + unknown
+
+
+def checkpoint_page_count(s):
+    return _used_pages(s, visible_ids=None, exclude_tab=None)
+
+
+def before_open(flow, *, replacing=None, exclude_tab=None, visible_ids=None, owned_ids=(), reserve=True,
+                allow_suspend=False, opening=None):
+    """Checkpoint and retire old tabs before navigation. Every create, including a remount, needs a slot."""
+    s = flow.s
+    limit = s.get("round_plan", {}).get("parallel_pages", 1)
+    task = s.get("round_id") or s.get("session_id")
+    if visible_ids is not None:
+        visible_ids = set(visible_ids)
+    live_owned = set(owned_ids)
+    marked = {tid for tid, tab in owned_ids.items() if tab.get("keep")} if isinstance(owned_ids, dict) else set()
+    unclosed = set()
+
+    def retire(tab_id):
+        closed = cleanup(flow, retiring_tab=tab_id, before_navigation=True, unclosed=unclosed)
+        freed = closed.get("closed", ())
+        live_owned.difference_update(freed)
+        unclosed.difference_update(freed)
+
+    pending = s.get("pending_page")
+    if replacing is None and pending and not s.get("parallel"):
+        old = s.get("source_tabs", {}).get(str(s.get("tab_id"))) or {}
+        if (old.get("keyword") or "") != (pending.get("keyword") or ""):
+            replacing = old
+    prior = (replacing or {}).get("tab_id")
+    retire(prior)
+    if not reserve:
+        return
+    if (unclosed & live_owned) - marked - {exclude_tab}:
+        raise BrowserError("page_limit_reached", "旧任务页已保存进度，尚未确认关闭；请先核实原页。")
+    # A second allocation would make an unacknowledged navigate impossible
+    # to attribute. Only its source can inspect/recover that original intent.
+    if any(marker and marker is not opening and not marker.get("tab_id") for marker in _preparations(s)[0]):
+        raise BrowserError("page_limit_reached", "另一来源的开页回执尚待核实，请先恢复原开页操作。")
+
+    def occupied():
+        return _used_pages(s, visible_ids=visible_ids, exclude_tab=exclude_tab, opening=opening, owned_ids=live_owned)
+
+    if occupied() < limit:
+        return
+    if allow_suspend:
+        # A parked candidate can be revisited while the other slots are in use.
+        # A checkpointed, unleased reader can relinquish its tab without losing its cursor.
+        protected = _dependencies(s)
+        if not s.get("parallel"):
+            tid = s.get("tab_id")
+            src = s.get("source_tabs", {}).get(str(tid), {})
+            if tid and tid != exclude_tab and tid not in protected and src.get("created_in_round") == task:
+                retire(tid)
+                if occupied() < limit:
+                    return
+        for lane in s.get("parallel", {}).get("lanes", {}).values():
+            target = lane.get("target") or {}
+            tid = target.get("tab_id")
+            if (not tid or tid == exclude_tab or tid in protected or target.get("released")
+                    or target.get("created_in_round") != task or lane.get("opening") or lane.get("pending_filter")):
+                continue
+            retire(tid)
+            if occupied() < limit:
+                return
+    raise BrowserError("page_limit_reached", f"本轮页面上限为 {limit}，尚无可确认释放的页面。已保存进度。")
+
+
+def inherit_verified_tabs(target, previous):
+    """Remember rebindings verified by the coordinator for this source only."""
+    if not previous or any(target.get(k) != previous.get(k) for k in ("session", "keyword", "url")):
+        return
+    predecessors = list(previous.get("previous_tab_ids", ()))
+    old = previous["tab_id"]
+    if old != target["tab_id"] and old not in predecessors:
+        predecessors.append(old)
+    if predecessors:
+        target["previous_tab_ids"] = predecessors

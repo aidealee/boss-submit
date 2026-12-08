@@ -518,6 +518,8 @@
   const candidate = pool.length === 1 ? pool[0] : null;
   const panel = candidate?.el;
   const panelTitle = panel && text(first(s.panel_title, panel));
+  const boss = panel && first(s.panel_boss, panel);
+  const bossName = boss && (text(first(s.panel_boss_name, boss)) || text(boss).split("\n")[0]);
   const desc = panel && first(s.body, panel);
   const panelText = text(panel);
   // Custom templates can expose the JD as plain panel text after a section heading.
@@ -554,6 +556,15 @@
       if (jd && bodyText.includes(jd)) jd = bodyText;
     } else {
       jd = bodyText;
+    }
+    // Some layouts include the recruiter widget inside the returned description.
+    // Remove only its corroborated presence line, leaving the actual JD verbatim.
+    const byline = (bossName || "").split("\n");
+    if (byline.length === 2 && byline[0] && /^(?:在线|刚刚活跃|今日活跃|本周活跃|本月活跃|\d+天内活跃)$/.test(byline[1]) && target.info.company) {
+      const footer = "\n" + bossName + "\n" + target.info.company + " · ";
+      if (jd.includes(footer) && jd.indexOf(footer) === jd.lastIndexOf(footer)) {
+        jd = jd.replace(footer, () => "\n" + byline[0] + "\n" + target.info.company + " · ");
+      }
     }
   }
   if (op === "select") {
@@ -655,12 +666,11 @@
       location:target.info.location, industry:target.info.industry, stage:target.info.stage, scale:target.info.scale};
   };
   if (op==="detail") {
-    const boss = first(s.panel_boss,panel);
     const details = verifiedFields();
     return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),account_name:account,
       jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),
       ...details,
-      boss_name:boss ? text(first(s.panel_boss_name,boss)) || text(boss).split("\n")[0] : "",
+      boss_name:bossName || "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""};
   }
   if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");

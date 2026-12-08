@@ -58,21 +58,34 @@ def display_name_key(value):
 REVIEW_FIELDS = ("salary", "city", "location", "industry", "stage", "scale", "degree", "experience")
 
 
-def _review_fields(detail):
-    return (detail.get("jobId"), detail.get("account_name"), detail.get("jd_text"),
+def _review_fields(detail, jd_text):
+    return (detail.get("jobId"), detail.get("account_name"), jd_text,
             display_name_key(detail.get("company")), display_name_key(detail.get("job_title")),
             *(detail.get(field) for field in REVIEW_FIELDS))
 
 
+def _review_body(detail):
+    """Older snapshots can include the verified recruiter's presence inside the description."""
+    body = detail.get("jd_text")
+    byline = (detail.get("boss_name") or "").split("\n")
+    company = detail.get("company")
+    if (body and len(byline) == 2 and byline[0] and company and
+            re.fullmatch(r"在线|刚刚活跃|今日活跃|本周活跃|本月活跃|\d+天内活跃", byline[1])):
+        footer = f'\n{detail["boss_name"]}\n{company} · '
+        if body.count(footer) == 1:
+            return body.replace(footer, f"\n{byline[0]}\n{company} · ")
+    return body
+
+
 def same_reviewed_job(prior, current):
     """Compare the job and decision inputs across two independently verified sources."""
-    return _review_fields(prior) == _review_fields(current)
+    return _review_fields(prior, _review_body(prior)) == _review_fields(current, _review_body(current))
 
 
 def review_fingerprint(detail):
     # Rejected jobs have no candidate snapshot. Preserve the same comparison contract
     # without retaining a second full copy of every rejected job description.
-    data = json.dumps(_review_fields(detail), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    data = json.dumps(_review_fields(detail, detail.get("jd_text")), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
@@ -581,7 +594,7 @@ class Browser:
             return {**tab, **page, "workId": self.work_id, "list_unloaded": True}
         raise BrowserError("empty_list","已定位到目标页，但连续检查仍未找到岗位卡片，无法继续当前步骤")
 
-    def close_idle_source(self, source, account, *, release_current=False):
+    def close_idle_source(self, source, account, *, release_current=False, account_witness=None):
         """Release an idle tab by its binding and verify disappearance from the whole browser."""
         tid = source["tab_id"]
         url = self._page_key(source["url"])
@@ -590,7 +603,10 @@ class Browser:
             return False
 
         def disposable(tab):
-            return (tab.get("tabId") == tid and tab.get("borrowed") is False and tab.get("active") is False
+            # An owned, unmarked, verified task page can be the foreground page at a switch.
+            foreground_owned = tab.get("active") is True and bool(source.get("created_in_round"))
+            return (tab.get("tabId") == tid and tab.get("borrowed") is False
+                    and (tab.get("active") is False or foreground_owned)
                     and (self.known_keep_metadata or "keep" in tab) and not tab.get("keep")
                     and self._page_key(tab.get("url")) == url)
 
@@ -620,7 +636,27 @@ class Browser:
                 if exc.code in {"wrong_landing", "page_filter_unverified"}:
                     return False  # The old list has changed since its original review.
                 raise
-            self._check_bound_account(page.get("user"))
+            if (not page.get("user") and account_witness and account_witness.get("session") == self.session
+                    and account_witness.get("tab_id") != tid and self._page_key(account_witness.get("url"))):
+                # An exact, freshly-created list can fail to expose its account.
+                # A bound peer may witness disposal only. Read it by ID without
+                # attaching it or moving the WebBridge cursor off the tab to close.
+                self.tab_id = account_witness["tab_id"]
+                self.expected_url = self._page_key(account_witness["url"])
+                self.page_filters = []
+                try:
+                    observed = self._op("inspect", {"identityOnly": True})
+                    if self._page_key(observed.get("target_url")) != self.expected_url:
+                        return False
+                    self._check_bound_account(observed.get("user"))
+                except BrowserError as exc:
+                    if not getattr(exc, "incident_tab", None):
+                        exc.incident_tab = self.tab_id
+                    raise
+                finally:
+                    self.tab_id, self.expected_url = tid, url
+            else:
+                self._check_bound_account(page.get("user"))
             if self._page_key(page.get("target_url")) != url or not still_idle():
                 return False
             # attach_tab selects the legacy cursor; the ID also targets newer daemons.
@@ -701,10 +737,17 @@ class Browser:
             self.tab_id = self.borrowed_tab = tab_id
             self.created_tab_id = None
         else:
-            tab = (create_tab(url) if create_tab else
-                   self._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"}))
+            allocate = create_tab or getattr(self, "allocate_list_tab", None)
+            if create_tab:
+                tab = create_tab(url)
+            elif allocate:
+                tab = allocate(url, missing=tab_id)
+            else:
+                tab = self._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
             tid = tab.get("tabId")
-            if type(tid) is not int or tid <= 0 or tid in {t.get("tabId") for t in owned + visible} or tid == tab_id:
+            existing = {t.get("tabId") for t in owned + visible}
+            if (type(tid) is not int or tid <= 0 or tid == tab_id or
+                    tid in existing and not (allocate and tab.get("resumed_allocation") is True)):
                 raise BrowserError("stale_page", "重开登记来源时未获得可确认的新标签")
             self.tab_id = self.created_tab_id = tid
             self.borrowed_tab = None
@@ -1090,8 +1133,9 @@ class Browser:
     def open(self, profile, keyword=None, *, prefer_current=True, page_filters=None):
         urls = self.plan["urls"]
         url = urls["recommend"] if keyword is None else search_url(self.plan, profile, keyword)
-        prefer_recommendation = keyword is None and prefer_current
-        if self.tab_id is None:
+        recovering_allocation = getattr(self, "pending_list_allocation", False)
+        prefer_recommendation = keyword is None and prefer_current and not recovering_allocation
+        if self.tab_id is None and not recovering_allocation:
             self._restore_owned_tab(url)
         page = None
         if self.tab_id is not None:
@@ -1144,7 +1188,10 @@ class Browser:
             args = {"tabId":self.tab_id,"url":url}
         else:
             args = {"url":url,"newTab":True,"group_title":"boss-submit 求职"}
-        info = self._command("navigate", args)
+        if args.get("newTab") and getattr(self, "allocate_list_tab", None):
+            info = self.allocate_list_tab(url)
+        else:
+            info = self._command("navigate", args)
         if not args.get("newTab") and info.get("tabId") != self.tab_id:
             raise BrowserError("stale_page", "导航返回了与原任务不同的标签页")
         self.tab_id = info["tabId"]
@@ -1491,7 +1538,7 @@ class Browser:
         if (jd.get("ready") is not True or jd.get("jd_section_found") is not True or
                 jd.get("jd_clipped") is not False or jd.get("has_more") is not False or not jd.get("identity_basis")):
             raise BrowserError("incomplete_jd", "发送前缺少原审批岗位的完整详情证据")
-        arg = dict(job, expectedJD=jd["jd_text"], expectedUser=jd.get("account_name",""))
+        arg = dict(job, expectedJD=_review_body(jd), expectedUser=jd.get("account_name",""))
         # Use the decoded salary on both sides, including when the page uses its icon font.
         fields = {k: jd[k] for k in ("job_title", "company", *REVIEW_FIELDS) if k in jd and k != "salary"}
         if jd.get("salary_decrypted") or jd.get("salary"):
@@ -1503,13 +1550,15 @@ class Browser:
         if (latest.get("jd_section_found") is not True or
                 latest.get("jd_clipped") is not False or latest.get("has_more") is not False):
             raise BrowserError("incomplete_jd", "沟通前岗位描述已无法核实为完整展开的正文")
-        if not latest.get("ready") or latest["jd_text"]!=jd["jd_text"]:
+        if not latest.get("ready") or _review_body(latest) != arg["expectedJD"]:
             raise BrowserError("stale_job","决策后页面或岗位详情已变化，不能递交")
         start = self._op("inspect_delivery",arg)
         if not start.get("verified"):
             raise BrowserError("job_identity_unverified","当前详情已无法归属至已审核的岗位")
-        if start.get("unavailable") or start.get("button") in self.plan["words"]["contacted"]:
-            return {"status":"skip","detail":start["unavailable"] or "该岗位已沟通过"}
+        if start.get("unavailable"):
+            return {"status": "skip", "detail": start["unavailable"]}
+        if start.get("button") in self.plan["words"]["contacted"]:
+            return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": "该岗位已沟通过"}
         for _ in range(self.timing["max_popup_layers"]):
             if not start.get("dialog"):
                 break
@@ -1532,6 +1581,9 @@ class Browser:
                 self.attempted = False
             raise
         if action.get("skipped"):
+            self.attempted = False
+            if action.get("detail") in self.plan["words"]["contacted"]:
+                return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": action["detail"]}
             return {"status":"skip","detail":action["detail"]}
         if not action.get("clicked"):
             self.attempted = False

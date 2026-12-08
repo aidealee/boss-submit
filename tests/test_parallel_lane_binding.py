@@ -70,9 +70,8 @@ class LaneBinding(unittest.TestCase):
         lane = {"keyword": "alpha"}
         target = prepare_lane(lane, **self.params)
         tid = target["tab_id"]
+        # A marked user handoff is protected even if created by this task.
         self.site.tabs[tid]["active"] = True
-        self.assertFalse(close_lane(lane, **self.close_params))
-        self.site.tabs[tid]["active"] = False
         self.site.marked[tid] = "handoff"
         self.assertFalse(close_lane(lane, **self.close_params))
         del self.site.marked[tid]

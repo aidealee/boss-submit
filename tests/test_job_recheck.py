@@ -161,6 +161,13 @@ class NativeJobRecheck(unittest.TestCase):
                                 receipt={"evidence_kind": "delivery_notice", "evidence": "消息已发送"})
         self.interrupt_retry(source)
         reviews = self.state["jd_reviews"]
+        from job_review import retry_resolved
+        saved = self.state
+        result_tab = reviews[key]["review_source"]["source_tab_id"]
+        self.assertNotEqual(source["source_tab_id"], result_tab)
+        self.assertTrue(retry_resolved(saved))
+        saved["source_tabs"][str(result_tab)].pop("previous_tab_ids")
+        self.assertFalse(retry_resolved(saved))
         self.assertEqual("resume", self.step("status")["next"])
         resumed = self.step("resume")
         self.assertEqual(1, resumed["round_confirmed"])

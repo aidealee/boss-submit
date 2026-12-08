@@ -63,11 +63,13 @@ class NativeSubagents(unittest.TestCase):
         self.bridge.pages["replacement"] = ["other"]
         self.start(strategy="adaptive")
         dom = self.bridge.dom
+        missing_tab = set()
 
         def missing_on_one_source(tid, op, args):
             page = dom(tid, op, args)
             if op == "inspect" and "query=beta" in self.bridge.tabs[tid]["url"]:
                 page["user"] = ""
+                missing_tab.add(tid)
             return page
 
         with patch.object(self.bridge, "dom", side_effect=missing_on_one_source):
@@ -75,8 +77,29 @@ class NativeSubagents(unittest.TestCase):
             self.assertNotIn("tickets", pending)
             self.assertEqual("account_unverified", self.state["parallel"]["lanes"]["beta"]["code"])
             self.assertNotIn("safety_source", self.state["parallel"])
+            self.assertEqual(missing_tab, set(self.bridge.closed))
             batch = self.step("subagent-dispatch")
         self.assertEqual({"alpha", "replacement"}, {ticket["keyword"] for ticket in batch["tickets"]})
+        self.assertFalse(self.bridge.contacts)
+
+    def test_cleanup_of_unbound_page_stops_on_different_account_witness(self):
+        self.start(strategy="adaptive")
+        dom = self.bridge.dom
+
+        def changed_witness(tid, op, args):
+            page = dom(tid, op, args)
+            url = self.bridge.tabs[tid]["url"]
+            if op == "inspect" and "query=beta" in url:
+                page["user"] = ""
+            if op == "inspect" and "query=alpha" in url and args.get("identityOnly"):
+                page["user"] = "Other fixture account"
+            return page
+
+        with patch.object(self.bridge, "dom", side_effect=changed_witness):
+            result = self.step("subagent-dispatch")
+        self.assertEqual("account_mismatch", result["code"])
+        self.assertEqual("alpha", self.state["parallel"]["safety_source"])
+        self.assertFalse(self.bridge.closed)
         self.assertFalse(self.bridge.contacts)
 
     def test_later_wave_reuses_completed_review_only_after_matching_the_live_card(self):

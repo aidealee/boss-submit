@@ -3,7 +3,7 @@ from copy import deepcopy
 from decimal import Decimal, ROUND_CEILING
 
 from browser import BrowserError, display_name_key, same_reviewed_job
-from ledger import is_confirmed_delivery
+from ledger import is_confirmed_delivery, preexisting_contact
 from round_plan import ordered_names, recommendation_keys, reserve_recommendation, source_query
 
 
@@ -225,11 +225,14 @@ def offer_stream(flow):
     """Offer one already-reviewed job on a free source; leave quota-held candidates ready."""
     s = flow.s
     plan = s.get("cross_page") or {}
-    immediate = plan.get("immediate_tiers")
-    if not immediate or s.get("drain_approved") or s.get("inflight") or plan.get("retry"):
+    immediate = plan.get("immediate_tiers", ())
+    categories = s.get("round_plan", {}).get("immediate_categories", {})
+    if (not plan or not (immediate or categories) or s.get("drain_approved")
+            or s.get("inflight") or plan.get("retry")):
         return False
     options = [c for key, c in plan["candidates"].items()
-               if c["status"] == "ready" and c["tier"] in immediate and key not in plan["conflicts"]]
+               if c["status"] == "ready" and key not in plan["conflicts"]
+               and (c["tier"] in immediate or (c["decision"].get("immediate_match") or {}).get("category") in categories)]
     if not options or not flow.target_progress()["remaining"] or flow.round_wait():
         return False
     quota = quota_snapshot(flow)
@@ -241,6 +244,14 @@ def offer_stream(flow):
     candidate = min(eligible, key=lambda c: (plan["tiers"].index(c["tier"]), c["priority"], c["job"]["jobId"]), default=None)
     if not candidate:
         return False
+    job = candidate["job"]
+    # An ordinary serial category match can use the existing queue and cursor.
+    if (not s.get("parallel") and not immediate and not plan.get("confirmed_share")
+            and s.get("jd_batch_stage") == "review" and s["phase"] == "decide"
+            and flow.job()["jobId"] == job["jobId"]):
+        s["jd_batch_reviews"][job["jobId"]]["status"] = "immediate"
+        s.update(phase="queue", jd_batch_stage="immediate")
+        return True
     if not s.get("parallel") and "stream_return" not in plan:
         # Save the reviewed position with its exact source. Delivery may revisit a
         # previously quota-held candidate from a different tab.
@@ -253,7 +264,6 @@ def offer_stream(flow):
             flow.park_source()
             plan["stream_return"] = {"phase": "tier_next_page", "jd_batch_stage": None,
                                      "pending_page": {"keyword": s["page"]["current_keyword"]}}
-    job = candidate["job"]
     plan["current_tier"] = candidate["tier"]
     s.update(phase="queue", jd_batch_stage="stream", queue=[job], jd_batch_reviews={job["jobId"]: candidate},
              next_index=1, current_index=0, jd_delivery_order=[1], processed=[], current_jd=None, decision=None)
@@ -300,7 +310,7 @@ def trigger(flow, kind, reason=None, *, check_only=False):
         # Excluding an intermediate tier from an early wave does not authorize
         # passing outstanding candidates in that tier to get to lower ones.
         for level, tier in enumerate(plan["tiers"]):
-            if tier not in allowed and any(c["tier"] == tier and c["status"] != "confirmed"
+            if tier not in allowed and any(c["tier"] == tier and c["status"] not in {"confirmed", "previously_contacted"}
                                            for c in plan["candidates"].values()):
                 allowed = [t for t in allowed if t in plan["tiers"][:level]]
                 break
@@ -412,7 +422,10 @@ def stage(flow, job, jd, decision, status):
     candidate = {**review_source(flow.s, job), "jd": deepcopy(jd), "decision": deepcopy(decision),
                  "status": "ready", "reason": "", "tier": decision["tier"], "priority": decision["priority"]}
     if status == "duplicate":
-        candidate.update(status="unconfirmed", reason="已有历史沟通或终止记录，需核对该岗位送达回执。")
+        if key in flow.ledger.precontact_skips((key,)):
+            candidate.update(status="previously_contacted", reason="发送前已有沟通。")
+        else:
+            candidate.update(status="unconfirmed", reason="已有历史沟通或终止记录，需核对该岗位送达回执。")
     plan["candidates"][key] = candidate
 
 def skip(flow, job, status, detail):
@@ -420,8 +433,11 @@ def skip(flow, job, status, detail):
     plan = state["cross_page"]
     if state["jd_batch_stage"] in {"immediate", "delivery", "stream"}:
         candidate = plan["candidates"].get(key)
-        if candidate and candidate["status"] not in {"confirmed", "unconfirmed"}:
-            candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
+        if candidate and candidate["status"] not in {"confirmed", "previously_contacted", "unconfirmed"}:
+            if status == "duplicate" and key in flow.ledger.precontact_skips((key,)):
+                candidate.update(status="previously_contacted", reason="发送前已有沟通。")
+            else:
+                candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
         elif not candidate and status == "incomplete":
             prior = state.get("jd_reviews", {}).get(key, {}).get("review_source")
             if prior:
@@ -437,8 +453,26 @@ def note_outcome(flow, row):
     if not enabled(state) or state.get("jd_batch_stage") not in {"immediate", "delivery", "stream"}:
         return
     candidate = state["cross_page"]["candidates"][row["jobId"]]
-    candidate.update(status="confirmed" if is_confirmed_delivery(row) else "unconfirmed",
-                     reason=row.get("detail") or row["status"], operation_id=row["operation_id"])
+    status = "confirmed" if is_confirmed_delivery(row) else "unconfirmed"
+    if preexisting_contact(row) and row["jobId"] in flow.ledger.precontact_skips((row["jobId"],)):
+        status = "previously_contacted"
+    candidate.update(status=status, reason=row.get("detail") or row["status"], operation_id=row["operation_id"])
+
+
+def restore_precontact_skips(flow):
+    """Older checkpoints counted pre-click skips among the receipt blockers."""
+    state = flow.s
+    plan = state.get("cross_page")
+    if not plan or plan.get("precontact_skips_checked") or state.get("inflight") or state.get("phase") == "finished":
+        return
+    keys = (key for key, c in plan.get("candidates", {}).items() if c["status"] == "unconfirmed")
+    skipped = flow.ledger.precontact_skips(keys)
+    for key in skipped:
+        plan["candidates"][key].update(status="previously_contacted", reason="发送前已有沟通。")
+    if skipped:
+        plan["blockers"] = [b for b in plan["blockers"]
+                            if b.get("kind") != "unconfirmed" or b.get("jobId") not in skipped]
+    plan["precontact_skips_checked"] = True
 
 
 def _hold(state, blockers):
@@ -581,7 +615,7 @@ def advance(flow):
     for key, candidate in plan["candidates"].items():
         if key in confirmed:
             candidate.update(status="confirmed", reason="")
-        elif candidate["status"] != "confirmed":
+        elif candidate["status"] not in {"confirmed", "previously_contacted"}:
             pending_by_tier[candidate["tier"]].append(candidate)
     if not flow.target_progress()["remaining"]:
         state.update(phase="tier_done", jd_batch_stage="done", next_index=0)
@@ -830,7 +864,8 @@ def summary(state):
     results = []
     for tier in plan["tiers"]:
         group = [c for c in plan["candidates"].values() if c["tier"] == tier]
-        results.append({"tier": tier, "eligible": len(group), "confirmed": sum(c["status"] == "confirmed" for c in group)})
+        results.append({"tier": tier, "eligible": sum(c["status"] != "previously_contacted" for c in group),
+                        "confirmed": sum(c["status"] == "confirmed" for c in group)})
     info = {"tiers": results, "current_tier": plan["current_tier"], "finished_pages": plan["finished_pages"],
             "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
             "source_strategy": plan.get("source_strategy", "fixed"),

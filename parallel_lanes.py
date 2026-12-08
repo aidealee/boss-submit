@@ -9,7 +9,7 @@ from round_plan import recommendation_keys, source_query
 
 GLOBAL_STOPS = {"auth_fail", "account_mismatch", "risk_control", "comm_limit", "daily_limit"}
 LOCAL_STOPS = {"empty_list", "stale_page", "wrong_landing", "page_filter_unverified", "account_unverified",
-               "city_mismatch", "selector_broken"}
+               "city_mismatch", "selector_broken", "page_limit_reached"}
 
 
 def _driver(lane, account, session, round_id, daemon_url):
@@ -92,8 +92,49 @@ def _page_error(driver, lane, exc):
     return exc
 
 
+def new_source_tab(driver, url, holder, *, field="opening", round_id, checkpoint, before_open=None):
+    """Journal one create, then confirm or adopt its tab before another create is possible."""
+    owned, visible = _snapshot_tabs(driver)
+    existing = {t["tabId"] for t in owned + visible}
+    marker = holder.get(field)
+    if marker:
+        if (marker.get("url"), marker.get("session"), marker.get("round_id")) != (url, driver.session, round_id):
+            raise BrowserError("stale_page", "未完成的开页操作与本轮来源不符")
+        tid = marker.get("tab_id")
+        if tid in existing:
+            exact = next((t for t in owned if t.get("tabId") == tid and t.get("borrowed") is False
+                          and driver._page_key(t.get("url")) == url and not t.get("keep")), None)
+            if not exact:
+                raise BrowserError("stale_page", "待确认的新标签仍存在，无法证实原归属和地址。")
+            return dict(exact, resumed_allocation=True)
+        if tid is None:
+            new = [t for t in owned if t.get("borrowed") is False and t.get("tabId") not in marker["before"]]
+            if new:
+                if len(new) != 1 or driver._page_key(new[0].get("url")) != url or new[0].get("keep"):
+                    raise BrowserError("stale_page", "上次开页回执缺失，现有标签无法唯一归属于本来源")
+                marker["tab_id"] = new[0]["tabId"]
+                checkpoint()
+                return dict(new[0], resumed_allocation=True)
+            if existing - set(marker["before"]):
+                raise BrowserError("stale_page", "上次开页后存在归属未确认的新标签，请核对原开页记录。")
+    if before_open:
+        before_open(existing, owned_ids={t["tabId"]: t for t in owned if t.get("borrowed") is False})
+        owned, visible = _snapshot_tabs(driver)
+        existing = {t["tabId"] for t in owned + visible}
+    marker = dict(url=url, before=sorted(existing), session=driver.session, round_id=round_id)
+    holder[field] = marker
+    checkpoint()
+    reply = driver._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
+    tid = reply.get("tabId")
+    if type(tid) is not int or tid <= 0 or tid in existing:
+        raise BrowserError("stale_page", "WebBridge 未返回可确认的新建标签")
+    marker["tab_id"] = tid
+    checkpoint()
+    return reply
+
+
 def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None,
-                 checkpoint=None, scan_foreground=True, tab_inventory=None):
+                 checkpoint=None, scan_foreground=True, tab_inventory=None, before_open=None):
     """Called serially. Persist the creation intent, returned ID and filter transitions before collection."""
     driver = _driver(lane, account, session, round_id, daemon_url)
     driver.allow_unloaded_recommendation = bool(plan.get("cross_page_priority", {}).get("recommendation_only"))
@@ -109,7 +150,7 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if scan_foreground:
             inventory["owned"], _ = _snapshot_tabs(driver)
         return _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory,
-                        source_query(lane["keyword"], plan))
+                        source_query(lane["keyword"], plan), before_open)
     except BrowserError as exc:
         inventory.clear()
         localized = _page_error(driver, lane, exc)
@@ -118,7 +159,7 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
         raise localized from exc
 
 
-def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory, keyword):
+def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory, keyword, before_open):
     prior = lane.get("target") or {}
     base = prior.get("url") or (search_url(driver.plan, profile, keyword) if keyword else driver.plan["urls"]["recommend"])
     pending = lane.get("pending_filter") or {}
@@ -143,31 +184,7 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
 
     def new_page(url):
         inventory.clear()
-        owned, visible = _snapshot_tabs(driver)
-        existing = {t["tabId"] for t in owned + visible}
-        marker = lane.get("opening")
-        if marker and marker.get("tab_id") is None:
-            if marker["url"] != url or marker["session"] != session or marker["round_id"] != round_id:
-                raise BrowserError("stale_page", "未完成的开页操作与本轮来源不符")
-            # A navigate reply can be lost after Chrome creates the tab. Adopt only
-            # one provably new, owned tab with exactly this source route.
-            new = [t for t in owned if t.get("borrowed") is False and t.get("tabId") not in marker["before"]]
-            if new:
-                if len(new) != 1 or driver._page_key(new[0].get("url")) != url or new[0].get("keep"):
-                    raise BrowserError("stale_page", "上次开页回执缺失，现有标签无法唯一归属于本来源")
-                marker["tab_id"] = new[0]["tabId"]
-                persist()
-                return new[0]
-        marker = dict(url=url, before=sorted(existing), session=session, round_id=round_id)
-        lane["opening"] = marker
-        persist()
-        reply = driver._command("navigate", {"url": url, "newTab": True, "group_title": "boss-submit 求职"})
-        tid = reply.get("tabId")
-        if type(tid) is not int or tid <= 0 or tid in existing:
-            raise BrowserError("stale_page", "WebBridge 未返回可确认的新建标签")
-        marker["tab_id"] = tid
-        persist()
-        return reply
+        return new_source_tab(driver, url, lane, round_id=round_id, checkpoint=persist, before_open=before_open)
 
     def remember_filters(marker):
         lane["pending_filter"] = dict(marker)
@@ -322,7 +339,7 @@ def claim_card(lane):
     job = pending[0]
     if not job.get("jobId") or job["jobId"] in lane.get("force_full_ids", ()):
         return None
-    return {k: job[k] for k in ("jobId", "title", "company", *REVIEW_FIELDS, "tags", "welfare", "online", "card_evidence") if k in job}
+    return {k: job[k] for k in ("jobId", "title", "company", *REVIEW_FIELDS, "tags", "welfare", "card_evidence") if k in job}
 
 
 def prefer_unclaimed_card(lane, claimed_cards):
@@ -346,7 +363,8 @@ def _same_surface(old, job):
     for field in ("title", "company"):
         if not old.get(field) or display_name_key(old[field]) != display_name_key(job.get(field)):
             return False
-    return all(job.get(k) == old.get(k) for k in (*REVIEW_FIELDS, "tags", "welfare", "online", "card_evidence"))
+    # Recruiter presence can change between tabs without changing the vacancy.
+    return all(job.get(k) == old.get(k) for k in (*REVIEW_FIELDS, "tags", "welfare", "card_evidence"))
 
 
 def reviewed_card(review, job):
@@ -556,11 +574,13 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         raise exc
 
 
-def close_lane(lane, *, account, session, round_id, daemon_url=None):
+def close_lane(lane, *, account, session, round_id, daemon_url=None, account_witness=None):
     """Called after workers settle and the coordinator releases all receipt/identity holds."""
     target = lane.get("target") or {}
     if (target.get("created_in_round") != round_id or target.get("borrowed") or
             lane.get("opening") or lane.get("pending_filter")):
         return False
     driver = _driver(lane, account, session, round_id, daemon_url)
+    if account_witness:
+        return driver.close_idle_source(target, account, release_current=True, account_witness=account_witness)
     return driver.close_idle_source(target, account, release_current=True)

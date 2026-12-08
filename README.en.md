@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.1** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 2.4.2** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -36,9 +36,9 @@ You can change requirements mid-task. Tell Dot what changed. Earlier instruction
 | Contact approved tiers as reviews arrive | Set eligible tiers and an optional strict share of this round’s confirmed deliveries. Held jobs stay queued until credit becomes available. Ask Dot to finish the existing shortlist to stop discovery and resume pending contacts and receipt checks. |
 | Contact a specified category immediately | Give the category and its criteria for this run. After reviewing the full description, the skill rechecks the matching job, supporting evidence and contact history, then contacts the recruiter and checks the receipt. Other jobs keep their usual ordering. |
 
-If a search stays blank after bounded retries and the page has no verified end marker, the skill saves the unfinished search and continues with another term. All modes release idle tabs created for this round after saving progress. User-owned or explicitly retained tabs and pages still needed to verify jobs or receipts stay open.
+If a search stays blank after bounded retries and the page has no verified end marker, the skill saves the unfinished search and continues with another term. Before opening a replacement, the coordinator saves progress and confirms closure of the retiring task tab. It enforces the round’s page limit, preserves user-owned and explicitly retained tabs, restores shortlisted jobs by source and job ID, and reconciles pending messages by their original operation ID.
 
-A target of N additional deliveries counts distinct jobs with a BOSS message-sent acknowledgement or a manually verified outgoing message. A button changing to “Continue chat” leaves the attempt pending. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
+A target of N additional deliveries counts distinct jobs with a BOSS message-sent acknowledgement or a manually verified outgoing message. A job already marked as contacted before sending is skipped. If the button changes to “Continue chat” after contact was initiated, the attempt stays pending. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
 
 The offline benchmark times startup through the first simulated receipt for both coordinators, using identical jobs and review decisions. It also supports uncertain receipts. [Run the benchmark](https://github.com/aidealee/boss-submit/blob/main/benchmarks/native_pipeline.py)
 

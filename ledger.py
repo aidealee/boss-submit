@@ -28,8 +28,24 @@ TERMINAL_FAILURE_TEXT = CONTACT_HISTORY_TEXT + (
 TRANSIENT_FAILURE_TEXT = ("标签页", "tab", "webbridge", "落点", "选择器", "超时", "网络")
 
 
+def preexisting_contact(row):
+    """Positive pre-click page evidence. A button transition after a click is a pending send."""
+    if row.get("status") != "skipped":
+        return False
+    receipt = row.get("receipt")
+    if not isinstance(receipt, dict):
+        receipt = {}
+    if receipt.get("evidence_kind") == "preexisting_contact":
+        return True
+    # Previous versions recorded the initial check or the atomically guarded button text.
+    return ((not receipt or receipt.get("status") == "skip")
+            and (receipt.get("detail") or row.get("detail")) in {"该岗位已沟通过", "已沟通", "已沟通过", "继续沟通"})
+
+
 def terminal_failure(row):
     """Classify a confirmed failure using its delivery response, ahead of the AI rationale."""
+    if preexisting_contact(row):
+        return True
     if row.get("legacy_source"):
         text = " ".join(str(row.get(field) or "") for field in ("detail", "deliver_detail", "reason", "deliver_status")).lower()
     else:
@@ -357,6 +373,14 @@ class Ledger:
 
     def seen(self, job_id, include_retryable_failed=False):
         return bool(self.seen_job_ids((job_id,), include_retryable_failed))
+
+    def precontact_skips(self, job_ids):
+        """An existing conversation clears the shortlist only when no actual send remains unresolved."""
+        skips = {r["jobId"] for r in self._job_rows(job_ids, ("skipped",)) if preexisting_contact(r)}
+        if not skips:
+            return set()
+        other = _current_outcomes(list(self._job_rows(skips, ("unknown", "success", "failed"))))
+        return skips - {r["jobId"] for r in other if r["status"] == "unknown" or is_confirmed_delivery(r)}
 
     def reset_failed(self, include_terminal=False):
         """Archive selected failed attempts before removing them from the active ledger."""

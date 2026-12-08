@@ -52,12 +52,21 @@ def retry_resolved(state):
     row = state.get("jd_reviews", {}).get(key, {})
     origin = row.get("review_source") or {}
     requirement = current(state, key)
+    original_tab = source["source_tab_id"]
+    result_tab = origin.get("source_tab_id")
+    binding = state.get("source_tabs", {}).get(str(result_tab), {})
+    same_tab = result_tab == original_tab or (
+        original_tab in binding.get("previous_tab_ids", ())
+        and source["job"].get("source_tab_id") == original_tab
+        and origin.get("job", {}).get("source_tab_id") == binding.get("tab_id") == result_tab
+        and binding.get("keyword") == source["keyword"] and binding.get("url") == source["source_url"]
+        and binding.get("session") == source["bridge_session"] == state.get("bridge_session")
+        and source["account_name"] == state.get("account_name"))
     return (row.get("jobId") == key and origin.get("job", {}).get("jobId") == key
             and row.get("status") in {"approved", "rejected", "duplicate"} and row.get("duties_evidence")
             and (not requirement or requirement.get("completed"))
             and key not in plan["unread"] and key not in plan["conflicts"]
-            and all(origin.get(k) == source[k] for k in ("keyword", "source_url", "source_tab_id",
-                                                         "bridge_session", "account_name")))
+            and same_tab and all(origin.get(k) == source[k] for k in ("keyword", "source_url", "bridge_session", "account_name")))
 
 
 def defer_retry(flow, code, reason):

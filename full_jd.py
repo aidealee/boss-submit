@@ -352,6 +352,14 @@ def read(flow, *, prepare_delivery=False):
                 flow.log("card_exclusion_reopened", jobId=job["jobId"], source_url=job["source_url"])
         jd = driver.read_complete(job)
     except BrowserError as exc:
+        if exc.code == "page_limit_reached":
+            if delivery and state.get("subagent_wave"):
+                import subagent_coordinator
+                waiting = subagent_coordinator.wait_for_delivery_slot(flow, exc)
+                if waiting is not None:
+                    return waiting
+            # The approved JD and its original source remain valid while a browser slot is occupied.
+            raise
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"}:
             return incomplete(flow, job, exc.code, exc)
         # A global page/account/bridge stop keeps this entry pending for a safe retry.
@@ -422,9 +430,7 @@ def review_decision(flow, job, jd, decision):
     review = state["jd_batch_reviews"][job["jobId"]]
     streamed = not state.get("parallel") and tiers.offer_stream(flow)
     if not streamed:
-        if (status == "approved" and decision.get("immediate_match") and not state.get("parallel")
-                and tiers.quota_allows(flow, decision.get("tier"))
-                and not state.get("cross_page", {}).get("retry")):
+        if status == "approved" and decision.get("immediate_match") and not tiers.enabled(state):
             review["status"] = "immediate"
             state.update(jd_batch_stage="immediate", phase="queue")
         else:

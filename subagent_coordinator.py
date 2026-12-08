@@ -52,6 +52,15 @@ def occupied_jobs(state, candidates):
     leases = state["subagent_wave"]["tickets"]
     busy_tabs = {t["tab_id"] for t in leases}
     busy_ids = {c["job"]["jobId"] for c in candidates if c["source_tab_id"] in busy_tabs}
+    # A closed source needs a physical slot. With every slot leased there
+    # is no safe remount until a reader returns.
+    limit = state["round_plan"]["parallel_pages"]
+    if len(busy_tabs) >= limit:
+        busy_ids.update(c["job"]["jobId"] for c in candidates
+                        if state.get("source_tabs", {}).get(str(c["source_tab_id"]), {}).get("released"))
+    slot_wait = state["subagent_wave"].get("waiting_for_delivery_slot")
+    if slot_wait:
+        busy_ids.add(slot_wait)
     originals = {c["job"]["jobId"]: c for c in candidates}
     for lane in state["parallel"]["lanes"].values():
         for card in lane.get("pending", ()):
@@ -67,6 +76,20 @@ def occupied_jobs(state, candidates):
         if event.get("job"):
             busy_ids.add(event["job"]["jobId"])
     return busy_ids
+
+
+def wait_for_delivery_slot(flow, exc):
+    """Yield an unsent, approved stream job to the next reader completion."""
+    s, wave = flow.s, flow.s.get("subagent_wave")
+    if (exc.code != "page_limit_reached" or not wave or not wave["tickets"]
+            or s.get("jd_batch_stage") != "stream" or s.get("inflight")):
+        return None
+    key = flow.job()["jobId"]
+    wave["waiting_for_delivery_slot"] = key
+    s.update(phase="parallel_discovery", jd_batch_stage=None, next_index=0, current_index=0,
+             queue=[], current_jd=None, decision=None)
+    flow.cp.save(refresh_views=False)
+    return {**_offer(flow), "waiting_for_delivery_slot": key, "detail": exc.detail}
 
 
 def guard(flow):
@@ -593,15 +616,14 @@ def pump(flow):
     if tickets:
         incidents = _import_results(flow, wave, tickets, outcomes, rows)
         wave["tickets"] = waiting
+        wave.pop("waiting_for_delivery_slot", None)
         s.update(phase="parallel_discovery", jd_batch_stage=None, next_index=0, current_index=0,
                  queue=[], current_jd=None, decision=None)
         if incidents:
             del s["subagent_wave"]
             _close_incidents(flow, incidents)
         plan = s["cross_page"]
-        if not wave.get("draining") and (any(c["status"] == "ready" and c["decision"].get("immediate_match") and k not in plan["conflicts"]
-                and tiers.quota_allows(flow, c["tier"])
-                for k, c in plan["candidates"].items()) or (plan.get("discovery_policy") and tiers.trigger(flow, "deliver", check_only=True))):
+        if not wave.get("draining") and plan.get("discovery_policy") and tiers.trigger(flow, "deliver", check_only=True):
             wave["draining"] = "delivery_check"
         # A crash during page preparation must not revive an imported ticket.
         flow.cp.save(refresh_views=False)
@@ -615,7 +637,7 @@ def pump(flow):
         # Keep this candidate's original page free. Other registered readers
         # retain their leases and can submit before the parent's next pump.
         flow.cp.save(refresh_views=False)
-    issued = [] if wave.get("draining") or manual or offer else _renew(flow, wave)
+    issued = [] if wave.get("draining") or wave.get("waiting_for_delivery_slot") or manual or offer else _renew(flow, wave)
     if tickets or issued:
         flow.log("subagent_pump", wave_id=wave["id"], completed=[t["slot"] for t in tickets],
                  renewed=[t["slot"] for t in issued], active=len(wave["tickets"]), draining=wave.get("draining"))

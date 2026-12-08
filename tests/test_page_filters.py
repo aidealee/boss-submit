@@ -4,7 +4,10 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode, urlsplit
+from unittest.mock import Mock
 
 from browser import Browser, BrowserError
 from test_full_jd_browser import ReviewTab, card
@@ -121,6 +124,48 @@ class CitySearchTab(FilterTabs):
 
 
 class FilteredPages(unittest.TestCase):
+    def test_cold_source_adopts_its_own_lost_create_reply_only_once(self):
+        from workflow import Workflow
+        driver = FilterTabs()
+        driver.tabs[10]["active"] = True
+        with TemporaryDirectory() as directory:
+            state = {"round_id": "round", "phase": "queue", "round_plan": {"parallel_pages": 1}}
+            flow = SimpleNamespace(s=state, root=Path(directory), cp=Mock())
+            driver.allocate_list_tab = lambda url, **kw: Workflow.allocate_list_tab(flow, driver, url, **kw)
+            command = driver._command
+            def lost_reply(name, args=None, **kwargs):
+                result = command(name, args, **kwargs)
+                if name == "navigate":
+                    raise BrowserError("bridge_error", "Lost the creation reply")
+                return result
+            driver._command = lost_reply
+            with self.assertRaisesRegex(BrowserError, "Lost the creation reply"):
+                driver.recover_list_tab(70, SEARCH)
+            self.assertEqual({10, 11}, set(driver.tabs))
+            self.assertNotIn("tab_id", state["opening_source_tab"])
+            with self.assertRaises(BrowserError) as other:
+                driver.recover_list_tab(71, SEARCH)
+            self.assertEqual("page_limit_reached", other.exception.code)
+            driver.recover_list_tab(70, SEARCH)
+            self.assertEqual(11, driver.tab_id)
+            self.assertEqual({10, 11}, set(driver.tabs))
+            self.assertEqual(RECOMMEND, driver.tabs[10]["url"])
+            Workflow.adopt_allocation(flow, 11)
+            self.assertNotIn("opening_source_tab", state)
+
+    def test_retained_tab_fills_serial_cap_without_touching_user_page(self):
+        from workflow import Workflow
+        driver = FilterTabs()
+        with TemporaryDirectory() as directory:
+            state = {"round_id": "round", "retained_tab_ids": [10], "round_plan": {"parallel_pages": 1}}
+            flow = SimpleNamespace(s=state, root=Path(directory), cp=Mock())
+            driver.allocate_list_tab = lambda url, **kw: Workflow.allocate_list_tab(flow, driver, url, **kw)
+            with self.assertRaises(BrowserError) as error:
+                driver.open(PROFILE, "keywordA", page_filters=[CHOICE])
+            self.assertEqual("page_limit_reached", error.exception.code)
+            self.assertNotIn("opening_source_tab", state)
+            self.assertEqual([10], list(driver.tabs))
+
     def test_departing_source_can_lose_its_facet_but_not_its_route_or_account(self):
         for change in ("selection", "facet_url", "keyword", "other_param", "account", "risk"):
             with self.subTest(change=change):

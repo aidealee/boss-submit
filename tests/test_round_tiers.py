@@ -180,7 +180,7 @@ class RoundTiers(unittest.TestCase):
         self.assertEqual("other", self.s["queue"][0]["jobId"])
         self.assertFalse(self.plan["unread"])
 
-    def test_contact_reported_by_page_can_be_verified_without_using_a_round_slot(self):
+    def test_contact_reported_before_send_skips_to_next_candidate_without_using_a_slot(self):
         job = self.stage("previous", "先序")
         self.stage("other", "后序")
         self.end()
@@ -189,15 +189,31 @@ class RoundTiers(unittest.TestCase):
         original = self.ledger.record("s", job, "skipped", round_id="active", detail="该岗位已沟通过")
         tiers.note_outcome(self.flow, original)
         tiers.advance(self.flow)
-        self.assertEqual("tier_hold", self.s["phase"])
-        self.flow.args = SimpleNamespace(job_id="previous", operation_id=original["operation_id"],
-                                         outcome="success", reason="fixture verified historical receipt")
-        self.flow.log, self.flow.save, self.flow.next_step, self.flow.report = Mock(), Mock(), Mock(), Mock()
-        tiers.reconcile(self.flow)
         self.assertEqual(0, self.ledger.confirmed_round_success("active"))
         self.assertEqual("skipped", self.ledger.get_operation(original["operation_id"])["status"])
-        self.assertEqual({"previous"}, self.ledger.confirmed_job_ids())
+        self.assertEqual("previously_contacted", self.plan["candidates"]["previous"]["status"])
+        self.assertTrue(self.ledger.seen("previous"))
+        self.assertFalse(self.ledger.pending_round_contacts("active"))
+        self.assertFalse(self.ledger.confirmed_job_ids())
         self.assertEqual("other", self.s["queue"][0]["jobId"])
+
+    def test_old_checkpoint_separates_preclick_skips_from_original_pending_sends(self):
+        for key in ("existing", "uncertain"):
+            job = self.stage(key, "先序")
+            self.ledger.record("s", job, "skipped", detail="该岗位已沟通过", round_id="active",
+                               receipt={"status": "skip", "detail": "该岗位已沟通过"})
+            self.plan["candidates"][key]["status"] = "unconfirmed"
+            self.plan["blockers"].append({"kind": "unconfirmed", "jobId": key})
+        self.ledger.record("s", {"jobId": "uncertain"}, "unknown", operation_id="send",
+                           receipt={"evidence_kind": "send_click"}, round_id="active")
+        tiers.restore_precontact_skips(self.flow)
+        self.assertEqual("previously_contacted", self.plan["candidates"]["existing"]["status"])
+        self.assertEqual("unconfirmed", self.plan["candidates"]["uncertain"]["status"])
+        self.assertEqual([{"kind": "unconfirmed", "jobId": "uncertain"}], self.plan["blockers"])
+        self.assertEqual([{"jobId": "uncertain", "operation_id": "send"}],
+                         self.ledger.pending_round_contacts("active"))
+        self.assertTrue(self.ledger.seen("uncertain"))
+        self.assertEqual(0, self.ledger.confirmed_round_success("active"))
 
     def test_can_retry_an_independent_blocker_without_unlocking_lower_tier(self):
         self.stage("low", "后序")

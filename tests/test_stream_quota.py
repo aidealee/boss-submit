@@ -2,7 +2,9 @@
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from browser import BrowserError
 from ledger import Ledger
 from round_plan import validate_round_plan
 from storage import write_json
@@ -10,6 +12,7 @@ import tiers
 import test_immediate_delivery as serial
 import test_rolling_subagents as rolling
 from test_round_workflow import FIRST, LATER, QUERY
+from workflow import Workflow
 
 
 class Quota(unittest.TestCase):
@@ -53,6 +56,27 @@ class SerialStream(unittest.TestCase):
     proposal = serial.ImmediateDelivery.proposal
     assess = serial.ImmediateDelivery.assess
     finish_immediate = serial.ImmediateDelivery.finish_immediate
+
+    def test_evidence_category_held_for_quota_is_offered_when_credit_arrives(self):
+        self.site.pages = {QUERY: ["held", "first", "second", "unread"]}
+        self.plan["immediate_categories"] = {serial.CATEGORY: serial.CRITERION}
+        self.plan["cross_page_priority"] = {"tiers": [FIRST, LATER], "keywords": [QUERY],
+            "include_recommendation": False, "confirmed_share": {"tiers": [FIRST], "gt_percent": 50}}
+        write_json(self.criteria, self.plan)
+        self.step("init", "--round-plan", str(self.criteria), "--additional", "4")
+        self.step("next-batch")
+        self.step("build-queue")
+        self.assess("held", category=serial.CATEGORY, tier=LATER)
+        self.assertFalse(self.contacts())
+        for key in ("first", "second"):
+            self.assess(key, category=serial.CATEGORY, tier=FIRST)
+            self.finish_immediate(key)
+            if key == "first":
+                self.step("resume")
+        self.finish_immediate("held")
+        self.assertEqual(["first", "second", "held"], [key for key, _ in self.contacts()])
+        self.step("resume")
+        self.assertEqual("unread", self.step("read")["job"]["jobId"])
 
     def test_quota_held_candidate_runs_when_second_confirmed_group_receipt_arrives(self):
         labels = [FIRST, "second fixture tier", LATER]
@@ -116,6 +140,22 @@ class NativeStream(unittest.TestCase):
         self.assertEqual(2, self.step("status")["round_confirmed"])
         self.assertEqual(["low", "high"], [key for _, key in self.bridge.contacts])
 
+    def test_remount_waits_for_a_reader_slot_without_losing_approval_or_renewing(self):
+        fast, slow = self.start(goal=3, immediate_tiers=[LATER])
+        self.review(fast)
+        self.assertEqual("deliver-reviewed --job-id low", self.pump()["next"])
+        with patch.object(Workflow, "restore_candidate_source", side_effect=BrowserError("page_limit_reached", "Full")):
+            waiting = self.step("deliver-reviewed", "--job-id", "low")
+        self.assertEqual(("subagent-pump", "low"), (waiting["next"], waiting["waiting_for_delivery_slot"]))
+        self.assertFalse(self.bridge.contacts)
+        self.assertEqual("ready", self.state["cross_page"]["candidates"]["low"]["status"])
+        idle = self.pump()
+        self.assertEqual(("subagent-pump", [slow], []), (idle["next"], idle["tickets"], idle["renewed_slots"]))
+        self.review(slow)
+        self.assertEqual("deliver-reviewed --job-id low", self.pump()["next"])
+        self.assertEqual("success", self.step("deliver-reviewed", "--job-id", "low")["status"])
+        self.assertEqual(["low"], [key for _, key in self.bridge.contacts])
+
     def test_another_reader_reviewing_the_same_id_fences_that_candidate(self):
         self.bridge.pages = {"alpha": ["shared"], "beta": ["shared"]}
         self.bridge.employers["beta", "shared"] = "Different fixture employer"
@@ -158,4 +198,8 @@ class NativeStream(unittest.TestCase):
                            "--outcome", "success", "--reason", "Fixture receipt verified")
         self.assertEqual("deliver-reviewed --job-id low", result["next"])
         self.assertEqual("success", self.step("deliver-reviewed", "--job-id", "low")["status"])
-        self.assertEqual([(fast["tab_id"], "low")], self.bridge.contacts)
+        [(contact_tab, contact_job)] = self.bridge.contacts
+        self.assertEqual("low", contact_job)
+        self.assertNotEqual(slow["tab_id"], contact_tab)
+        self.assertIn((contact_tab, contact_job), self.bridge.details)
+        self.assertEqual([slow], self.state["subagent_wave"]["tickets"])

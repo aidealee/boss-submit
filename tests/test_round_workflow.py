@@ -143,7 +143,8 @@ class OfflineDriver:
         page = self.resume()
         key = job["jobId"]
         assert job["source_tab_id"] == self.tab_id and job["source_url"] == page["url"]
-        assert key in page.get("mounted_ids", self.site.pages[page["keyword"]])
+        if key not in page.get("mounted_ids", self.site.pages[page["keyword"]]):
+            raise BrowserError("stale_job", "The original fixture job is absent after restoring the source.")
         self.site.events.append(("read", key, self.tab_id))
         if key in self.site.errors:
             raise BrowserError(self.site.errors[key], "Synthetic incomplete review")
@@ -793,13 +794,15 @@ class RoundWorkflow(unittest.TestCase):
             info = original_open(driver, *args, **kwargs)
             driver.created_tab_id = info["tabId"]
             return info
-        def close(driver, source, account):
+        def close(driver, source, account, *, release_current):
             self.assertEqual(self.state["target_page"]["tab_id"], driver.tab_id)
-            self.assertNotEqual(driver.tab_id, source["tab_id"])
+            self.assertTrue(release_current)
+            self.assertEqual(driver.tab_id, source["tab_id"])
             self.assertEqual(self.state["session_id"], source["created_in_round"])
             self.assertEqual(source["saved_progress"]["seen_ids"], [])
             self.assertEqual(self.state["source_tabs"][str(source["tab_id"])]["saved_progress"], source["saved_progress"])
             closed.append(source["tab_id"])
+            del self.site.tabs[source["tab_id"]]
             return True
         with patch.object(OfflineDriver, "open", open_owned), patch.object(OfflineDriver, "close_idle_source", close, create=True):
             self.step("init", "--round-plan", str(self.criteria))
@@ -810,7 +813,7 @@ class RoundWorkflow(unittest.TestCase):
             self.assertEqual([first], closed)
             self.assertTrue(self.state["source_tabs"][str(first)]["released"])
 
-    def test_switch_releases_idle_search_but_keeps_approved_initial_window_when_search_reorders(self):
+    def test_switch_closes_before_filtering_and_reordered_source_requires_original_id(self):
         # Capture closure at the bridge boundary, after reloading the actual checkpoint.
         self.site.pages.update({QUERY: ["rejected-card"], "second": ["rejected-card", "late-card"], "third": ["low-card"]})
         self.site.closed = []
@@ -824,11 +827,12 @@ class RoundWorkflow(unittest.TestCase):
             driver.created_tab_id = result["tabId"]
             return result
 
-        def close_unused(driver, source, account):
+        def close_unused(driver, source, account, *, release_current=False):
             persisted = self.state
             self.assertIn(source["keyword"], persisted["cross_page"]["finished_pages"])
             self.assertEqual(driver.tab_id, persisted["target_page"]["tab_id"])
-            self.assertNotIn("pending_page", persisted)
+            if release_current:
+                self.assertEqual(driver.tab_id, source["tab_id"])
             self.assertEqual("fixture-user", account)
             self.site.closed.append(source["tab_id"])
             del self.site.tabs[source["tab_id"]]
@@ -849,7 +853,7 @@ class RoundWorkflow(unittest.TestCase):
             self.step("next-batch")
             self.site.manual_filter.add("second")
             self.assertEqual("page_filter_unverified", self.step("evolve")["code"])
-            self.assertEqual([], self.site.closed)
+            self.assertEqual([first], self.site.closed)
             self.site.manual_filter.clear()
             self.step("resume")
             self.assertEqual([first], self.site.closed)
@@ -858,17 +862,13 @@ class RoundWorkflow(unittest.TestCase):
             self.review(["late-card"])  # The original rejection still deduplicates.
             self.site.tabs[second]["mounted_ids"] = list(self.site.pages["second"])
             self.step("evolve")
-            self.assertEqual([first], self.site.closed)
+            self.assertEqual([first, second], self.site.closed)
             # A fresh visit to the very same search URL now has different first-page results.
             self.site.pages["second"] = ["replacement-card"]
-            third = self.state["tab_id"]
             self.review(["low-card"])
             self.step("seal-discovery")
-            self.assertEqual("late-card", self.step("read")["job"]["jobId"])
-            self.assertEqual(second, self.state["tab_id"])
-            self.assertNotIn(third, self.site.closed)
-            self.assertFalse(any(event[0] == "reopen" for event in self.site.events))
+            result = self.step("read")
+            self.assertEqual(("late-card", "incomplete"), (result["jobId"], result["status"]))
+            self.assertTrue(any(event[:2] == ("reopen", second) for event in self.site.events))
+            self.assertEqual("ready", self.state["cross_page"]["candidates"]["low-card"]["status"])
             self.assertEqual([], self.contacts())
-            self.step("decide")  # Synthetic delivery notice for the sole candidate on 'second'.
-            self.assertEqual("low-card", self.step("read")["job"]["jobId"])
-            self.assertEqual([first, second], self.site.closed)

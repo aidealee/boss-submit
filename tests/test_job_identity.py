@@ -88,6 +88,16 @@ console.log(JSON.stringify([company, wrong, cards, captcha, home, unknown]));
             with self.subTest(field=field, value=value):
                 self.assertFalse(approved_detail_matches(prior, dict(live, **{field: value})))
 
+    def test_legacy_approval_ignores_only_the_closely_identified_recruiter_badge(self):
+        def snapshot(presence, duties="在线"):
+            return {"jobId": "fixture", "account_name": "User", "company": "Example",
+                    "jd_text": f"{duties}\nExample recruiter\n{presence}\nExample · Recruiter",
+                    "boss_name": f"Example recruiter\n{presence}"}
+        prior = snapshot("在线")
+        self.assertTrue(approved_detail_matches(prior, snapshot("刚刚活跃")))
+        self.assertFalse(approved_detail_matches(prior, snapshot("刚刚活跃", duties="刚刚活跃")))
+        self.assertFalse(approved_detail_matches(prior, dict(snapshot("刚刚活跃"), boss_name="Different recruiter")))
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to execute the offline page instruction")
     def test_page_instruction_checks_card_and_detail_against_the_same_job(self):
         # No browser, extension or network. Execute the shipped detail instruction on a tiny DOM.
@@ -115,6 +125,20 @@ const run = vm.runInNewContext(fs.readFileSync('page-ops.js', 'utf8'),
 panel.dataset.jobId = job.jobId;
 const detail = () => run(plan, 'detail', job, 'chrome', false);
 const good = detail();
+// A nested recruiter block can copy a transient badge into the description.
+const description = panel.children.get(s.body)[0];
+const originalDescription = description.innerText;
+const recruiter = element(), byline = element();
+panel.children.set(s.panel_boss, [recruiter]);
+recruiter.children.set(s.panel_boss_name, [byline]);
+for (const badge of ['在线','刚刚活跃']) {
+  byline.innerText = 'Example recruiter\n' + badge;
+  description.innerText = 'Duties\n在线\n' + byline.innerText + '\n' + company.innerText + ' · Recruiter';
+  if (detail().jd_text !== 'Duties\n在线\nExample recruiter\n' + company.innerText + ' · Recruiter')
+    throw Error('Recruiter presence changed the job description or the actual duty was removed');
+}
+description.innerText = originalDescription;
+panel.children.delete(s.panel_boss);
 title.innerText = 'AgentML研发';
 const joinedTitle = detail();
 title.innerText = 'Agent ml研发';
