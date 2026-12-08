@@ -25,13 +25,87 @@ def _round(s):
     return s.get("round_id") or s.get("session_id")
 
 
+def verified_origin(state, key, source):
+    if not source:
+        return None
+    job = source.get("job") or {}
+    binding = state.get("source_tabs", {}).get(str(source.get("source_tab_id"))) or {}
+    if (job.get("jobId") != key or not job.get("title") or not job.get("company")
+            or not state.get("account_name") or not state.get("bridge_session")
+            or source.get("bridge_session") != state["bridge_session"] or source.get("account_name") != state["account_name"]
+            or not binding or binding.get("session") != state["bridge_session"]
+            or (binding.get("keyword") or "") != (source.get("keyword") or "")
+            or not (binding.get("url") == source.get("source_url") == job.get("source_url"))
+            or not (binding.get("tab_id") == source.get("source_tab_id") == job.get("source_tab_id"))):
+        return None
+    return dict(source=source, binding=binding, revision=state.get("requirement_revision", 0))
+
+
+def archived_reviews(flow, job_id=None):
+    """Find prior decision evidence, scoped to this round, browser session and account."""
+    from workflow import digest
+    state = flow.s
+    task = _round(state)
+    if not task or not state.get("account_name") or not state.get("bridge_session"):
+        return {}
+    directory = flow.root / "round_revisions" / digest(task)[:24]
+    found = {}
+    for version in range(state.get("requirement_revision", 0), 0, -1):
+        snapshot = read_json(directory / f"prior-to-{version}.json") or {}
+        if (_round(snapshot) != task or any(snapshot.get(k) != state.get(k)
+                for k in ("session_id", "account_name", "bridge_session"))):
+            continue
+        scope = snapshot.get("cross_page", {})
+        reviews = snapshot.get("jd_reviews", {})
+        cards = snapshot.get("card_exclusions", {})
+        # Older single-list versions retained the card in the batch, not in the decision row.
+        observed = {job["jobId"]: job for job in (*snapshot.get("window", ()), *snapshot.get("queue", ()))
+                    if isinstance(job, dict) and job.get("jobId")}
+        keys = [job_id] if job_id else dict.fromkeys([*reviews, *cards, *scope.get("unread", {})])
+        for key in keys:
+            if key in found:
+                continue
+            row = reviews.get(key) or cards.get(key) or {}
+            source = (row.get("review_source") or scope.get("unread", {}).get(key)
+                      or scope.get("candidates", {}).get(key))
+            if not source and row and key in observed:
+                job = observed[key]
+                binding = snapshot.get("source_tabs", {}).get(str(job.get("source_tab_id"))) or {}
+                if (binding and row.get("source_tab_id") == job.get("source_tab_id")
+                        and row.get("source_url") == job.get("source_url")
+                        and row.get("title") == job.get("title") and row.get("company") == job.get("company")):
+                    from round_plan import source_query
+                    kw = binding.get("keyword") or ""
+                    source = dict(job=job, keyword=kw, source_tab_id=binding["tab_id"], source_url=binding["url"],
+                                  bridge_session=binding["session"], account_name=snapshot["account_name"],
+                                  page_type="search" if source_query(kw, snapshot.get("round_plan", {})) else "recommend")
+            proof = verified_origin(snapshot, key, source)
+            if proof:
+                found[key] = dict(proof, status=row.get("status", "incomplete"), reason=row.get("reason", ""))
+        if job_id in found:
+            break
+    return found
+
+
 def status(flow):
     s = flow.s
     pending = s.get("pending_revision", {})
     version = s.get("requirement_revision", 0)
-    return {"revision_round_id": _round(s), "requirement_revision": version,
+    out = {"revision_round_id": _round(s), "requirement_revision": version,
             "latest_requirement_revision": pending.get("version", version),
             "pending_revision": ({"version": pending["version"], **waiting(flow)} if pending else None)}
+    if getattr(flow.args, "archived_reviews", False):
+        history = archived_reviews(flow, getattr(flow.args, "job_id", None))
+        blocked = flow.ledger.seen_job_ids(history)
+        out["archived_reviews"] = {key: dict(jobId=key, title=row["source"]["job"]["title"],
+                company=row["source"]["job"]["company"], revision=row["revision"], status=row["status"],
+                reason=row["reason"], history_blocks_contact=key in blocked,
+                current_status=(s.get("jd_reviews", {}).get(key) or {}).get("status"))
+                for key, row in history.items()}
+    if s.get("pending_archive_rechecks"):
+        out["pending_archive_rechecks"] = {key: item.get("issue") or {"status": "awaiting_verified_source"}
+                                          for key, item in s["pending_archive_rechecks"].items()}
+    return out
 
 
 def _hard_stop(flow):
@@ -206,6 +280,8 @@ def _apply(flow):
         if s.get("job_requirements"):
             fresh["job_requirements"] = {key: {k: v for k, v in value.items() if k != "completed"}
                                          for key, value in s["job_requirements"].items()}
+        if s.get("pending_archive_rechecks"):
+            fresh["pending_archive_rechecks"] = deepcopy(s["pending_archive_rechecks"])
         if "round_discovered_ids" in s or "recommendation_pages" in plan.get("cross_page_priority", {}):
             fresh["round_discovered_ids"] = tiers.observed_ids(s)
         if not pending.get("groups_changed"):

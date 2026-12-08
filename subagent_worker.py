@@ -12,7 +12,7 @@ import time
 from browser import BrowserError
 from parallel_lanes import GLOBAL_STOPS, LOCAL_STOPS, advance_lane
 from policy import (decision_metadata, decision_prompt, validate_full_jd_decision,
-                    validate_immediate_match)
+                    validate_immediate_match, verified_internship_pay_source)
 from storage import RunLocked, exclusive, file_stamp, load_run_profile, now, read_json, recheckable_profile_stop, write_json
 
 
@@ -45,7 +45,7 @@ def create_ticket(flow, *, wave, slot, lane, agent_id=None, renewal=False, reche
     directory = (Path(flow.root) / "subagent_rounds" / round_id / wave / slot_directory).resolve()
     path = directory / "assignment.json"
     directory.mkdir(parents=True, exist_ok=False)
-    handle = dict(ticket=str(path), lease=secrets.token_urlsafe(24), agent_id=agent_id,
+    handle = dict(ticket=str(path), lease=secrets.token_hex(24), agent_id=agent_id,
                   slot=slot, round_id=round_id, wave=wave, keyword=lane["keyword"], tab_id=target["tab_id"],
                   recheck_job_id=recheck_job_id)
     request = dict(handle=handle, lane=deepcopy(lane), account=flow.s["account_name"],
@@ -116,11 +116,20 @@ def _incident_file(path):
     return path.parents[1] / ("incident-" + path.parent.name + ".json")
 
 
+def _delivery_blocks_page(state, tab_id):
+    if state.get("phase") != "sending" and not state.get("inflight"):
+        return False
+    delivery_tab = state.get("tab_id")
+    return (state.get("jd_batch_stage") != "stream" or type(delivery_tab) is not int
+            or type(tab_id) is not int or delivery_tab == tab_id)
+
+
 class WaveStop:
     def __init__(self, path, request):
         self.path = path
         self.checkpoint = path.parents[2] / request["checkpoint"]
         self.generation = _generation(request)
+        self.tab_id = request["handle"]["tab_id"]
         self.checkpoint_stamp = None
         self.local_stop = False
         self.external = None
@@ -136,9 +145,8 @@ class WaveStop:
             if (state.get("round_id") != self.path.parent.name or state.get("pending_revision")
                     or _generation(state) != self.generation):
                 raise ValueError("本轮要求已经修订。请停止使用旧工单，按主 Agent 的修订状态继续。")
-            parent_sending = state.get("phase") == "sending" or state.get("inflight")
             self.checkpoint_stop = (state.get("phase") in {"halted", "finished"}
-                                    or (parent_sending and state.get("jd_batch_stage") != "stream")
+                                    or _delivery_blocks_page(state, self.tab_id)
                                     or "safety_source" in (state.get("parallel") or {}))
             self.checkpoint_stamp = stamp
 
@@ -150,6 +158,11 @@ class WaveStop:
         return (self.local_stop or self.checkpoint_stop or (self.path / "STOP").is_file()
                 or self.external is not None
                 or next(self.path.glob("incident-*.json"), None) is not None)
+
+    def require_publishable(self):
+        self.require_current()
+        if (self.path / "STOP").exists() or (self.path / "CANCELLED").exists():
+            raise ValueError("本工单已收回，请由主 Agent 检查已保存的进度。")
 
     def set(self):
         # advance_lane then raises the original exception. The handler writes
@@ -225,6 +238,10 @@ def _validate_observation(row, handle, request):
         key = request["handle"].get("recheck_job_id")
         if key and (job["jobId"] != key or event["kind"] not in {"jd", "incomplete"}):
             raise ValueError("单岗复核工单只接受指定岗位的完整 JD 或未完成核查的证据。")
+        assigned = next((j for j in request["lane"].get("pending", []) if j.get("jobId") == job["jobId"]), {})
+        for field in ("recheck_detail_url", "archived_origin"):
+            if job.get(field) != assigned.get(field):
+                raise ValueError("分身回传的归档原岗或详情链接与已签工单不符。")
     if "reused_jobs" in event:
         extra = event["reused_jobs"]
         if (event.get("kind") != "review_reused" or not isinstance(extra, list)
@@ -234,6 +251,13 @@ def _validate_observation(row, handle, request):
             raise ValueError("重复名片的岗位编号或来源与工单不符。")
     if event.get("kind") == "jd":
         jd = event.get("jd") or {}
+        snapshot = request["lane"].get("archived_job_detail")
+        if snapshot is not None and (not request["handle"].get("recheck_job_id") or
+                any(jd.get(field) != value for field, value in snapshot.items() if field != "salary")
+                or jd.get("archived_origin") != job.get("archived_origin")
+                or jd.get("recheck_detail_url") != job.get("recheck_detail_url")
+                or jd.get("salary") != (snapshot.get("salary_decrypted") or snapshot.get("salary") or job.get("salary"))):
+            raise ValueError("归档岗位回传的完整 JD 与本轮新读取的详情不符。")
         if (jd.get("jobId") != job["jobId"] or jd.get("source_tab_id") != handle["tab_id"]
                 or jd.get("source_url") != job["source_url"] or jd.get("account_name") != request["account"]):
             raise ValueError("完整 JD 的来源、账号或岗位与工单不符。")
@@ -265,17 +289,27 @@ def _checkpoint(path):
     return reg, read_json(path.parents[4] / reg["checkpoint"], {})
 
 
-def _active(path, lease, agent_id):
+def _active(path, lease, agent_id, step):
     # Read only the authoritative checkpoint at the trusted relative location.
     _, state = _checkpoint(path)
     wave = state.get("subagent_wave") or {}
-    if (wave.get("id") != path.parents[1].name or state.get("round_id") != path.parents[2].name
-            or state.get("phase") in {"halted", "finished", "sending"} or state.get("inflight")
-            or state.get("target_met") or (path.parents[1] / "STOP").exists() or (path.parents[1] / "CANCELLED").exists()):
+    if (state.get("round_id") != path.parents[2].name or state.get("phase") in {"halted", "finished"}
+            or state.get("target_met") or (path.parents[1] / "CANCELLED").exists()):
         raise ValueError("工单已停止或不属于当前活动批次。")
-    handle = next((h for h in wave.get("tickets", []) if h.get("slot") == _slot(path)), None)
-    if (not handle or not secrets.compare_digest(handle["lease"].encode(), lease.encode())
-            or Path(handle["ticket"]).resolve() != path
+    slot = _slot(path)
+    handle = next((h for h in wave.get("tickets", []) if h.get("slot") == slot), None)
+    imported_receipt = None
+    if (not handle or wave.get("id") != path.parents[1].name or Path(handle["ticket"]).resolve() != path
+            or (path.parents[1] / "STOP").exists()):
+        # Pump may already have imported this exact result and renewed the slot before
+        # the child received stdout. Only an authenticated receipt can be replayed.
+        previous = (state.get("parallel") or {}).get("last_agent_tickets", {}).get(str(slot)) or {}
+        handle = previous.get("handle")
+        imported_receipt = previous.get("receipt")
+        if (step != "submit" or not handle or not imported_receipt or Path(handle["ticket"]).resolve() != path
+                or not agent_id or previous.get("agent_id") != agent_id):
+            raise ValueError("工单已停止或不属于当前活动批次。")
+    if (not secrets.compare_digest(handle["lease"].encode(), lease.encode())
             or (handle.get("agent_id") and agent_id != handle["agent_id"])):
         raise ValueError("分身未获本工单的有效租约。")
     _, request = _request(handle)
@@ -288,7 +322,7 @@ def _active(path, lease, agent_id):
         raise ValueError("当前账号或桥接会话已改变。")
     if state.get("profile_hash") != request["profile_hash"] or state.get("round_plan") != request["plan"]:
         raise ValueError("工单中的画像或本轮规则已失效。")
-    return handle, request, state
+    return handle, request, state, imported_receipt
 
 
 def _poll_mailbox(path, lease, step, agent_id):
@@ -364,7 +398,7 @@ def _poll_mailbox(path, lease, step, agent_id):
     platform_stop = marker.get("code") if marker.get("code") in GLOBAL_STOPS else None
     if phase == "halted" or "safety_source" in pool:
         return reply("wait", state.get("stop_reason") or platform_stop or "platform_stop")
-    if phase == "sending" or state.get("inflight"):
+    if _delivery_blocks_page(state, current.get("tab_id") if current else None):
         return reply("wait", "awaiting_receipt")
     if active_dir:
         if (active_dir / "STOP").exists():
@@ -442,8 +476,10 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
         raise ValueError("分身工单仅支持 read 和 submit。")
     path = _ticket_path(ticket)
     with exclusive(path.parent, step="review-" + step):
-        handle, request, state = _active(path, lease, agent_id)
+        handle, request, state, imported_receipt = _active(path, lease, agent_id, step)
         done = read_result(handle)
+        if imported_receipt and (not done or done["receipt"] != imported_receipt):
+            raise ValueError("已汇总工单的回执与断点不符。")
         if done:
             if done.get("agent_id") != agent_id:
                 raise ValueError("已有回传与当前分身身份不符。")
@@ -455,6 +491,9 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                 if _decision(retry, request, done["event"]["jd"]) != accepted:
                     raise ValueError("本工单已提交，重试的决策与已保存的版本不同。")
             return _completed(done)
+        if _delivery_blocks_page(state, handle["tab_id"]):
+            return {"status": "wait", "reason": "awaiting_receipt", "next": step,
+                    "wave": handle["wave"], "slot": handle["slot"]}
         progress = path.parent / "observation.json"
         record = read_json(progress)
         if record:
@@ -495,7 +534,7 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                 return _completed(result)
             record = _envelope(handle, agent_id, lane, event)
             _validate_observation(record, handle, request)
-            signal.require_current()
+            signal.require_publishable()
             write_json(progress, record)
         else:
             profile = None
@@ -511,12 +550,13 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
             return {**({"job_requirement": instruction["reason"]} if instruction else {}),
                     "status": "review", "slot": handle["slot"], "wave": handle["wave"], "job": event["jd"],
                     "jd_file": str(progress), "decision_file": str(path.parent / "decision.input.json"),
-                    "instructions": decision_prompt(profile), "review_criteria": request["plan"].get("review_criteria", ""),
+                    "instructions": decision_prompt(profile, verified_internship_source=verified_internship_pay_source(
+                        state, event["job"], event["jd"])), "review_criteria": request["plan"].get("review_criteria", ""),
                     "tiers": request["plan"]["cross_page_priority"]["tiers"],
                     "immediate_categories": request["plan"].get("immediate_categories", {})}
         result = dict(record, kind="complete", receipt=secrets.token_urlsafe(24))
         if event["kind"] == "jd":
             result["decision"] = _decision(decision, request, event["jd"])
-        signal.require_current()
+        signal.require_publishable()
         write_json(path.parent / "result.json", result)
         return _completed(result)

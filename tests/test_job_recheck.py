@@ -132,12 +132,169 @@ class NativeJobRecheck(unittest.TestCase):
     review = native.NativeSubagents.review
     join = native.NativeSubagents.join
 
+    def test_rules_rebuilt_sources_twice_then_named_old_job_returns_to_same_round(self):
+        from browser import Browser
+        import round_revision
+        from types import SimpleNamespace
+        self.start()
+        self.discover_all()
+        key = "high"
+        cp = Checkpoint(self.root)
+        row = cp.state["jd_reviews"][key]
+        source = row["review_source"]
+        old_tab = source["source_tab_id"]
+        link = "/job_detail/high.html"
+        source["job"]["href"] = link
+        row.update(status="rejected", reason="A superseded requirement.")
+        cp.state["cross_page"]["candidates"].pop(key)
+        cp.save()
+        self.bridge.pages[source["keyword"]].remove(key)
+        for revision in (0, 1):
+            path = self.root / "change.json"
+            write_json(path, {"round_id": self.state["round_id"], "base_revision": revision,
+                              "plan": {"review_criteria": f"Updated fixture requirement {revision}."}})
+            self.step("revise-round", "--revision-file", str(path))
+        self.assertNotIn(key, self.state.get("jd_reviews", {}))
+        self.assertEqual(0, self.step("status", "--archived-reviews", "--job-id", key)["archived_reviews"][key]["revision"])
+        wrong = dict(self.state, account_name="Other fixture user")
+        self.assertFalse(round_revision.archived_reviews(SimpleNamespace(s=wrong, root=self.root), key))
+        saved = dict(source["job"], job_title=source["job"]["title"], account_name=self.state["account_name"],
+                     ready=True, has_more=False, jd_section_found=True, jd_clipped=False, identity_basis="saved_link_id_title_company",
+                     jd_text=fixture.DUTIES + " " + fixture.PAY, full_text=fixture.DUTIES + " " + fixture.PAY)
+
+        def read_link(driver, job):
+            self.assertNotEqual(old_tab, driver.tab_id)
+            self.assertEqual(driver.tab_id, driver.saved_detail_owned_tab)
+            self.assertEqual(old_tab, job["archived_origin"]["tab_id"])
+            self.assertEqual(key, job["archived_origin"]["jobId"])
+            self.assertTrue(job["recheck_detail_url"].endswith(link))
+            return dict(saved, source_tab_id=driver.tab_id, source_url=driver.expected_url,
+                        detail_url=job["recheck_detail_url"])
+
+        waiting = self.step("recheck-job", "--job-id", key, "--reason", "Review the actual job under the amended criteria.")
+        self.assertEqual("awaiting_verified_source", waiting["status"])
+        self.step("resume")
+        self.step("confirm")
+        self.assertEqual("review_pending", self.step("resume")["status"])
+        with patch.object(Browser, "read_saved_detail", autospec=True, side_effect=read_link) as fresh:
+            wave = self.step("subagent-dispatch")
+            ticket, = wave["tickets"]
+            observation = self.worker(ticket, "read")
+            self.assertEqual(key, observation["job"]["jobId"])
+            self.assertEqual(1, fresh.call_count)
+            outcome = self.worker(ticket, "submit", decision=self.approval(key))
+            self.join(wave, [{"slot": ticket["slot"], "agent_id": f"fixture-child-{ticket['slot']}",
+                              "receipt": outcome["receipt"]}])
+        self.assertEqual("ready", self.state["cross_page"]["candidates"][key]["status"])
+        self.assertEqual("already_reviewed", self.step("recheck-job", "--job-id", key, "--reason",
+            "Review the actual job under the amended criteria.")["status"])
+        self.step("drain-approved")
+        self.assertEqual("deliver-reviewed --job-id high", self.step("resume")["next"])
+        # Exercise the normal coordinator send path with a synthetic BOSS message receipt.
+        def visit(driver, job, approved=None):
+            if approved is None:
+                return read_link(driver, job)
+            self.assertEqual(key, approved["jobId"])
+            self.assertEqual(driver.tab_id, driver.saved_detail_owned_tab)
+            return {"status": "success", "detail": "Fixture message delivered.", "evidence_kind": "delivery_notice",
+                    "evidence": "消息已发送"}
+        with patch.object(Browser, "_visit_saved_detail", autospec=True, side_effect=visit):
+            self.step("deliver-reviewed", "--job-id", key)
+        self.assertEqual("confirmed", self.state["cross_page"]["candidates"][key]["status"])
+        self.assertEqual(1, self.step("status")["round_confirmed"])
+        self.assertFalse(self.bridge.contacts)
+
+    approval = staticmethod(fixture.RoundWorkflow.approval)
+
+    def test_serial_legacy_archive_can_recheck_on_an_owned_list_with_no_old_card(self):
+        from browser import Browser
+        self.bridge.pages[""] = ["old", "extra"]
+        self.step("init", "--additional", "3")
+        self.step("confirm")
+        self.step("next-batch")
+        self.step("build-queue")
+        self.assertEqual("old", self.step("read")["job"]["jobId"])
+        saved = self.state["current_jd"]
+        path = self.root / "decision.json"
+        write_json(path, self.approval("old") | {"decision": "REJECT"})
+        self.step("write-decision", "--decision-file", str(path))
+        self.step("decide")
+        cp = Checkpoint(self.root)
+        row = cp.state["jd_reviews"]["old"]
+        row.pop("review_source", None)  # Earlier serial deployments recorded only the tab and URL.
+        card = next(job for job in cp.state["queue"] if job["jobId"] == "old")
+        card["href"] = "/job_detail/old.html"
+        cp.save()
+        self.bridge.pages[""].remove("old")
+        write_json(path, {"round_id": self.state["round_id"], "base_revision": 0,
+                          "plan": {"review_criteria": "The updated fixture requirement."}})
+        self.step("revise-round", "--revision-file", str(path))
+        self.assertIn("old", self.step("status", "--archived-reviews")["archived_reviews"])
+        self.step("recheck-job", "--job-id", "old", "--reason", "Updated evidence.")
+        self.step("resume")
+        self.step("confirm")
+        # A restored serial checkpoint may only have the user's own list; the limit is one reader.
+        cp = Checkpoint(self.root)
+        tid = cp.state["tab_id"]
+        self.bridge.owner.pop(tid)
+        self.bridge.attached.setdefault(cp.state["bridge_session"], set()).add(tid)
+        cp.state["borrowed_tab"] = tid
+        for binding in (cp.state["source_tabs"][str(tid)], cp.state["target_page"]):
+            binding["borrowed"] = True
+            binding.pop("created_in_round", None)
+        cp.save()
+        self.assertEqual("review_pending", self.step("resume")["status"])
+        self.assertIn(tid, self.bridge.tabs)
+        self.assertNotEqual(tid, self.state["tab_id"])
+        self.assertNotIn(tid, self.bridge.closed)
+        def fresh(driver, job):
+            self.assertEqual(driver.tab_id, driver.saved_detail_owned_tab)
+            return {**saved, "source_tab_id": driver.tab_id, "source_url": driver.expected_url,
+                    "detail_url": job["recheck_detail_url"]}
+        with patch.object(Browser, "read_saved_detail", autospec=True, side_effect=fresh):
+            job = self.step("read")["job"]
+            self.assertEqual("old", job["jobId"])
+            self.assertEqual("Updated evidence.", self.step("read")["job_requirement"])
+            write_json(path, self.approval("old"))
+            self.step("write-decision", "--decision-file", str(path))
+            self.step("decide")
+        self.assertEqual("approved", self.state["jd_reviews"]["old"]["status"])
+        self.assertFalse(self.bridge.contacts)
+
     def interrupt_retry(self, source):
         cp = Checkpoint(self.root)
         cp.state["cross_page"]["retry"] = source
         cp.state.update(phase="parallel_discovery", jd_batch_stage=None, queue=[], next_index=0,
                         current_index=0, current_jd=None, decision=None)
         cp.save()
+
+    def test_named_live_checkpoint_with_a_retired_missing_card_uses_its_original_link(self):
+        self.start()
+        self.discover_all()
+        key = "high"
+        cp = Checkpoint(self.root)
+        scope = cp.state["cross_page"]
+        candidate = scope["candidates"].pop(key)
+        source = cp.state["jd_reviews"][key]["review_source"]
+        source["job"]["href"] = "/job_detail/high.html"
+        scope["unread"][key] = dict(source, reason="Fixture card is no longer mounted.", retry_deferred="stale_job")
+        cp.state["jd_reviews"][key].update(status="incomplete", code="stale_job")
+        cp.save()
+        self.bridge.pages[source["keyword"]].remove(key)
+        self.assertEqual("review_pending", self.step("recheck-job", "--job-id", key, "--reason", "Verify the saved opening.")["status"])
+        job = self.state["cross_page"]["retry"]["job"]
+        self.assertEqual(source["source_tab_id"], job["archived_origin"]["tab_id"])
+        self.assertTrue(job["recheck_detail_url"].endswith(source["job"]["href"]))
+        from browser import Browser
+        fresh = {field: candidate["jd"][field] for field in ("jobId", "job_title", "company", "jd_text", "full_text",
+                        "account_name", "jd_section_found", "jd_clipped", "has_more", "ready")}
+        fresh.update(source_tab_id=job["source_tab_id"], source_url=job["source_url"], detail_url=job["recheck_detail_url"],
+                     identity_basis="saved_link_id_title_company")
+        with patch.object(Browser, "read_saved_detail", return_value=fresh):
+            wave = self.step("subagent-dispatch")
+            ticket, = wave["tickets"]
+            self.assertEqual(key, self.worker(ticket, "read")["job"]["jobId"])
+        self.assertFalse(self.bridge.contacts)
 
     def test_withdrawn_legacy_wave_keeps_a_completed_rejection_and_prior_receipt(self):
         self.start()

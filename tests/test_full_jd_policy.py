@@ -100,6 +100,50 @@ class FullJobDescriptionPolicy(unittest.TestCase):
             with self.subTest(priority=priority), self.assertRaises(ValueError):
                 validate_full_jd_decision(self.decision | {"priority": priority}, jd)
 
+    def test_only_a_declared_mandatory_conflict_with_two_verified_sources_can_veto(self):
+        role = dict(self.decision, reason="Duties align.", sub={
+            k: {"verdict": "PASS", "evidence": self.duties} for k in ("salary", "direction", "function")})
+        def evaluate(requirement, fact, proof, *, source="review_criteria", changes=None):
+            jd = self.detail | {"jd_text": self.duties + "\n" + requirement}
+            state = {"round_plan": {}, "job_requirements": {}}
+            profile = self.profile.copy()
+            if source == "review_criteria":
+                state["round_plan"]["review_criteria"] = fact
+            elif source == "role_summary":
+                profile["role_summary"] = fact
+            else:
+                state["job_requirements"][source] = {"reason": fact}
+            decision = role | ({"qualification_conflict": proof} if proof is not None else {})
+            if changes:
+                jd.update(changes)
+            return apply_review_policy(self.card, profile, jd, decision, state=state)[0]
+
+        hard, contrary = "须持有效操作证。", "我没有该操作证。"
+        proof = dict(mandatory=True, known_mismatch=True, jd_requirement=hard, applicant_fact=contrary)
+        for source in ("review_criteria", "role_summary", self.card["jobId"]):
+            with self.subTest(source=source):
+                out = evaluate(hard, contrary, proof, source=source)
+                self.assertEqual("REJECT", out["decision"])
+                self.assertIn("任职条件明确冲突", out["reason"])
+        for jd, personal, claim, source in (
+                (hard, contrary, None, "review_criteria"),
+                (hard, "", proof, "review_criteria"),
+                (hard, contrary, proof, "other-job"),
+                ("可参加岗位培训。", contrary, proof, "review_criteria"),
+                ("持有效操作证优先。", contrary, dict(proof, jd_requirement="持有效操作证"), "review_criteria"),
+                (hard, "我尚未确认持证情况。", dict(proof, applicant_fact="持证情况"), "review_criteria"),
+                (hard, contrary, dict(proof, mandatory=False), "review_criteria"),
+                (hard, contrary, dict(proof, known_mismatch=False), "review_criteria")):
+            with self.subTest(jd=jd, personal=personal, claim=claim, source=source):
+                self.assertEqual("APPROVE", evaluate(jd, personal, claim, source=source)["decision"])
+        hours = "Applicants must work night shifts."
+        fact = "I can only work mornings."
+        alternate = dict(mandatory=True, known_mismatch=True, jd_requirement=hours, applicant_fact=fact)
+        self.assertEqual("REJECT", evaluate(hours, fact, alternate)["decision"])
+        low_pay = evaluate(hard, "", proof, changes={"salary_decrypted": "1-2K/月"})
+        self.assertEqual("REJECT", low_pay["decision"])
+        self.assertIn("薪资门槛", low_pay["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

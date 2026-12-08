@@ -1,6 +1,7 @@
 """Read and submit a semantic review for one host-native child agent's leased page."""
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from storage import read_json
 from subagent_worker import mailbox, run_worker
 
 
-def main():
+def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -20,7 +21,13 @@ def main():
     parser.add_argument("--step", choices=("identity", "read", "submit", "next"), required=True)
     parser.add_argument("--wait-seconds", type=int, metavar="S", help="identity 或 next 的本地轮询上限（0–60 秒）。")
     parser.add_argument("--decision-file", help="本工单的 decision.input.json；也可用 - 从标准输入读取 JSON。")
-    args = parser.parse_args()
+    # Earlier versions issued 32-character URL-safe leases, including leading dashes.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, value in enumerate(argv[:-1]):
+        if value == "--lease" and re.fullmatch(r"-[A-Za-z0-9_-]{31}", argv[i + 1]):
+            argv[i:i + 2] = ["--lease=" + argv[i + 1]]
+            break
+    args = parser.parse_args(argv)
     try:
         decision = None
         if args.step == "submit":

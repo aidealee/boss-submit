@@ -10,7 +10,7 @@ from policy import (apply_review_policy, outdated_internship_rejection, salary_b
 
 def refresh_pay_review_cache(state, ledger):
     """Keep historical verdicts; expire only proven obsolete pay exclusions on the next sighting."""
-    if not state.get("session_id") or state.get("employment_review_version"):
+    if not state.get("session_id") or state.get("employment_review_version", 0) >= 2:
         return
     reviews = state.get("jd_reviews", {})
     keys = {key for key, row in reviews.items()
@@ -34,7 +34,7 @@ def refresh_pay_review_cache(state, ledger):
                     continue
             if outdated_internship_rejection(record):
                 prior["recheck_pay_on_sighting"] = True
-    state["employment_review_version"] = 1
+    state["employment_review_version"] = 2
 
 
 def upgrade_checkpoint(state, ledger, *, reconciled=False):
@@ -127,6 +127,10 @@ def card_match(card, rules):
         return None
     for rule in rules:
         checks = rule.get("equals_any", {})
+        if "degree" in checks or "experience" in checks:
+            # Legacy plans may mention eligibility. A card cannot establish the JD's
+            # actual mandatory requirement or a contradiction with applicant facts.
+            continue
         evidence = {field: facts[field] for field, values in checks.items()
                     if facts.get(field) in values and facts[field] == card.get(field)
                     and "…" not in facts[field] and "..." not in facts[field]}
@@ -169,7 +173,7 @@ def record(flow, key, job, status, reason, *, code="", priority=None, duties=Non
                page=page_number(state), batch=state["batch"]["batch_num"])
     if duties:
         row["duties_evidence"] = duties
-        if tiers.enabled(state):
+        if tiers.enabled(state) or str(job.get("source_tab_id")) in state.get("source_tabs", {}):
             row["review_source"] = tiers.review_source(state, job)
     state.setdefault("jd_reviews", {})[key] = row
     flow.log("jd_review", **row)
@@ -334,6 +338,9 @@ def read(flow, *, prepare_delivery=False):
             source = plan["candidates"][job["jobId"]] if delivery else plan.get("retry")
             if source:
                 flow.restore_candidate_source(source)
+        elif (job.get("recheck_detail_url") or (job.get("source_tab_id") != state.get("tab_id")
+                and str(job.get("source_tab_id")) in state.get("source_tabs", {}))):
+            flow.restore_candidate_source(job_review.serial_source(state, job))
         driver = flow.browser()
         rules = state.get("round_plan", {}).get("card_exclusions", [])
         if rules and not delivery and not job_review.current(state, job["jobId"]) and job["jobId"] not in state.get("jd_reviews", {}):
@@ -396,7 +403,7 @@ def archive_review(flow, job, jd, decision):
     validate_immediate_match(decision, jd, state.get("round_plan", {}).get("immediate_categories", {}))
     tiers.validate_decision(state, decision)
     instruction = job_review.current(state, job["jobId"])
-    effective, gate = apply_review_policy(job, job_review.effective_profile(flow.profile, instruction), jd, decision)
+    effective, gate = apply_review_policy(job, job_review.effective_profile(flow.profile, instruction), jd, decision, state=state)
     flow.audit(decision, gate)
     decision = effective
     reason = decision["reason"]

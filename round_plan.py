@@ -126,6 +126,15 @@ def _filter_list(items, reserved):
     return result
 
 
+def internship_pay_filter(value):
+    """Identify the verified source option the caller explicitly accepts for ambiguous job text."""
+    _fields(value, ("group", "value"), "internship_pay_filter")
+    group, option = (_text(value.get(k), k) for k in ("group", "value"))
+    if not re.fullmatch(r"(?:实习(?:生|岗位|岗)?|intern(?:ship)?s?)", option, re.I):
+        raise ValueError("internship_pay_filter 须明确指向招聘实习岗位的选项。")
+    return {"group": group, "value": option}
+
+
 def _discovery_policy(spec, tiers):
     result = {}
     if "switch_after_no_new_top" in spec:
@@ -187,7 +196,7 @@ def _delivery_policy(spec, tiers):
 
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
-    _fields(value, ("page_filters", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count"), "本轮计划")
+    _fields(value, ("page_filters", "internship_pay_filter", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count"), "本轮计划")
     result = {}
     native = "subagent_count" in value
     if native:
@@ -250,6 +259,12 @@ def validate_round_plan(value):
         local = json.loads(Path(__file__).with_name("plan.json").read_text(encoding="utf-8-sig"))
         reserved = {"query", "city", *(key.casefold() for key in local["urls"]["tracking_query_keys"])}
         result["page_filters"] = {page: _filter_list(items, reserved) for page, items in by_page.items()}
+    if "internship_pay_filter" in value:
+        condition = internship_pay_filter(value["internship_pay_filter"])
+        if not any(all(item[k] == v for k, v in condition.items()) for items in result.get("page_filters", {}).values()
+                   for item in items):
+            raise ValueError("internship_pay_filter 必须对应本轮页面实际要求核验的一项实习筛选。")
+        result["internship_pay_filter"] = condition
     if "cross_page_priority" in value or coordinated:
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",

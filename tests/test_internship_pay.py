@@ -8,7 +8,9 @@ from full_jd import refresh_pay_review_cache
 from ledger import Ledger
 from workflow import Workflow
 
-from policy import apply_review_policy, decision_override, normalize_profile, rule_screen, approval_reject_reason
+from policy import (_employment_type, _width, apply_review_policy, decision_override, normalize_profile,
+                    rule_screen, approval_reject_reason, verified_internship_pay_source)
+from round_plan import validate_round_plan
 
 
 CARD = {"jobId": "fixture-modeling", "title": "模型评估工程师", "company": "示例计算研究中心",
@@ -38,6 +40,64 @@ class InternshipScreening(unittest.TestCase):
             with self.subTest(heading=heading):
                 self.assertEqual("REVIEW", rule_screen(job, self.profile)["verdict"])
                 self.assertEqual("", decision_override(job, self.profile, body, {"decision": "APPROVE"}))
+
+    def test_named_fellowship_and_joint_recruitment_describe_this_opening(self):
+        title = "【晨露】青年人才计划"
+        cases = (
+            ("“晨露计划”是示例技术团队的实习⽣专项，选拔有志青年。", True),
+            ("本项目是一项带薪实习计划。", True),
+            ("团队介绍\n示例研究中心招聘工具开发、信号处理等方向全职员工和实习生。", True),
+            ("“晓露计划”是示例技术团队的实习生专项。", False),
+            ("往期招聘\n示例研究中心招聘工具开发等方向全职员工和实习生。", False),
+            ("合作团队招聘平台方向全职员工和实习生。", False),
+            ("负责协助其他团队招聘技术方向全职员工和实习生。", False),
+            ("往期项目\n“晨露计划”是示例技术团队的实习生专项。", False),
+            ("“晨露计划”是示例技术团队的实习生专项。\n只招全职员工。", False),
+            ("示例研究中心招聘工具开发等方向全职员工和实习生。\n岗位性质：兼职。", False))
+        for body, offered in cases:
+            with self.subTest(body=body):
+                job = detail(CARD, title=title, jd_text=body + "\n" + DUTIES)
+                self.assertEqual(offered, not approval_reject_reason(CARD, self.profile, job, {"decision": "APPROVE"}))
+
+    def test_round_or_single_job_must_accept_the_exact_verified_discovery_filter(self):
+        condition = {"group": "工作类别", "value": "实习"}
+        filters = {"recommend": [dict(condition, query_key="kind")]}
+        plan = validate_round_plan({"page_filters": filters, "internship_pay_filter": condition})
+        with self.assertRaises(ValueError):
+            validate_round_plan({"page_filters": filters, "internship_pay_filter": dict(condition, group="其他")})
+        with self.assertRaises(ValueError):
+            validate_round_plan({"page_filters": filters, "internship_pay_filter": dict(condition, value="不限")})
+        listing = "https://www.zhipin.com/web/geek/job-recommend"
+        card = dict(CARD, source_tab_id=7, source_url=listing)
+        jd = detail(card, jd_text=DUTIES, account_name="fixture")
+        binding = {"session": "test", "tab_id": 7, "url": listing, "keyword": "", "applied_filters": filters["recommend"]}
+        state = {"round_plan": plan, "bridge_session": "test", "account_name": "fixture", "source_tabs": {"7": binding}}
+        by_job = dict(state, round_plan={"page_filters": filters},
+                      job_requirements={card["jobId"]: {"profile": {"internship_pay_filter": condition}}})
+        self.assertEqual("unknown", _employment_type(_width(card["title"]), _width(jd["jd_text"])))
+        for allowed in (state, by_job):
+            self.assertTrue(verified_internship_pay_source(allowed, card, jd))
+        for mismatch in (dict(state, account_name="other"), dict(state, bridge_session="other"),
+                         dict(state, round_plan={"page_filters": filters}), dict(by_job, job_requirements={}),
+                         dict(state, source_tabs={"7": dict(binding, applied_filters=[])}),
+                         dict(state, source_tabs={"7": dict(binding, source_kind="search")})):
+            self.assertFalse(verified_internship_pay_source(mismatch, card, jd))
+        sub = {k: {"verdict": "PASS", "evidence": DUTIES} for k in ("direction", "function")}
+        for verdict, expected in (("PASS", "APPROVE"), ("REJECT", "REJECT"), ("UNKNOWN", "REJECT")):
+            proposed = {"decision": "APPROVE", "priority": 1,
+                        "sub": dict(sub, salary={"verdict": verdict, "evidence": CARD["salary"]})}
+            self.assertEqual(expected, apply_review_policy(card, self.profile, jd, proposed, state=state)[0]["decision"])
+        for body in ("岗位性质：兼职。", "本岗只招全职员工。", "仅接受兼职。", "本职位仅提供全职岗位。"):
+            self.assertTrue(approval_reject_reason(card, self.profile, dict(jd, jd_text=body + DUTIES),
+                                                  {"decision": "APPROVE"}, verified_internship_source=True))
+        # Reopening a saved detail URL proves the job ID, not membership of today's list.
+        origin = dict(binding, jobId=card["jobId"], title=card["title"], company=card["company"],
+                      account_name="fixture", page_type="recommend")
+        reopened = dict(card, recheck_detail_url="https://www.zhipin.com/job_detail/fixture.html")
+        for wrong in ({}, dict(origin, account_name="other"), dict(origin, jobId="other"),
+                      dict(origin, session="other"), dict(origin, applied_filters=[]), dict(origin, page_type="search")):
+            self.assertFalse(verified_internship_pay_source(state, dict(reopened, archived_origin=wrong), jd))
+        self.assertTrue(verified_internship_pay_source(state, dict(reopened, archived_origin=origin), jd))
 
     def test_options_for_this_role_and_prospective_attendance_across_the_whole_jd(self):
         for body in (
@@ -79,7 +139,7 @@ class InternshipScreening(unittest.TestCase):
     def test_old_review_cache_is_expired_only_with_attributable_rule_evidence(self):
         with TemporaryDirectory() as directory:
             ledger = Ledger(Path(directory))
-            state = {"session_id": "session", "round_id": "round", "jd_reviews": {}}
+            state = {"session_id": "session", "round_id": "round", "jd_reviews": {}, "employment_review_version": 1}
             for key in ("affected", "unknown_type", "contact_pending", "human", "later_human"):
                 job = detail(CARD, jobId=key, jd_text=DUTIES if key == "unknown_type" else DUTIES + BENEFIT)
                 reason = "非月薪（" + CARD["salary"] + "）"
@@ -91,6 +151,7 @@ class InternshipScreening(unittest.TestCase):
                 if key == "later_human":
                     ledger.record("session", job, "rejected", "REJECT", reason, round_id="round", decision_source="semantic")
             refresh_pay_review_cache(state, ledger)
+            self.assertEqual(2, state["employment_review_version"])
             self.assertEqual(["affected"], [key for key, row in state["jd_reviews"].items() if row.get("recheck_pay_on_sighting")])
             self.assertTrue(all(row["status"] == "rejected" for row in state["jd_reviews"].values()))
 

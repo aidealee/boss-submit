@@ -379,7 +379,7 @@ def operation_id(state, job_id):
 
 
 def review_source(state, job):
-    retry = state["cross_page"].get("retry")
+    retry = state.get("cross_page", {}).get("retry")
     if (not state.get("round_plan", {}).get("subagent_count") and retry and retry["job"]["jobId"] == job.get("jobId") and
             (retry["source_tab_id"], retry["source_url"]) == (job.get("source_tab_id"), job.get("source_url"))):
         return {**retry, "job": deepcopy(job)}

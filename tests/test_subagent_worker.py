@@ -10,6 +10,7 @@ from unittest.mock import patch
 from browser import Browser, BrowserError
 from parallel_coordinator import prepare_sources
 from scripts.serial_loop import parser
+from scripts import review_worker
 from storage import exclusive, read_json, write_json
 import subagent_worker
 from subagent_worker import create_ticket, mailbox, read_result, revoke, run_worker
@@ -62,6 +63,72 @@ class SubagentWorker(unittest.TestCase):
                 mailbox(a["ticket"], self.tickets[1]["lease"], "identity")
             with self.assertRaises(ValueError):
                 run_worker(a["ticket"], a["lease"], "read")
+
+    def test_stream_send_yields_only_its_page_and_accepts_other_worker_results(self):
+        a, b = self.tickets
+        self.flow.s["parallel"]["registered_agents"] = {str(t["slot"]): t["agent_id"] for t in self.tickets}
+        self.flow.s.update(phase="sending", jd_batch_stage="stream", inflight={"jobId": "example"},
+                           tab_id=a["tab_id"])
+        self.flow.save()
+        self.assertEqual("awaiting_receipt", mailbox(a["ticket"], a["lease"], "identity")["reason"])
+        wait = self.step(a)
+        self.assertEqual(("wait", "read"), (wait["status"], wait["next"]))
+        self.assertEqual("assigned", mailbox(b["ticket"], b["lease"], "identity")["status"])
+        verdict = review.RoundWorkflow.approval(self.step(b)["job"]["jobId"])
+        self.flow.s["jd_batch_stage"] = "delivery"
+        self.flow.save()
+        wait = self.step(b, "submit", decision=verdict)
+        self.assertEqual(("wait", "submit", "awaiting_receipt"), (wait["status"], wait["next"], wait["reason"]))
+        self.assertIsNone(read_result(b))
+        self.flow.s["jd_batch_stage"] = "stream"
+        self.flow.save()
+        receipt = self.step(b, "submit", decision=verdict)["receipt"]
+        self.flow.s["parallel"]["agents"] = {"2": b["agent_id"]}
+        self.flow.s["parallel"]["last_agent_tickets"] = {"2": dict(handle=b, agent_id=b["agent_id"], receipt=receipt)}
+        successor = create_ticket(self.flow, wave="fixture", slot=b["slot"], agent_id=b["agent_id"], renewal=True,
+                                  lane=self.flow.s["parallel"]["lanes"][b["keyword"]])
+        self.flow.s["subagent_wave"]["tickets"] = [a, successor]
+        self.flow.save()
+        with patch.object(Browser, "_request", side_effect=AssertionError("Receipt replay never opens a page")):
+            self.assertEqual(receipt, self.step(b, "submit", decision=verdict)["receipt"])
+            with self.assertRaisesRegex(ValueError, "已提交"):
+                self.step(b, "submit", decision=dict(verdict, reason="Different verdict"))
+            with self.assertRaises(ValueError):
+                self.step(b)
+            response = mailbox(b["ticket"], b["lease"], "next", agent_id=b["agent_id"])
+            self.assertEqual((successor["ticket"], successor["lease"]), (response["ticket"], response["lease"]))
+            self.assertTrue(revoke([successor], cancel=True))
+            with self.assertRaisesRegex(ValueError, "停止"):
+                self.step(b, "submit", decision=verdict)
+
+    def test_legacy_dash_lease_can_reach_cli_identity_using_both_argument_forms(self):
+        a = self.tickets[0]
+        self.assertRegex(a["lease"], r"^[0-9a-f]{48}$")
+        path = Path(a["ticket"])
+        legacy = "-" + "x" * 31
+        original = read_json(path)
+        original["handle"]["lease"] = legacy
+        write_json(path, original)
+        a.update(lease=legacy, assignment_sha256=subagent_worker._digest(original))
+        self.flow.s["parallel"]["registered_agents"] = {"1": a["agent_id"]}
+        self.flow.save()
+        for flags in (["--lease", legacy], ["--lease=" + legacy]):
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(0, review_worker.main(["--ticket", str(path), "--step", "identity", *flags]))
+                self.assertEqual("assigned", json.loads(out.getvalue())["data"]["status"])
+
+    def test_revocation_while_validating_a_decision_keeps_old_result_unpublished(self):
+        a = self.tickets[0]
+        verdict = review.RoundWorkflow.approval(self.step(a)["job"]["jobId"])
+        decide = subagent_worker._decision
+        def withdraw(*args):
+            accepted = decide(*args)
+            self.assertFalse(revoke(self.tickets, cancel=True))
+            return accepted
+        with patch.object(subagent_worker, "_decision", side_effect=withdraw):
+            with self.assertRaisesRegex(ValueError, "已收回"):
+                self.step(a, "submit", decision=verdict)
+        self.assertIsNone(read_result(a))
 
     def test_joined_receipt_unlocks_only_own_next_ticket_without_browser_or_shared_writes(self):
         a = self.seed_mailbox()

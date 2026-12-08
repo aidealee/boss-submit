@@ -9,9 +9,11 @@
 **分身审核与续领**。从安装目录用同一台电脑上的 Python 执行以下步骤。已登记模式中，先用 `identity` 等待登记，拿到自己的 ID 再读页。每次等待支持 0 至 60 秒。
 
 ```powershell
-py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽令牌>" --step identity --wait-seconds 15
-py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽令牌>" --agent-id "<返回的 ID>" --step read
+py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease="<本槽令牌>" --step identity --wait-seconds 15
+py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease="<本槽令牌>" --agent-id "<返回的 ID>" --step read
 ```
+
+主 Agent 随查随投时，其他页上的有效工单可继续读页、交卷和续领。若 `read` 或 `submit` 返回 `wait`，保留工单和已有判断，待主 Agent 核账后重试返回的步骤。须取得工单回执后才执行 `next`。若提交结果在返回途中丢失，同一分身可用相同判断取回本槽最近已汇总的原回执。
 
 返回 `review` 时读完 `job` 或 `jd_file`，按返回的规则判断，将决策 JSON 写入 `decision_file`，用同一组身份参数执行 `--step submit`。也可用 `--decision-file -` 从标准输入提交。若读页已经给出完成回执，直接进入续领。读到账号或平台异常并返回异常工单回执时，将原因报告给主 Agent，立即停止页面操作。单岗复核工单只审核指定岗位 ID。其他来源已经交回的审核仍按各自的工单、页签和岗位归档。分身回传的 `receipt` 只用于核实工单，投递计数由主 Agent 核对 BOSS 的消息回执。
 

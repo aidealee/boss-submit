@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import urljoin, parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from policy import search_city_code
@@ -451,12 +451,17 @@ class Browser:
         if name not in self.plan["operations"] or self.tab_id is None:
             raise BrowserError("bridge_error", "缺少专用标签页或本地指令")
         parameters = dict(arg or {})
+        # This flag is issued only inside the owned-tab transaction, never by an input card.
+        parameters.pop("savedDetailUrl", None)
+        active_detail = getattr(self, "_active_saved_url", None)
+        if active_detail:
+            parameters["savedDetailUrl"] = active_detail
         if name == "cards" and getattr(self, "card_screening", False):
             parameters["cardEvidence"] = True
         configuring = name in {"filter_state", "filter_choose"}
         if self.expected_url and not configuring:
             parameters["expectedUrl"] = self.expected_url
-        if self.page_filters and not configuring:
+        if self.page_filters and not configuring and not active_detail:
             parameters["boundFilters"] = self.page_filters
         if self.expected_user:
             parameters["expectedUser"] = self.expected_user
@@ -490,7 +495,10 @@ class Browser:
                 raise BrowserError("comm_limit",page["quota_notice"])
             if page.get("weak"):
                 raise BrowserError("risk_control","平台持续提示："+page["weak"])
-        observed = (self._observe("filter_state", arg) if name in {"filter_state", "filter_choose"}
+        if getattr(self, "_active_saved_url", None):
+            observed = self._observe("detail", arg)
+        else:
+            observed = (self._observe("filter_state", arg) if name in {"filter_state", "filter_choose"}
                     else self._observe("inspect", arg if name == "inspect" else {}))
         check_notice(observed)
         if name in {"inspect", "filter_state"}:
@@ -1084,17 +1092,35 @@ class Browser:
         source = self._page_key(source_url)
         if not source or type(source_tab_id) is not int or source_tab_id <= 0 or not self.expected_user:
             raise BrowserError("wrong_landing", "回访岗位缺少原列表、标签编号或已核实的账号")
-        if self.tab_id is not None and self.tab_id != source_tab_id:
-            previous = self._verified_page()
-            self._check_bound_account(previous.get("user"))
         tabs = self._navigation_tabs(all_boss=True)
+        visit_lookup = getattr(self, "saved_visit", None)
+        if self.tab_id is not None and self.tab_id != source_tab_id:
+            prior = visit_lookup(self.tab_id) if visit_lookup else None
+            prior_tab = next((tab for tab in tabs if tab.get("tabId") == self.tab_id), None)
+            if prior and prior_tab is None:
+                # The old page has disappeared. Its saved job/receipt remains in the
+                # checkpoint. The independent destination must still verify its own account.
+                self.tab_id = self.borrowed_tab = self.expected_url = None
+            elif prior and not self._page_key(prior_tab.get("url")):
+                self._verify_saved_visit(prior, self.tab_id)
+            else:
+                previous = self._verified_page()
+                self._check_bound_account(previous.get("user"))
         matches = [tab for tab in tabs if tab.get("tabId") == source_tab_id]
         if len(matches) != 1:
             raise BrowserError("stale_page", "岗位原标签页已关闭，无法核实原来源")
         self._check_challenge_urls(matches)
         live = self._page_key(matches[0].get("url"))
+        visit = visit_lookup(source_tab_id) if visit_lookup else None
         if not live:
-            raise BrowserError("wrong_landing", "岗位原标签已离开职位列表")
+            if not visit or visit["job"].get("source_url") != source or visit.get("account") != self.expected_user:
+                raise BrowserError("wrong_landing", "岗位原标签已离开职位列表")
+            if visit["pending_receipt"]:
+                raise BrowserError("stale_job", "归档岗位的发送回执尚待核对，保留此页现场。")
+            self._verify_saved_visit(visit, source_tab_id)
+            if self._command("navigate", {"tabId": source_tab_id, "url": source}).get("tabId") != source_tab_id:
+                raise BrowserError("stale_page", "归档岗位未回到登记的任务标签。")
+            return self._verify_returned_list(profile, keyword, source, page_filters, visit)
         can_restore = False
         if live != source and page_filters:
             try:
@@ -1120,6 +1146,9 @@ class Browser:
             info = self._command("navigate", {"tabId": source_tab_id, "url": source})
             if info.get("tabId") != source_tab_id:
                 raise BrowserError("stale_page", "回访原列表时标签编号发生变化")
+        return self._verify_returned_list(profile, keyword, source, page_filters, visit)
+
+    def _verify_returned_list(self, profile, keyword, source, page_filters, visit):
         self.expected_url = source
         if page_filters:
             page = self.restore_filters(profile, keyword, page_filters, source_url=source)
@@ -1128,7 +1157,30 @@ class Browser:
             self.check_profile(page, profile, search=keyword is not None)
         if self._page_key(page.get("target_url")) != source:
             raise BrowserError("wrong_landing", "原岗位的最终列表筛选条件未能复原")
+        if visit and not visit["pending_receipt"]:
+            self._check_bound_account(page.get("user"))
+            self.checkpoint_saved_visit(visit["job"], False)
         return dict(page, borrowed=self.borrowed_tab == self.tab_id)
+
+    def _verify_saved_visit(self, visit, tid):
+        job = visit["job"]
+        link = self.saved_detail_url(job)
+        if (not link or link != job.get("recheck_detail_url") or tid != job.get("source_tab_id")
+                or visit.get("account") != self.expected_user):
+            raise BrowserError("job_identity_unverified", "归档详情断点与来源不符。")
+        attached = self._command("attach_tab", {"tabId": tid})
+        if attached.get("tabId") != tid or attached.get("borrowed") is not False or attached.get("url") != link:
+            raise BrowserError("wrong_landing", "现场标签、所有权或详情网址与已登记岗位不符。")
+        self.tab_id, self.borrowed_tab, self.expected_url = tid, None, job["source_url"]
+        self._active_saved_url = link
+        try:
+            fresh = self._op("detail", job)
+        finally:
+            self._active_saved_url = None
+        self._check_bound_account(fresh.get("account_name"))
+        if (fresh.get("ready") is not True or fresh.get("jobId") != job["jobId"] or fresh.get("detail_url") != link
+                or fresh.get("identity_basis") != "saved_link_id_title_company"):
+            raise BrowserError("job_identity_unverified", "现场详情未能确认原岗位 ID、名称和公司，保留原页。")
 
     def open(self, profile, keyword=None, *, prefer_current=True, page_filters=None):
         urls = self.plan["urls"]
@@ -1361,7 +1413,8 @@ class Browser:
                     pending[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
                 elif key in seen:
                     prior = getattr(self, "card_exclusions", {}).get(key)
-                    if prior and (card.get("card_evidence", {}).get("company") != prior["company"]
+                    if prior and ("degree" in prior["evidence"] or "experience" in prior["evidence"]
+                                  or card.get("card_evidence", {}).get("company") != prior["company"]
                                   or any(display_name_key(card.get(k)) != display_name_key(prior[k]) for k in ("title", "company"))
                                   or any(card.get("card_evidence", {}).get(k) != v for k, v in prior["evidence"].items())):
                         changed[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
@@ -1451,8 +1504,114 @@ class Browser:
             detail = self._wait_detail(arg, expanded=True)
         return dict(detail, source_tab_id=self.tab_id)
 
+    @staticmethod
+    def saved_detail_url(job):
+        """Only a canonical job ID witnessed in the saved card's own link is reusable."""
+        href, key = job.get("href"), job.get("jobId")
+        if not isinstance(href, str) or not href or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            return ""
+        try:
+            url = urlsplit(urljoin("https://www.zhipin.com", href))
+        except ValueError:
+            return ""
+        if url.scheme != "https" or url.netloc != "www.zhipin.com" or url.path != f"/job_detail/{key}.html":
+            return ""
+        return urlunsplit((url.scheme, url.netloc, url.path, "", ""))
+
+    def read_saved_detail(self, job):
+        return self._visit_saved_detail(job)
+
+    def _visit_saved_detail(self, job, approved=None):
+        link = self.saved_detail_url(job)
+        if not link or link != job.get("recheck_detail_url"):
+            raise BrowserError("job_identity_unverified", "归档卡片的详情链接与岗位 ID 不符")
+        tid = self.tab_id
+        if (not tid or tid != getattr(self, "saved_detail_owned_tab", None) or self.borrowed_tab == tid
+                or getattr(self, "review_tab", None) is not None):
+            raise BrowserError("stale_job", "需要本轮可复用的自建标签才能复核归档详情")
+        if not self.expected_user or tid != job.get("source_tab_id") or not self.expected_url or (
+                self._page_key(self.expected_url) != self._page_key(job.get("source_url"))):
+            raise BrowserError("wrong_landing", "复核岗位未绑定本轮同账号、同来源的列表")
+        list_page = self._verified_page()
+        self._check_bound_account(list_page.get("user"))
+        selected = self._command("attach_tab", {"tabId":tid})
+        original = selected.get("url")
+        if selected.get("tabId") != tid or selected.get("borrowed") is not False or (
+                self._page_key(original) != self._page_key(self.expected_url)):
+            raise BrowserError("stale_job", "原标签的所有权或列表地址已经变化")
+        checkpoint = getattr(self, "checkpoint_saved_visit", None)
+        if checkpoint:
+            checkpoint(job, True)
+        trip = self._command("navigate", {"tabId":tid,"url":link})
+        if trip.get("tabId") != tid:
+            raise BrowserError("stale_page", "归档详情未在指定的本轮标签打开")
+        self._active_saved_url = link
+        result = None
+        keep = False
+        try:
+            # navigate acknowledges the tab before the new document's header mounts.
+            deadline = time.monotonic() + self.timing["page_ready_seconds"]
+            while True:
+                try:
+                    current_detail = self._wait_detail(job)
+                    break
+                except BrowserError as exc:
+                    if exc.code != "account_unverified" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(self.timing["panel_poll_seconds"])
+            if current_detail.get("has_more"):
+                self._op("expand", job)
+            if current_detail.get("has_more") or current_detail.get("jd_clipped"):
+                current_detail = self._wait_detail(job, expanded=True)
+            self._check_bound_account(current_detail.get("account_name"))
+            if (current_detail.get("jobId") != job["jobId"] or current_detail.get("detail_url") != link or
+                    current_detail.get("identity_basis") != "saved_link_id_title_company"):
+                raise BrowserError("job_identity_unverified", "归档岗位的链接、标题、雇主与详情身份未能对应")
+            if (current_detail.get("jd_section_found") is not True or current_detail.get("has_more") is not False
+                    or current_detail.get("jd_clipped") is not False or not current_detail.get("jd_text") or not current_detail.get("full_text")):
+                raise BrowserError("incomplete_jd", "归档岗位的职位描述未读全")
+            if approved is None:
+                result = dict(current_detail, source_tab_id=tid)
+            else:
+                result = self._deliver(job, approved)
+                keep = result.get("status") == "unknown"
+            return result
+        except BrowserError as exc:
+            keep = getattr(self, "attempted", False) or exc.code in {"account_unverified","account_mismatch","auth_fail","risk_control",
+                                                 "comm_limit","daily_limit","wrong_landing","bridge_error","stale_page"}
+            raise
+        finally:
+            self._active_saved_url = None
+            if not keep:
+                # A click may have landed on a challenge, another page, or a user-changed tab.
+                # Never navigate away from it, or discard a confirmed receipt on a cleanup failure.
+                try:
+                    current = self._command("attach_tab", {"tabId":tid})
+                    if (current.get("tabId") != tid or current.get("borrowed") is not False or
+                            self.saved_detail_url(dict(job, href=current.get("url"))) != link):
+                        raise BrowserError("stale_page", "详情页已变化，保留现场供重新核验")
+                    if self._command("navigate", {"tabId":tid, "url":original}).get("tabId") != tid:
+                        raise BrowserError("stale_page", "未返回原任务列表")
+                    if self.page_filters:
+                        keyword = parse_qs(urlsplit(original).query).get("query", [None])[0]
+                        restored = self.restore_filters({"user_name":self.expected_user}, keyword, self.page_filters,
+                                                        source_url=original)
+                        if self._page_key(restored["target_url"]) != self._page_key(job["source_url"]):
+                            raise BrowserError("wrong_landing", "恢复筛选后的列表与归档复核见证不同")
+                    else:
+                        self._check_bound_account(self._verified_page(require_cards=True, allow_empty=True).get("user"))
+                    if checkpoint:
+                        checkpoint(job, False)
+                except BrowserError as cleanup:
+                    if approved is not None and result is not None:
+                        result["source_restore_error"] = {"code":cleanup.code, "detail":str(cleanup)}
+                    else:
+                        raise
+
     def read_complete(self, job):
         """Re-locate this ID in its original list, open it and require an identified, fully expanded JD."""
+        if job.get("recheck_detail_url"):
+            return self.read_saved_detail(job)
         source = self._page_key(job.get("source_url"))
         if (not source or source != self._page_key(self.expected_url) or
                 job.get("source_tab_id") != self.tab_id):
@@ -1524,13 +1683,18 @@ class Browser:
     def deliver(self, job, jd):
         self.attempted = False
         try:
+            if job.get("recheck_detail_url"):
+                if jd.get("detail_url") != self.saved_detail_url(job) or jd.get("identity_basis") != "saved_link_id_title_company":
+                    raise BrowserError("job_identity_unverified", "发送前需要归档岗位当前独立详情的审批")
+                return self._visit_saved_detail(job, jd)
             return self._deliver(job, jd)
         except BrowserError as err:
             err.attempted = self.attempted
             raise
 
     def _deliver(self, job, jd):
-        self._verified_page(require_cards=True)
+        if not getattr(self, "_active_saved_url", None):
+            self._verified_page(require_cards=True)
         if not jd.get("jd_text") or str(job["jobId"]) != str(jd.get("jobId")):
             raise BrowserError("stale_job","投递决策与已读岗位详情不对应")
         if jd.get("source_url") and self.expected_url and self._page_key(jd["source_url"]) != self._page_key(self.expected_url):

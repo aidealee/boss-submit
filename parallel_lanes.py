@@ -467,6 +467,22 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     recommendation_pool = multiple_feeds and source_query(lane["keyword"], plan) is None
     scan_ahead = lane.pop("scan_ahead", False)
     try:
+        saved_detail = lane.pop("archived_job_detail", None)
+        if saved_detail is not None:
+            # A coordinator read the recorded public link under the current account/filter binding.
+            # The signed, single-job ticket carries that fresh JD; workers never navigate another tab.
+            if (len(queue) != 1 or forced != [queue[0]["jobId"]] or not queue[0].get("recheck_detail_url")
+                    or saved_detail.get("jobId") != queue[0]["jobId"]
+                    or saved_detail.get("detail_url") != queue[0]["recheck_detail_url"]
+                    or saved_detail.get("identity_basis") != "saved_link_id_title_company"
+                    or saved_detail.get("source_url") != driver.expected_url
+                    or saved_detail.get("source_tab_id") != driver.tab_id or saved_detail.get("account_name") != account):
+                raise BrowserError("job_identity_unverified", "单岗详情与本工单的岗位、账号或来源见证不符。")
+            job = queue.pop(0)
+            forced.clear()
+            current = {**job, **saved_detail, "surface_info": dict(job)}
+            current["salary"] = current.get("salary_decrypted") or current.get("salary") or job.get("salary")
+            return dict(kind="jd", job=job, jd=current, unidentified=[])
         if not queue or scan_ahead:
             previous = lane.get("batch", {})
             if scan_ahead:

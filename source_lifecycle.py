@@ -37,6 +37,10 @@ def _dependencies(s):
     # be recovered by their source binding/job or reconciled by operation ID.
     # Only a live operation or explicit user retention requires a physical tab.
     needed = set(s.get("retained_tab_ids", ()))
+    needed.update(v["job"]["source_tab_id"] for v in s.get("saved_detail_visits", {}).values())
+    retry = s.get("cross_page", {}).get("retry") or {}
+    if retry.get("job", {}).get("recheck_detail_url"):
+        needed.add(retry.get("source_tab_id"))
     needed.update(t["tab_id"] for t in (s.get("subagent_wave") or {}).get("tickets", ()))
     if s.get("inflight") or s.get("phase") in {"judgment", "decide", "sending"}:
         needed.add(s.get("tab_id"))
@@ -195,7 +199,8 @@ def cleanup(flow, *, retiring_tab=None, before_navigation=False, unclosed=None):
 def _preparations(s):
     pending = s.get("pending_page") or {}
     lanes = [*s.get("parallel", {}).get("lanes", {}).values(),
-             *s.get("parallel_bootstrap_deferred", {}).values(), pending.get("lane") or {}]
+             *s.get("parallel_bootstrap_deferred", {}).values(), pending.get("lane") or {},
+             s.get("archive_witness_preparation") or {}]
     openings = [s.get("opening_source_tab") or {}, *(lane.get("opening") or {} for lane in lanes)]
     partials = [pending.get("filter_page") or {}, *s.get("reopening_sources", {}).values(),
                 *(lane.get("pending_filter") or {} for lane in lanes)]

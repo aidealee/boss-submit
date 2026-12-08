@@ -63,6 +63,7 @@ def parser():
     p.add_argument("--direction-makeup", action="store_true", help="确认画像时明确启用达标后的同权方向补投。")
     p.add_argument("--outcome", choices=("success","failed","unknown"), help="人工核对的中断投递结果。")
     p.add_argument("--job-id", help="指定需复核发送、核账或恢复的原岗位 ID。")
+    p.add_argument("--archived-reviews", action="store_true", help="status 列出本轮规则修订前可追溯的审核，可用 --job-id 限定。")
     p.add_argument("--operation-id", help="同一岗位有多个待核对回执时，指定本次核对的操作号。")
     p.add_argument("--include-terminal", action="store_true", help="reset-failed 同时归档并清除终止类失败。")
     p.add_argument("--ack-risk", action="store_true", help="本人已处理页面提示，允许重新初始化。")

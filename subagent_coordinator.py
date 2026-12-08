@@ -226,6 +226,17 @@ def dispatch(flow):
             cursor["pending"] = [deepcopy(retry["job"])]
             cursor["force_full_ids"] = [retry["job"]["jobId"]]
             cursor.pop("scan_ahead", None)
+            if retry["job"].get("recheck_detail_url"):
+                try:
+                    flow.restore_candidate_source(retry)
+                    cursor["archived_job_detail"] = flow.browser().read_saved_detail(retry["job"])
+                except BrowserError as exc:
+                    if exc.code not in pages.LOCAL_STOPS and exc.code not in {"stale_job", "incomplete_jd", "job_identity_unverified"}:
+                        raise
+                    job_review.defer_retry(flow, exc.code, exc.detail)
+                    pages._schedule(flow)
+                    flow.save()
+                    return pages._result(flow)
         elif not parallel_lanes.prepare_reader_work(cursor, s, claimed):
             continue
         identities = {**pool.get("agents", {}), **pool.get("registered_agents", {})}

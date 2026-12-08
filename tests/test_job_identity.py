@@ -2,9 +2,10 @@
 import json
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from browser import Browser, BrowserError
 from browser import approved_detail_matches
@@ -17,6 +18,39 @@ APPROVED = dict(CARD, title="Agent ML 研发", company="示例 科技")
 
 
 class JobIdentity(unittest.TestCase):
+    def test_detail_intent_survives_process_exit_before_navigation_returns(self):
+        from scripts.serial_loop import parser
+        from workflow import Workflow
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = parser().parse_args(["--step", "resume"])
+            flow = Workflow(root, args)
+            src = dict(tab_id=5, created_in_round="round", url=URL, session="session", borrowed=False)
+            flow.s.update(round_id="round", bridge_session="session", account_name="Fixture User", source_tabs={"5": src})
+            browser = Browser(tab_id=5, expected_url=URL)
+            browser.expected_user = "Fixture User"
+            browser.saved_detail_owned_tab = 5
+            browser.checkpoint_saved_visit = flow.checkpoint_saved_visit
+            job = dict(CARD, source_tab_id=5, href="/job_detail/fictional-id.html")
+            job["recheck_detail_url"] = Browser.saved_detail_url(job)
+            def interrupted(name, args):
+                if name == "attach_tab":
+                    return {"tabId": 5, "borrowed": False, "url": URL}
+                self.assertEqual("navigate", name)
+                raise SystemExit("fixture interruption")
+            with patch.object(browser, "_verified_page", return_value={"user": browser.expected_user}), \
+                    patch.object(browser, "_command", side_effect=interrupted), self.assertRaises(SystemExit):
+                browser.read_saved_detail(job)
+            resumed = Workflow(root, args)
+            self.assertEqual(job["jobId"], resumed.saved_visit(5)["job"]["jobId"])
+            self.assertFalse(resumed.saved_visit(5)["pending_receipt"])
+            resumed.s["inflight"] = {"jobId": job["jobId"]}
+            self.assertTrue(resumed.saved_visit(5)["pending_receipt"])
+            for update in ({"retained_tab_ids": [5]}, {"account_name": "Other"}, {"bridge_session": "new"},
+                           {"round_id": "other"}, {"source_tabs": {"5": dict(src, url=URL + "?query=new")}}):
+                with self.subTest(update=update), patch.dict(resumed.s, update):
+                    self.assertIsNone(resumed.saved_visit(5))
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to execute the offline page instruction")
     def test_company_index_and_homepage_prove_identity_only_after_the_platform_gate(self):
         program = r"""
@@ -87,6 +121,165 @@ console.log(JSON.stringify([company, wrong, cards, captcha, home, unknown]));
                              ("experience", "Changed condition"), ("degree", "Changed condition")):
             with self.subTest(field=field, value=value):
                 self.assertFalse(approved_detail_matches(prior, dict(live, **{field: value})))
+
+    def test_archived_link_is_bound_to_the_original_card_id(self):
+        path = "/job_detail/fixture.html"
+        job = dict(jobId="fixture", href=path + "?tracking=discarded")
+        canonical = "https://www.zhipin.com" + path
+        self.assertEqual(Browser.saved_detail_url(job), canonical)
+        for url in ("//www.zhipin.com.invalid" + path, "http://www.zhipin.com" + path,
+                    canonical + "/../other", "/job_detail/other.html", "javascript:void(0)", None):
+            with self.subTest(url=url):
+                self.assertFalse(Browser.saved_detail_url(dict(job, href=url)))
+
+    def test_saved_detail_visit_never_navigates_a_borrowed_or_unowned_tab(self):
+        browser = Browser(tab_id=5)
+        path = "/job_detail/fixture.html"
+        job = dict(jobId="fixture", href=path, recheck_detail_url="https://www.zhipin.com"+path)
+        for marker, borrowed in ((None, None), (6, None), (5, 5)):
+            browser.saved_detail_owned_tab, browser.borrowed_tab = marker, borrowed
+            with self.subTest(marker=marker, borrowed=borrowed), patch.object(browser, "_command") as command:
+                with self.assertRaises(BrowserError) as caught:
+                    browser.read_saved_detail(job)
+                self.assertEqual(caught.exception.code, "stale_job")
+                command.assert_not_called()
+
+    def test_saved_detail_keeps_receipt_if_source_restore_fails(self):
+        browser = Browser(tab_id=5, expected_url=URL)
+        browser.expected_user = "Fixture User"
+        browser.saved_detail_owned_tab = 5
+        job = dict(jobId="fixture", href="/job_detail/fixture.html", source_url=URL, source_tab_id=5)
+        link = job["recheck_detail_url"] = Browser.saved_detail_url(job)
+        approved = dict(detail_url=link, identity_basis="saved_link_id_title_company")
+        receipt = dict(status="success", evidence_kind="delivery_notice")
+        ops = []
+        def command(name,args):
+            ops.append((name,args.get("url")))
+            if name == "attach_tab":
+                return dict(tabId=5, borrowed=False, url=URL if len(ops)==1 else link)
+            return dict(tabId=5)
+        platform = BrowserError("risk_control","fixture")
+        live = dict(approved, ready=True, account_name="Fixture User", jd_text="Duties", full_text="Duties",
+                    jobId="fixture", jd_section_found=True, has_more=False, jd_clipped=False)
+        with patch.object(browser,"_op") as action, patch.object(browser,"_command",side_effect=command), \
+                patch.object(browser,"_wait_detail",side_effect=[dict(live,has_more=True),live]), \
+                patch.object(browser,"_verified_page",side_effect=[{"user":"Fixture User"},platform]), \
+                patch.object(browser,"_deliver",return_value=receipt):
+            outcome = browser.deliver(job,approved)
+        action.assert_called_once_with("expand",job)
+        self.assertEqual(outcome["status"], "success")
+        self.assertEqual(outcome["source_restore_error"]["code"], "risk_control")
+        self.assertEqual(ops, [("attach_tab", None),("navigate",link),("attach_tab", None),("navigate",URL)])
+
+    def test_interrupted_owned_detail_trip_rechecks_identity_then_restores_bound_filters(self):
+        browser = Browser(tab_id=5, expected_url=URL)
+        browser.expected_user = "Fixture User"
+        job = dict(CARD, source_tab_id=5, href="/job_detail/fictional-id.html")
+        link = job["recheck_detail_url"] = Browser.saved_detail_url(job)
+        visit = dict(job=job, account=browser.expected_user, pending_receipt=False)
+        browser.saved_visit = lambda tid: visit if tid == 5 else None
+        browser.checkpoint_saved_visit = Mock()
+        visible = dict(tabId=5, url=link, borrowed=False)
+        live = dict(ready=True, account_name=browser.expected_user, detail_url=link, jobId=job["jobId"],
+                    identity_basis="saved_link_id_title_company")
+        filters = [{"group": "example group", "value": "example value"}]
+        with patch.object(browser, "_navigation_tabs", return_value=[visible]), \
+                patch.object(browser, "_command", return_value=visible) as cmd, \
+                patch.object(browser, "_op", return_value=live) as observe, \
+                patch.object(browser, "restore_filters", return_value={"target_url": URL, "user": browser.expected_user}) as restore:
+            for flag, value, code in (("pending_receipt", True, "stale_job"), ("borrowed", True, "wrong_landing"),
+                                       ("url", link + "?different=1", "wrong_landing"),
+                                       ("account_name", "other", "account_mismatch"), ("jobId", "other", "job_identity_unverified")):
+                obj = visit if flag in visit else visible if flag in visible else live
+                with self.subTest(flag=flag), patch.dict(obj, {flag: value}):
+                    with self.assertRaises(BrowserError) as caught:
+                        browser.return_to_source({}, None, URL, 5, filters)
+                    self.assertEqual(code, caught.exception.code)
+                    self.assertNotIn("navigate", [c.args[0] for c in cmd.call_args_list])
+                    browser.checkpoint_saved_visit.assert_not_called()
+                    cmd.reset_mock()
+            with patch.object(browser, "_op", side_effect=BrowserError("risk_control", "Fixture gate")):
+                with self.assertRaises(BrowserError) as caught:
+                    browser.return_to_source({}, None, URL, 5, filters)
+                self.assertEqual("risk_control", caught.exception.code)
+                self.assertNotIn("navigate", [c.args[0] for c in cmd.call_args_list])
+            cmd.reset_mock()
+            page = browser.return_to_source({}, None, URL, 5, filters)
+            self.assertEqual(URL, page["target_url"])
+            self.assertEqual(["attach_tab", "navigate"], [c.args[0] for c in cmd.call_args_list])
+            self.assertEqual({"tabId": 5, "url": URL}, cmd.call_args.args[1])
+            observe.assert_called_with("detail", job)
+            restore.assert_called_once_with({}, None, filters, source_url=URL)
+            browser.checkpoint_saved_visit.assert_called_once_with(job, False)
+
+    def test_receipt_page_is_verified_and_left_intact_when_switching_to_available_source(self):
+        browser = Browser(tab_id=5, expected_url=URL)
+        browser.expected_user = "Fixture User"
+        job = dict(CARD, source_tab_id=5, href="/job_detail/fictional-id.html")
+        link = job["recheck_detail_url"] = Browser.saved_detail_url(job)
+        visit = dict(job=job, account=browser.expected_user, pending_receipt=True)
+        browser.saved_visit = lambda tid: visit if tid == 5 else None
+        browser.checkpoint_saved_visit = Mock()
+        pages = {5: dict(tabId=5, url=link, borrowed=False), 6: dict(tabId=6, url=URL, borrowed=False)}
+        def attach(name, args):
+            self.assertEqual("attach_tab", name)
+            return pages[args["tabId"]]
+        live = dict(ready=True, account_name=browser.expected_user, detail_url=link, jobId=job["jobId"],
+                    identity_basis="saved_link_id_title_company")
+        with patch.object(browser, "_navigation_tabs", return_value=list(pages.values())), \
+                patch.object(browser, "_op", return_value=live), patch.object(browser, "_command", side_effect=attach), \
+                patch.object(browser, "_verified_page", return_value={"user": browser.expected_user, "target_url": URL}), \
+                patch.object(browser, "check_profile"):
+            browser.return_to_source({}, None, URL, 6)
+        self.assertEqual(6, browser.tab_id)
+        browser.checkpoint_saved_visit.assert_not_called()
+        browser.tab_id = 5
+        with patch.object(browser, "_navigation_tabs", return_value=[pages[6]]), \
+                patch.object(browser, "_command", side_effect=attach), \
+                patch.object(browser, "_verified_page", return_value={"user": browser.expected_user, "target_url": URL}), \
+                patch.object(browser, "check_profile"):
+            browser.return_to_source({}, None, URL, 6)
+        self.assertEqual(6, browser.tab_id)
+        browser.checkpoint_saved_visit.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js executes the shipped page operation offline")
+    def test_archived_detail_requires_current_account_id_employer_title_and_complete_body(self):
+        fixture = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs"), vm = require("node:vm");
+const plan = JSON.parse(fs.readFileSync("plan.json")), s = plan.selectors, script = fs.readFileSync("page-ops.js","utf8");
+function el(innerText="") {
+  return {innerText, children:new Map(), querySelectorAll(sel){return this.children.get(sel)||[]},
+          closest:()=>null, matches:()=>false, getClientRects:()=>[1], getAttribute:()=>null};
+}
+const document=el(); document.body=el(); const banner=el(), section=el(), employer=el(), desc=el("Perform work."),
+      heading=el("职位描述"), account=el("Fixture User"), start=el(plan.words.start[0]);
+const employerLink=el("Example"), title=el("Engineer");
+let clicks=0; start.click=()=>{clicks++};
+document.children.set(s.user.split(",")[0].trim(),[account]);
+document.children.set(".job-banner",[banner]); document.children.set(".sider-company",[employer]);
+document.children.set(".job-detail .job-detail-section",[section]);
+banner.children.set("h1",[title]); banner.children.set(".btn-startchat",[start]);
+employer.children.set(".company-info a",[employerLink]); section.children.set("h3",[heading]);
+section.children.set(".job-sec-text",[desc]);
+const savedDetailUrl="https://www.zhipin.com/job_detail/fixture.html";
+const location=new URL(savedDetailUrl), run=vm.runInNewContext(script,{location,URL,URLSearchParams,
+  getComputedStyle:node=>({visibility:"visible",overflowY:node.overflow||"visible"}),document});
+const job={savedDetailUrl,jobId:"fixture",title:"Engineer",company:"Example",expectedUser:"Fixture User",
+           source_url:"https://www.zhipin.com/web/geek/jobs"};
+const read=(op,patch={})=>run(plan,op,{...job,...patch},"chrome",false);
+assert.equal(read("detail").jd_text,desc.innerText);
+assert.equal(read("locate").error,"wrong_landing");
+assert.equal(read("detail",{jobId:"other"}).error,"wrong_landing");
+assert.equal(read("detail",{expectedUser:"Different"}).error,"account_mismatch");
+assert.equal(read("detail",{company:"Other"}).ready,false);
+assert.equal(read("detail",{title:"Manager"}).ready,false);
+assert.equal(read("begin",{expectedJD:"Prior duties"}).error,"stale_job");
+heading.innerText="公司介绍"; assert.equal(read("detail").ready,false);
+heading.innerText="职位描述";desc.overflow="hidden";desc.scrollHeight=25;desc.clientHeight=10;
+assert.equal(read("begin").error,"incomplete_jd"); assert.equal(clicks,0);
+desc.overflow="visible"; assert.equal(read("begin",{expectedJD:desc.innerText}).clicked,true); assert.equal(clicks,1);
+"""
+        subprocess.run(["node", "-e", fixture], cwd=ROOT, check=True, capture_output=True, encoding="utf-8")
 
     def test_legacy_approval_ignores_only_the_closely_identified_recruiter_badge(self):
         def snapshot(presence, duties="在线"):

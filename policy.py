@@ -318,22 +318,35 @@ _ROLE_FIELD = (r"(?:(?:岗位|职位|工作|用工|雇佣)(?:性质|类型|形�
 _ROLE_START = r"(?:^|[\n。；;，,！？!?【〔（(])\s*(?:[-•·*]|\d{1,2}[、.])?\s*"
 _INTERN = r"(?:(?:暑期|寒假|暑假|日常|全职|全日制|带薪|长期|短期|在校生)\s*)*实习"
 _INTERN_OPTION = _INTERN + r"(?:生|岗位|岗)?(?:\s*转(?:正|全职))?"
-_REGULAR_OPTION = r"(?:全职|正式(?:员工|岗)?)"
+_REGULAR_OPTION = r"(?:全职(?:员工|人员|岗位|岗)?|正式(?:员工|岗)?)"
 _OPTION_SEP = r"\s*(?:或(?:者)?|和|及|与|[/、&])\s*"
 _JOINT_OPTIONS = (rf"(?:{_REGULAR_OPTION}{_OPTION_SEP}{_INTERN_OPTION}|"
                   rf"{_INTERN_OPTION}{_OPTION_SEP}{_REGULAR_OPTION})(?:\s*(?:均可|皆可))?")
 _OFFER_FIELD = re.compile(_ROLE_FIELD + _JOINT_OPTIONS + r"(?=\s*(?:$|[\n。;,，、)】]))")
+_OWN_RECRUITMENT = re.compile(
+    r"(?:^|[\n。；;！？!?])\s*(?:我们|我司|本(?:公司|团队|部门)|"
+    r"(?!(?:其他|其它|另|曾|此前|过往|协助|负责|对接|合作|客户))"
+    r"[\w·]{1,24}(?:研究中心|研发中心|研究院|实验室|团队))"
+    r"(?:现正|正在|现)?(?:招聘|招募|诚聘)\s*(?:[^\n。；;，,！？!?]{1,160}?(?:方向|领域|岗位)(?:的)?)?"
+    + _JOINT_OPTIONS + r"(?=[\s,，。；;！!、]|$)")
+_PROGRAM_CONTRACT = re.compile(
+    r"(?:^|[\n。；;！？!?])\s*(?:[“「\"《](?P<name>[^”」\"》\n]{2,50})[”」\"》]|本(?:项目|计划|专项))"
+    r"\s*(?:是|为|系)\s*(?:[\w· ]{1,48}的)?(?:一项|一个)?(?:面向[\w]{1,12}的)?"
+    r"(?:带薪|暑期|日常)?实习(?:生)?(?:专项|项目|计划)(?=[\s,，。；;！!、]|$)")
 _TITLE_WITH_TAGS = re.compile(r"(?:(?:岗位名称|职位名称|招聘岗位|招聘职位)\s*:\s*)?"
                               r"(?P<title>[^():\n]+?)\s*(?P<tags>(?:\([^()\n]+\)\s*)+)")
 _DUTIES_HEADER = re.compile(r"^\s*[【\[(]?\s*(?:岗位职责|职位职责|工作职责|职责描述|工作内容|任职要求|岗位要求)")
 _PART_TIME_ROLE = re.compile(
-    _ROLE_FIELD + r"(?:远程|线下|线上|纯)?\s*兼职|"
-    + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招)\s*(?:远程)?兼职|"
-    r"(?:兼职(?:岗位|职位|岗)|(?:本|该|此)(?:岗位|职位|岗)\s*兼职)(?=[\s,，。:;；]|$))")
+    _ROLE_FIELD + r"(?:远程|线下|线上|纯)?\s*(?:兼职|part[- ]time\b)|"
+    + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招|仅限|仅接受)\s*(?:远程)?兼职|"
+    r"(?:兼职(?:岗位|职位|岗)|(?:本|该|此)(?:岗位|职位|岗)\s*兼职)(?=[\s,，。:;；]|$))", re.I)
 _REGULAR_ROLE = re.compile(
     r"(?:非|不是|不属于)实习(?:岗|职|生|$)|"
     r"(?:不招(?:收|聘)?|不接受|不考虑)实习(?:生|岗位|岗)?(?=[\s。,，；;、!！)]|$)|"
-    + _ROLE_FIELD + r"(?:非实习|正式(?:员工|岗)|全职(?!\s*实习))")
+    + _ROLE_FIELD + r"(?:非实习|正式(?:员工|岗)|全职(?!\s*实习)|full[- ]time\b(?!\s+intern))|"
+    + _ROLE_START + r"(?:(?:本(?:岗(?:位)?|职位|次)|我们|我司)\s*)?(?:(?:仅|只)(?:招(?:聘|收)?|限|接受|提供|考虑))"
+    r"\s*全职(?!\s*实习)|"
+    + _ROLE_START + r"全职(?:岗位|职位|岗)(?=[\s,，。:;；]|$)", re.I)
 _INTERN_POSITION = r"[\w-]{0,16}?实习(?:生|岗位|职位|岗)(?=[\s。，,；;:（(、！!]|$)"
 _INTERN_ROLE = re.compile(
     _ROLE_FIELD + _INTERN + r"(?!经验|经历)|"
@@ -369,6 +382,17 @@ _INCIDENTAL_INTERN = re.compile(
 _NEGATED_PART_TIME = re.compile(r"(?:不(?:招收|招|接受|考虑)|非|拒绝)\s*兼职")
 _PAST_ROLE = re.compile(r"曾经?|过往|以往|以前|此前|既往|上一[段份]")
 _HISTORY_HEADING = re.compile(r"[【\[]?(?:过往|以往|既往|个人|历史)?(?:实习|任职|工作)(?:经历|履历|经验)(?:要求)?[】\]:]?")
+_OTHER_OPENINGS = re.compile(r"(?:过往|往期|历史|以往|曾经|其他|其它|合作方|客户)(?:项目|岗位|职位|招聘|招募|计划)(?:介绍|情况|示例)?")
+
+
+def _current_offers(pattern, body):
+    for match in pattern.finditer(body):
+        previous = body[:match.start()].rstrip().splitlines()[-1:]
+        if previous:
+            header = previous[0].strip(" 【】[]:：")
+            if _HISTORY_HEADING.fullmatch(header) or _OTHER_OPENINGS.fullmatch(header):
+                continue
+        yield match
 
 
 def _current_internship_clause(body):
@@ -411,16 +435,27 @@ def _employment_type(title, body):
     heading = lines[0] if lines else ""
     internship_heading = _INTERN_HEADING.fullmatch(heading) and not _NON_ROLE_HEADING.search(heading)
     position = _position_contract(title, lines)
-    if ("兼职" in _NEGATED_PART_TIME.sub("", title) or _PART_TIME_ROLE.search(body)
+    if ("兼职" in _NEGATED_PART_TIME.sub("", title) or re.search(r"\bpart[- ]time\b", title, re.I) or _PART_TIME_ROLE.search(body)
             or (internship_heading and "兼职" in heading) or position == "part_time"):
         return "part_time"
     # A declaration offering both tracks is positive evidence. A separate
     # exclusion or regular-only declaration still takes precedence.
     other_terms, offered = _OFFER_FIELD.subn("", body)
-    if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(other_terms):
+    recruiting_both = any(_current_offers(_OWN_RECRUITMENT, other_terms))
+    regular_title = re.search(r"(?:^|[（(【/ -])全职(?:员工|岗位|岗)?(?:$|[）)】/ -])|^全职(?!经验|经历)|\bfull[- ]time\b", title, re.I)
+    internship_title = "实习" in _INCIDENTAL_INTERN.sub("", title) or re.search(r"\bintern(?:ship)?\b", title, re.I)
+    if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(other_terms) or regular_title and not internship_title:
         return "regular"
+    # A named program description must refer to this vacancy's program. Employer
+    # introductions can also list other fellowships and previous initiatives.
+    program = False
+    for match in _current_offers(_PROGRAM_CONTRACT, body):
+        name = _normal(re.sub(r"(?:计划|项目|专项)$", "", match["name"] or ""))
+        if not match["name"] or name and name in _normal(title):
+            program = True
+            break
     if ("实习" in _INCIDENTAL_INTERN.sub("", title) or _current_internship_clause(body) or internship_heading
-            or offered or position == "internship"):
+            or offered or recruiting_both or program or position == "internship"):
         return "internship"
     return "unknown"
 
@@ -439,10 +474,10 @@ def outdated_internship_rejection(record):
                                  _width(record["jd_text"])) == "internship")
 
 
-def _part_time(job, jd=""):
+def _part_time(job, jd="", *, verified_internship_source=False):
     title = _width(job.get("job_title") or job.get("title"))
     kind = _employment_type(title, _width(jd or job.get("jd_text")))
-    if kind == "internship":
+    if kind == "internship" or kind == "unknown" and verified_internship_source:
         return False
     return (kind == "part_time" or bool(_hit(_NEGATED_PART_TIME.sub("", title), rules()["part_time_words"]))
             or _short_pay(job.get("salary_decrypted") or job.get("salary")))
@@ -497,7 +532,41 @@ def complete_review_detail(job):
                 and job.get("jd_section_found") is True and job.get("jd_clipped") is False)
 
 
-def rule_screen(job, profile):
+def verified_internship_pay_source(state, job, jd):
+    """Check the authorized source at review time; a salary string or reviewer claim is not proof."""
+    from round_plan import source_query
+    plan = state.get("round_plan") or {}
+    override = (state.get("job_requirements", {}).get(job.get("jobId"), {}).get("profile") or {})
+    condition = override.get("internship_pay_filter", plan.get("internship_pay_filter"))
+    if not condition or not complete_review_detail(jd) or jd["jobId"] != job.get("jobId"):
+        return False
+    tab = jd.get("source_tab_id")
+    binding = state.get("source_tabs", {}).get(str(tab), {})
+    if (tab is None or tab != job.get("source_tab_id") or tab != binding.get("tab_id")
+            or not jd.get("source_url") or jd["source_url"] != job.get("source_url") or jd["source_url"] != binding.get("url")
+            or not state.get("bridge_session") or state["bridge_session"] != binding.get("session")
+            or not state.get("account_name") or state["account_name"] != jd.get("account_name")):
+        return False
+    page = binding.get("source_kind") or ("search" if source_query(binding.get("keyword"), plan) is not None else "recommend")
+    observed = binding.get("applied_filters", ())
+    if job.get("recheck_detail_url"):
+        # A direct recheck uses a live list as an account witness. Only the
+        # archived list on which this job was actually found can attest its filter.
+        from browser import display_name_key
+        origin = job.get("archived_origin") or {}
+        if (origin.get("jobId") != job["jobId"] or origin.get("account_name") != state["account_name"]
+                or type(origin.get("tab_id")) is not int or not origin.get("url") or origin.get("session") != state["bridge_session"]
+                or any(not origin.get(k) or display_name_key(origin[k]) != display_name_key(job.get(k))
+                       for k in ("title", "company"))):
+            return False
+        page, observed = origin.get("page_type"), origin.get("applied_filters", ())
+    def matches(item):
+        return item.get("group") == condition["group"] and item.get("value") == condition["value"]
+    return (any(matches(item) for item in plan.get("page_filters", {}).get(page, ()))
+            and any(matches(item) for item in observed))
+
+
+def rule_screen(job, profile, *, verified_internship_source=False):
     r = rules()
     title, company, salary, industry, city = (str(job.get(k) or "") for k in ("title","company","salary","industry","city"))
     target = work_city(profile)
@@ -512,7 +581,7 @@ def rule_screen(job, profile):
     salary = str(job.get("salary_decrypted") or salary)
     kind = _employment_type(_width(title), jd)
     internship = kind == "internship"
-    if _short_pay(salary) and not internship:
+    if _short_pay(salary) and not (internship or kind == "unknown" and verified_internship_source):
         return reject("非月薪", salary)
     pt_allowed = profile.get("part_time_policy", {}).get("allowed")
     if kind == "part_time" and pt_allowed is False:
@@ -559,7 +628,7 @@ def rule_screen(job, profile):
     return review("主要职责待判", "按完整 JD 的主要职责与画像判断方向")
 
 
-def approval_reject_reason(job, profile, jd, decision):
+def approval_reject_reason(job, profile, jd, decision, *, verified_internship_source=False):
     """Apply the pre-contact rules to the same job description the decision was based on."""
     body = jd.get("jd_text")
     if not str(body or "").strip():
@@ -568,19 +637,20 @@ def approval_reject_reason(job, profile, jd, decision):
     if not complete_review_detail(jd) or jd["jobId"] != job.get("jobId"):
         raise ValueError("发送前须重新核实本岗位的完整 JD。")
     details["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
-    result = rule_screen(details, profile)
+    result = rule_screen(details, profile, verified_internship_source=verified_internship_source)
     if result["verdict"] == "REJECT":
         return result["reason"]
     if result["rule"] == "地点未取证":
         quoted = ((decision.get("sub") or {}).get("location") or {}).get("evidence")
         if not _workplace_quote(details, profile, quoted):
             return "工作地点尚未取证，请核对本岗实际地址或完整 JD 中的驻场要求。"
-    return decision_override(details, profile, body, decision)
+    return decision_override(details, profile, body, decision, verified_internship_source=verified_internship_source)
 
 
-def decision_prompt(profile):
+def decision_prompt(profile, *, verified_internship_source=False):
     r = rules()
-    scheduling = {"search_keywords", "direction_groups", "session_name", "city_code", "daily_target", "salary_rule"}
+    scheduling = {"search_keywords", "direction_groups", "session_name", "city_code", "daily_target", "salary_rule",
+                  "internship_pay_filter"}
     fields = {k: v for k, v in profile.items() if not k.startswith("_") and k not in scheduling}
     mins = r["evidence"]["min_chars"]
     city = work_city(profile)
@@ -597,15 +667,19 @@ def decision_prompt(profile):
         "画像 " + json.dumps(fields, ensure_ascii=False),
         location_rule + " BOSS 求职意向名称中的城市、页面标题和推荐页城市只作界面上下文。工作地证据取自岗位自身。",
         "职能与方向：按本轮提示或已保存的 review_criteria 及生效画像，对照岗位主要职责中的工作对象、具体任务和产出。结合上下文理解不同语言、缩写、同义表达或不同标题下的同类工作，引用 JD 原文并说明对应关系。若仅提及某个术语，核实它是否属于本岗实际职责。",
+        "先单独按岗位本身给出 decision、sub、priority 和本轮档位。申请人任职条件默认可投，适用于所有资格。JD 没明说必须满足、条件含糊或可替代、本人材料缺证或未提及，均直接沿用上述岗位审批。不得把资格存疑写成职能或方向不符、UNKNOWN、拒投或待核。",
+        "仅在完整 JD 的硬要求与本轮已知本人事实确定矛盾，且所有可选条件都不满足时，另附 qualification_conflict 对象：mandatory=true，known_mismatch=true，jd_requirement 引用完整硬要求，applicant_fact 引用本人明确不符合的原话。核实本人事实时使用本轮 review_criteria、本人画像的经历简介或本岗位最新补充；遇到事实矛盾以最新要求为准。仍填写不考虑该项资格时的岗位决策和正整数优先级，以便资格证据不成立时继续。不要替用户推断学历、资历、能力或可用时间。",
         "搜索词仅用于发现来源。分档取决于本轮条件和已核实的岗位事实。即使搜索词和岗位字面不同，或搜某公司返回其他雇主，也要独立审核。涉及企业条件时在决策中填写 employer，复制本岗位 company 的显示原文；搜索词、客户、合作方和项目名称均不能证明雇主身份。",
-        "薪资：按本轮 review_criteria 指定的单位、门槛、地区例外和排序口径，引用完整详情中的薪资栏原值或正文。只按本轮约定换算。沿用画像月薪条件时：" + r["salary_instruction"] + " 已设金额要求而面议或缺少必要数字时标 UNKNOWN。min_salary_k=0 表示未设画像月薪下限。",
+        "薪资：按本轮 review_criteria 指定的单位、门槛、地区例外和排序口径，引用完整详情中的薪资栏原值或正文。跨单位换算、同招多种用工性质时挂牌范围是否适用，均按本轮约定。沿用画像月薪条件时：" + r["salary_instruction"] + " 已设金额要求而面议或缺少必要数字时标 UNKNOWN。min_salary_k=0 表示未设画像月薪下限。",
+        *(["本岗确实来自用户明确认可且已核验的实习筛选来源。若完整 JD 未说明用工性质，如实保留“正文未明示”，按当轮薪资条件审核。明确仅全职、兼职或不招实习的，按岗位自身声明处理。"]
+          if verified_internship_source else []),
         "画像排除猎头时，拒绝代招和外包。本人排除特定规模的企业时，按本轮要求及已核实的招聘企业信息判断；规模界限不明确时保留待核。画像排除保险业务时检查岗位标题、公司与行业标签，命中以下行业词则拒绝：" + "、".join(r["insurance"]) + "。福利中的五险与保险业务须区分。",
         "画像排除匿名代招时，核实以某、知名等模糊称呼替代真实名称的雇主。核实招募性质：以下词可能指合作招募，也可能只是普通岗位的协作职责。仅在实际招募条件与本人要求冲突时排除，并引用证据：" + "、".join(r["cooperation"]) + "。公司/标题额外排除词一并核查，理由写明命中项。",
         "核对完整 JD 中属于本岗位的用工证据，包括本岗名称及所列聘用方式、允许实习转正的选项、对入岗后每周实习出勤的要求、实习补贴。日薪实习按本轮薪资口径审核。单有日薪、过往实习或带教不足以认定本岗实习。兼职按本轮条件和画像 part_time_policy 核查。要求专门方向时，在 part_time_evidence.direction 填对应的 core_prefer 原值，在 core 引用本岗实际职责，并在 reason 解释跨语言或同义的职责关系。要求成立年限、规模或企业背景时，引用实际雇主的页面证据。方向泛词、客户、任职经历和公司愿景不能代替证明。",
-        "本轮生效的条件需要原文证据，去空白规范化后的最短长度 " + json.dumps(
+        "岗位地点、职能、薪资和方向的生效分项需要原文证据，去空白规范化后的最短长度 " + json.dumps(
             {k:v for k,v in mins.items() if k != "location" or city}, ensure_ascii=False
         ) + "。引用整段中连续的一句或片段。生效条件缺证据时填 UNKNOWN、evidence 为空，reason 写清缺项。拒绝也要引用判负项。",
-        "本轮生效条件均为 PASS 且各附原文证据，才给出 APPROVE。生效条件判负则 REJECT。详情不完整时重新读取或登记未完成核查；读完仍无从判断则 REJECT 并解释缺项。",
+        "上述四个岗位分项均按本轮口径通过时给出 APPROVE。生效分项判负或证据仍不足时按对应规则给出 REJECT 并注明原因。详情不完整时重新读取或登记未完成核查。",
         '输出一份 JSON，包括 decision（APPROVE/REJECT）、reason、confidence（high/medium/low）、jobId，以及 prompt_version="' + r["prompt_version"] + '"。',
         "sub 结构 " + json.dumps(schema, ensure_ascii=False),
     ])
@@ -630,6 +704,8 @@ def validate_full_jd_decision(decision, jd):
     name = str(decision.get("decision", "")).upper()
     if name not in ("APPROVE", "REJECT"):
         raise ValueError("完整 JD 核查的最终决定须为 APPROVE 或 REJECT。")
+    if name == "REJECT" and "qualification_conflict" in decision:
+        raise ValueError("请用原 JD 重填岗位本身判定。岗位本身符合时给出 APPROVE 和档序，再单列任职条件冲突；岗位本身即不符合时只说明相应岗位条件。")
     if name == "APPROVE":
         priority = decision.get("priority")
         if type(priority) is not int or priority < 1:
@@ -749,13 +825,64 @@ def validate_decision(decision, jd_text, mode=None, *, profile=None, job=None):
             "prompt_version": data.get("prompt_version", "")}
 
 
-def apply_review_policy(job, profile, jd, decision):
+_SOFT_QUALIFICATION = re.compile(r"优先(?:考虑|录用|录取|者|$)|加分(?:项|条件|$)|不(?:作|做|是)硬性要求|非必[须需]|"
+                                 r"不强(?:求|制)|不限|preferred|nice-?to-?have|notrequired|optional$", re.I)
+_UNKNOWN_APPLICANT = re.compile(r"未(?:能)?(?:确认|核实|证明|说明|提及|提供|披露)|(?:无法|尚待|不能)(?:确认|核实|证明)|"
+                                r"不(?:确定|明确|清楚|详)|unknown|unclear|not(?:stated|confirmed|verified|documented)", re.I)
+
+
+def _qualification_quote(quote, source, ambiguity):
+    if not isinstance(source, str):
+        return False
+    # Check the surrounding statement as well, so quoting just the noun out of
+    # a preference or out of "not confirmed" cannot turn it into a hard fact.
+    boundaries = ".,;:!?「」\""
+    needle = _normal(quote.replace("\n", ";")).strip(boundaries)
+    content = _normal(source.replace("\n", ";"))
+    if not needle:
+        return False
+    for hit in re.finditer(re.escape(needle), content):
+        start, end = hit.span()
+        if (start and content[start - 1] not in boundaries) or (end < len(content) and content[end] not in boundaries):
+            continue
+        left = re.split(r"[.,;!?]", content[:start])[-1]
+        right = re.split(r"[.,;!?]", content[end:], maxsplit=1)[0]
+        if not ambiguity.search(left + hit.group() + right):
+            return True
+    return False
+
+
+def _qualification_conflict(profile, jd, proposal, state):
+    """The semantic reviewer assesses incompatibility. Both quotations must come from bound evidence."""
+    if (not isinstance(proposal, dict) or proposal.get("mandatory") is not True
+            or proposal.get("known_mismatch") is not True):
+        return ""
+    requirement = proposal.get("jd_requirement")
+    fact = proposal.get("applicant_fact")
+    if not all(isinstance(q, str) and q.strip() for q in (requirement, fact)):
+        return ""
+    if not _qualification_quote(requirement, jd.get("jd_text"), _SOFT_QUALIFICATION):
+        return ""
+    applicant_sources = (profile.get("role_summary"), profile.get("experience"), profile.get("domain_description"),
+                         (state.get("round_plan") or {}).get("review_criteria"),
+                         (state.get("job_requirements", {}).get(jd.get("jobId")) or {}).get("reason"))
+    if not any(_qualification_quote(fact, s, _UNKNOWN_APPLICANT) for s in applicant_sources):
+        return ""
+    return f"任职条件明确冲突。JD 要求「{requirement}」，本人已知情况「{fact}」。"
+
+
+def apply_review_policy(job, profile, jd, decision, *, state=None):
     """Evaluate a proposal identically when staging and before sending; keep the original for audit."""
     gate = validate_decision(decision, jd["jd_text"], profile=profile, job=jd)
     effective = dict(decision)
     if decision["decision"] == "APPROVE":
         reason = ("取证门排除：" + "；".join(gate["errors"] or gate["warnings"])
-                  if gate["forced_decision"] == "REJECT" else approval_reject_reason(job, profile, jd, decision))
+                  if gate["forced_decision"] == "REJECT" else approval_reject_reason(
+                      job, profile, jd, decision, verified_internship_source=verified_internship_pay_source(state or {}, job, jd)))
+        if not reason and "qualification_conflict" in decision:
+            reason = _qualification_conflict(profile, jd, decision["qualification_conflict"], state or {})
+            if not reason:
+                gate["warnings"].append("申请人任职条件没有可证实的硬性冲突，沿用岗位本身的审批。")
         if reason:
             effective.update(decision="REJECT", reason=reason, automatic=True)
     return effective, gate
@@ -838,13 +965,13 @@ def _known_background(company, text):
     return bool(re.search(r"(?:国有|国营)企业|国企|(?:Pre[- ]?)?[A-H](?:\+|[12])?轮|天使轮|战略融资|已获(?:得)?融资", text, re.I))
 
 
-def decision_override(job, profile, jd_text, decision):
+def decision_override(job, profile, jd_text, decision, *, verified_internship_source=False):
     """Keep the local part-time evidence rule when the employment type emerges in the JD."""
     if str(decision.get("decision", "")).upper() != "APPROVE":
         return ""
     title, company = (str(job.get(k) or "") for k in ("title", "company"))
     body = _width(jd_text)
-    if _part_time(job, body):
+    if _part_time(job, body, verified_internship_source=verified_internship_source):
         pt = profile.get("part_time_policy", {})
         if not pt.get("allowed", True):
             return "画像排除兼职岗位。"

@@ -45,7 +45,16 @@
   if (weak) return {weak, url};
   const identityOnly = op === "inspect" && job.identityOnly === true;
   const cleanPath = path.replace(/\/$/, "");
-  if (!plan.urls.paths.includes(cleanPath) && !(identityOnly && ["", "/gongsi"].includes(cleanPath)))
+  const savedDetail = Boolean(job.savedDetailUrl);
+  if (savedDetail) {
+    const detailOps = ["detail","expand","inspect_delivery","dismiss","begin","send","stay"];
+    const saved = new URL(job.savedDetailUrl);
+    if (!detailOps.includes(op) || !job.expectedUser || !job.jobId ||
+        saved.origin !== location.origin || saved.pathname !== "/job_detail/"+job.jobId+".html" ||
+        path !== saved.pathname || !job.source_url || !plan.urls.paths.includes(new URL(job.source_url).pathname))
+      return failure("wrong_landing","独立详情链接、岗位 ID 或当前页与已保存证据不符");
+  }
+  if (!savedDetail && !plan.urls.paths.includes(cleanPath) && !(identityOnly && ["", "/gongsi"].includes(cleanPath)))
     return failure("wrong_landing","当前专用标签页已离开职位列表："+path);
   const pageKey = (value, normalizeAliases = true) => {
     const address = new URL(value);
@@ -63,8 +72,8 @@
     return address.href;
   };
   const source = pageKey(url);
-  if ((job.expectedUrl && pageKey(job.expectedUrl)!==source) ||
-      (job.source_url && pageKey(job.source_url)!==source)) {
+  if (!savedDetail && ((job.expectedUrl && pageKey(job.expectedUrl)!==source) ||
+      (job.source_url && pageKey(job.source_url)!==source))) {
     return failure("wrong_landing", "当前标签页的职位入口、关键词、城市或筛选条件已更改，已停止本步");
   }
   const queries = new URL(url).searchParams.getAll("query");
@@ -215,6 +224,11 @@
     }
   }
   const account = names.size === 1 ? [...names][0] : "";
+  if (savedDetail) {
+    if (!account || account !== job.expectedUser)
+      return failure(account ? "account_mismatch" : "account_unverified", "独立详情页无法与已核实的列表账号对应");
+    return standaloneDetail();
+  }
   const city = text(first(s.city));
   if (job.expectedUser && account && account!==job.expectedUser) {
     return failure("account_mismatch","当前 Chrome 登录账号与读取岗位时的账号不一致");
@@ -614,34 +628,6 @@
   const identityUnverified = !identityBasis &&
     (duplicateTitle || identities.length > 1 || compatible.length !== identities.length);
   const verified = Boolean(identityBasis);
-  const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
-  const confirmedProof = word(notice,w.delivery_proof);
-  const proof = confirmedProof || word(notice,w.proof);
-  const sentFailure = word(notice,w.failure);
-  const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
-  const draft = dialogs.find(d=>word(text(d),w.draft) && !word(text(d),w.proof));
-  const sendEl = draft && dialogButton(draft,w.send);
-  const unavailable = word(notice,w.terminal_notice) || word(notice + "\n" + text(panel), w.unavailable);
-  const reply = {verified:Boolean(verified), identity_unverified:identityUnverified,
-    button:text(button),proof:proof||"", delivery_notice:confirmedProof||"", stay:!!stayEl,
-    draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
-    remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
-      notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
-  if (op==="inspect_delivery") return reply;
-  if (op==="dismiss") {
-    // Only dismiss identified, benign acknowledgement layers. Never dismiss quotas/verification.
-    const el = dialogs.map(d=>{
-      if (word(text(d),w.proof)) return dialogButton(d,w.stay) || dialogButton(d,w.dismiss);
-      if (word(text(d),w.draft)) return null;
-      return dialogButton(d,w.dismiss.filter(t=>t!=="好"));
-    }).find(Boolean);
-    if (el) el.click();
-    return {clicked:Boolean(el), dialog:dialogs.length};
-  }
-  if (!verified) {
-    if (op === "detail") reply.jd_section_found = Boolean(jd);
-    return Object.assign(reply,{ready:false});
-  }
   const expandControl = () => all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
   const clippedDescription = () => (descriptionNodes.length ? descriptionNodes : [panel]).some(el=>{
     for (let node = el; node; node = node.parentElement) {
@@ -651,11 +637,6 @@
     }
     return false;
   });
-  if (op==="expand") {
-    const more = expandControl();
-    if (more) more.click();
-    return {expanded:!!more};
-  }
   const verifiedFields = () => {
     const rawSalary = text(first(s.panel_salary,panel)) || target.info.salary;
     const tags = values(s.panel_tags,panel);
@@ -665,45 +646,125 @@
       salary:rawSalary, salary_decrypted:decode(rawSalary), city:text(first(s.panel_city,panel)) || target.info.city,
       location:target.info.location, industry:target.info.industry, stage:target.info.stage, scale:target.info.scale};
   };
-  if (op==="detail") {
-    const details = verifiedFields();
-    return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),source_url:source,job_title:panelTitle,jd_text:jd,jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),account_name:account,
-      jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),
-      ...details,
-      boss_name:bossName || "",
-      boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""};
+  return operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
+    verifiedFields,ambiguousButton:duplicateTitle || outsideIds.size,availabilityText:text(panel),
+    metadata:{jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),boss_name:bossName || "",
+      boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""}});
+
+  function standaloneDetail() {
+    // The header, hiring company and description are distinct regions. Related vacancies,
+    // the employer introduction and sticky duplicate controls cannot attest this position.
+    const unique = (selector, scope=document) => {
+      const nodes = all(selector,scope).filter(visible);
+      return nodes.length === 1 ? nodes[0] : null;
+    };
+    const banner = unique(".job-banner"), employer = unique(".sider-company");
+    const title = banner && text(unique("h1",banner));
+    const companyNames = employer && [...new Set(all(".company-info a",employer).filter(visible).map(text).filter(Boolean))];
+    const company = companyNames?.length === 1 ? companyNames[0] : "";
+    const section = all(".job-detail .job-detail-section").filter(el=>visible(el) &&
+      w.jd_headings.includes(text(first("h3",el)).replace(/[：:]$/,"")));
+    const panel = section.length === 1 ? section[0] : null;
+    const desc = panel && unique(".job-sec-text",panel);
+    const jd = text(desc);
+    const verified = Boolean(title && company && job.company && displayNameKey(title)===displayNameKey(job.title)
+      && displayNameKey(company)===displayNameKey(job.company) && jd);
+    const button = banner && unique(".btn-startchat",banner);
+    const value = (selector,scope) => scope ? text(first(selector,scope)) : "";
+    const fact = key => employer ? text(first(".icon-"+key,employer)?.parentElement) : "";
+    const rawSalary = value(".salary",banner);
+    const fields = {job_title:title,company,salary:rawSalary,salary_decrypted:decode(rawSalary),
+      city:value(".text-city",banner),location:value(".location-address",document),experience:value(".text-experiece",banner),
+      degree:value(".text-degree",banner),stage:fact("stage"),scale:fact("scale"),industry:fact("industry")};
+    const expandControl = () => panel && all(s.expand,panel).find(el=>visible(el) && exact(el,w.expand));
+    const clippedDescription = () => {
+      if (!desc) return true;
+      for (let el=desc;el;el=el.parentElement) {
+        if (/hidden|clip/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight+1) return true;
+        if (el===panel) break;
+      }
+      return false;
+    };
+    return operateDetail({button,verified,identityBasis:verified?"saved_link_id_title_company":"",
+      identityUnverified:!verified,jd,expandControl,clippedDescription,verifiedFields:()=>fields,ambiguousButton:true,
+      availabilityText:text(banner), metadata:{detail_url:location.origin+path,jd_source:"description",
+        full_text:[text(banner),text(panel),company].filter(Boolean).join("\n"),
+        boss_name:value(".job-boss-info h2",document),boss_title:value(".job-boss-info .boss-info-attr",document)}});
   }
-  if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
-  if ((op==="begin" || op==="send") && job.approvedFields) {
-    const current = verifiedFields();
-    if (!Object.entries(job.approvedFields).every(([key,value]) => {
-      if (key === "job_title" || key === "company") return displayNameKey(current[key]) === displayNameKey(value);
-      return plain(current[key]) === plain(value);
-    })) {
-      return failure("stale_job","原审批使用的岗位字段已变化，需重新核查");
+
+  function operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
+      verifiedFields,ambiguousButton,availabilityText,metadata}) {
+    const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
+    const confirmedProof = word(notice,w.delivery_proof);
+    const proof = confirmedProof || word(notice,w.proof);
+    const sentFailure = word(notice,w.failure);
+    const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
+    const draft = dialogs.find(d=>word(text(d),w.draft) && !word(text(d),w.proof));
+    const sendEl = draft && dialogButton(draft,w.send);
+    const unavailable = word(notice,w.terminal_notice) || word(notice + "\n" + availabilityText, w.unavailable);
+    const reply = {verified:Boolean(verified), identity_unverified:identityUnverified,
+      button:text(button),proof:proof||"", delivery_notice:confirmedProof||"", stay:!!stayEl,
+      draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
+      remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
+        notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
+    if (op==="inspect_delivery") return reply;
+    if (op==="dismiss") {
+      // Only dismiss identified, benign acknowledgement layers. Never dismiss quotas/verification.
+      const el = dialogs.map(d=>{
+        if (word(text(d),w.proof)) return dialogButton(d,w.stay) || dialogButton(d,w.dismiss);
+        if (word(text(d),w.draft)) return null;
+        return dialogButton(d,w.dismiss.filter(t=>t!=="好"));
+      }).find(Boolean);
+      if (el) el.click();
+      return {clicked:Boolean(el), dialog:dialogs.length};
     }
+    if (!verified) {
+      if (op === "detail") reply.jd_section_found = Boolean(jd);
+      return Object.assign(reply,{ready:false});
+    }
+    if (op==="expand") {
+      const more = expandControl();
+      if (more) more.click();
+      return {expanded:!!more};
+    }
+    if (op==="detail") {
+      const details = verifiedFields();
+      return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),
+        source_url:savedDetail ? job.source_url : source,job_title:details.job_title,jd_text:jd,account_name:account,
+        jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),...metadata,...details};
+    }
+    if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
+    if ((op==="begin" || op==="send") && job.approvedFields) {
+      const current = verifiedFields();
+      if (!Object.entries(job.approvedFields).every(([key,value]) => {
+        if (key === "job_title" || key === "company") return displayNameKey(current[key]) === displayNameKey(value);
+        return plain(current[key]) === plain(value);
+      })) {
+        return failure("stale_job","原审批使用的岗位字段已变化，需重新核查");
+      }
+    }
+    if (op==="begin") {
+      if (expandControl() || clippedDescription()) {
+        return failure("incomplete_jd","沟通前岗位描述已折叠或正文不能读全");
+      }
+      if (!button && ambiguousButton) {
+        return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
+      }
+      if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
+      if (!button || !exact(button,w.start) || dialogs.length || button.matches(":disabled,[aria-disabled='true']")) {
+        return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");
+      }
+      button.click(); return {clicked:true};
+    }
+    if (op==="send") {
+      if (sendEl && !proof && !sentFailure) {
+        const explicit_send = exact(sendEl,w.explicit_send);
+        sendEl.click();
+        return {clicked:true,explicit_send};
+      }
+      return {clicked:false};
+    }
+    if (op==="stay") {if(stayEl)stayEl.click();return{clicked:!!stayEl};}
+    return failure("bridge_error","未知本地页面指令");
   }
-  if (op==="begin") {
-    if (expandControl() || clippedDescription()) {
-      return failure("incomplete_jd","沟通前岗位描述已折叠或正文不能读全");
-    }
-    if (!button && (duplicateTitle || outsideIds.size)) {
-      return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
-    }
-    if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
-    if (!button || !exact(button,w.start) || dialogs.length || button.matches(":disabled,[aria-disabled='true']")) {
-      return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");
-    }
-    button.click(); return {clicked:true};
-  }
-  if (op==="send") {
-    if (sendEl && !proof && !sentFailure) {
-      const explicit_send = exact(sendEl,w.explicit_send);
-      sendEl.click();
-      return {clicked:true,explicit_send};
-    }
-    return {clicked:false};
-  }
-  if (op==="stay") {if(stayEl)stayEl.click();return{clicked:!!stayEl};}
-  return failure("bridge_error","未知本地页面指令");
 })

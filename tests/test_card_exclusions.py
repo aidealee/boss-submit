@@ -147,3 +147,19 @@ class CardExclusions(unittest.TestCase):
         self.assertEqual("card_excluded", self.step("read")["status"])
         self.assertEqual("new", self.step("read")["job"]["jobId"])
         self.assertEqual({"a", "b"}, set(self.state["card_exclusions"]))
+
+    def test_qualification_card_rules_always_defer_to_the_job_description(self):
+        rules = [{"reason": "Example only", "equals_any": {"degree": ["Example degree"], "experience": ["Example level"]}}]
+        self.start({"one": ["example"]}, {("one", "example"): {"degree": "Example degree", "experience": "Example level"}}, rules)
+        found = self.step("read")
+        self.assertEqual("example", found["job"]["jobId"])
+        self.assertTrue(found["job"]["jd_text"])
+        self.assertFalse(self.state.get("card_exclusions"))
+
+    def test_legacy_qualification_exclusion_is_reobserved_even_when_card_unchanged(self):
+        row = dict(card("old"), degree="Example degree")
+        row["card_evidence"] = {"company": row["company"], "degree": row["degree"]}
+        driver = ReviewTab([{"jobs": [row]}])
+        driver.card_exclusions = {"old": dict(row, evidence={"degree": row["degree"]})}
+        window = driver.collect({"old"}, {}, loaded_only=True)
+        self.assertEqual(["old"], [job["jobId"] for job in window["changed_cards"]])
