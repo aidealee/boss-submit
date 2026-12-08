@@ -13,7 +13,7 @@ py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽�
 py -3 scripts/review_worker.py --ticket "<本槽工单路径>" --lease "<本槽令牌>" --agent-id "<返回的 ID>" --step read
 ```
 
-返回 `review` 时读完 `job` 或 `jd_file`，按返回的规则判断，将决策 JSON 写入 `decision_file`，用同一组身份参数执行 `--step submit`。也可用 `--decision-file -` 从标准输入提交。若读页已经给出完成回执，直接进入续领。读到账号或平台异常并返回异常工单回执时，将原因报告给主 Agent，立即停止页面操作。审核工单的 `receipt` 与求职平台的送达回执分别核验。
+返回 `review` 时读完 `job` 或 `jd_file`，按返回的规则判断，将决策 JSON 写入 `decision_file`，用同一组身份参数执行 `--step submit`。也可用 `--decision-file -` 从标准输入提交。若读页已经给出完成回执，直接进入续领。读到账号或平台异常并返回异常工单回执时，将原因报告给主 Agent，立即停止页面操作。单岗复核工单只审核指定岗位 ID。其他来源已经交回的审核仍按各自的工单、页签和岗位归档。分身回传的 `receipt` 只用于核实工单，投递计数由主 Agent 核对 BOSS 的消息回执。
 
 分身保持运行，用原工单及身份执行 `--step next --wait-seconds 15`。返回 `assigned` 时使用下发的 `ticket`、`lease` 和 `next`。通常 `next=read`。若同批已触发限制，`reason=record_wave_stop` 与 `next=submit` 要求执行不带决策文件的 `submit`，在本地登记本槽受阻回执；`wait` 时保留原工单，结合 `reason` 等待；等待人工解除平台限制期间仅轮询本地工单，浏览器操作保持暂停。收到 `done` 或 `halted` 时退出并告知主 Agent 原因。若 Dot 仅在分身完成后返回句柄，且支持恢复同一分身，可在首批读岗时省略未知的 ID，向主 Agent 交回工单回执，由主 Agent 汇总时绑定；后续新工单均派给原 ID 并携带 `--agent-id`。无法取得实际句柄或维持、恢复对应分身时报告宿主限制和断点。
 

@@ -77,6 +77,18 @@ def _review_target(row):
     return None
 
 
+def _observed_receipt(row):
+    """Older writers marked a changed contact button as success before seeing a message receipt."""
+    receipt = row.get("receipt")
+    if not isinstance(receipt, dict):
+        receipt = {}
+    if (row["status"] == "success" and not row.get("legacy_source") and
+            receipt.get("manual") is not True and
+            (receipt.get("evidence_kind") or row.get("evidence_kind")) == "contact_transition"):
+        return dict(row, status="unknown")
+    return row
+
+
 def _paired_unknown(row, targets):
     return (row["status"] == "unknown"
             and (row["operation_id"], row["jobId"], row["session_id"]) in targets)
@@ -126,7 +138,7 @@ def is_confirmed_delivery(row):
     else:
         # Standalone batch receipts store the driver's kind at the top level.
         kind = row.get("evidence_kind")
-    return kind in ("delivery_notice", "contact_transition")
+    return kind == "delivery_notice"
 
 
 def _reviewable_contact(row):
@@ -141,6 +153,8 @@ def _reviewable_contact(row):
 def _confirmed_round_receipts(successes, round_id):
     earlier_contacts, confirmed = set(), {}
     for row in successes:
+        if _observed_receipt(row)["status"] != "success":
+            continue
         job_id = row["jobId"]
         if row.get("round_id") != round_id:
             earlier_contacts.add(job_id)
@@ -216,7 +230,7 @@ class Ledger:
                 db.execute("BEGIN")
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "records" in tables:
-                    rows = [json.loads(r[0]) for r in db.execute("SELECT payload FROM records ORDER BY rowid")]
+                    rows = [_observed_receipt(json.loads(r[0])) for r in db.execute("SELECT payload FROM records ORDER BY rowid")]
                 if "history_meta" in tables:
                     current = db.execute("SELECT value FROM history_meta WHERE name='serial_session'").fetchone()
                     session = current[0] if current else ""
@@ -292,7 +306,25 @@ class Ledger:
 
     def get_operation(self, operation_id):
         found = self._read("SELECT payload FROM records WHERE operation_id=?", (operation_id,))
-        return json.loads(found[0][0]) if found else None
+        return _observed_receipt(json.loads(found[0][0])) if found else None
+
+    def checkpoint_button_receipts(self, round_id, operations):
+        """Look up only the original success operations named by this legacy checkpoint."""
+        found = {}
+        ids = list(operations)
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            places = ",".join("?" for _ in chunk)
+            query = f"""SELECT payload FROM records WHERE operation_id IN ({places}) AND outcome='success'
+                        AND instr(payload, '"contact_transition"') > 0"""
+            for (raw,) in self._read(query, chunk):
+                row = _observed_receipt(json.loads(raw))
+                op, key = row["operation_id"], row["jobId"]
+                if row["status"] == "unknown" and row.get("round_id") == round_id and operations[op] == key:
+                    found[op] = key
+        confirmed = {r["jobId"] for r in self._job_rows(found.values(), ("success",))
+                     if r.get("round_id") == round_id and is_confirmed_delivery(r)}
+        return {op: key for op, key in found.items() if key not in confirmed}
 
     def _job_rows(self, job_ids, outcomes):
         """Read only the requested jobs, staying within SQLite's portable bind limit."""
@@ -303,7 +335,7 @@ class Ledger:
             places = ",".join("?" for _ in chunk)
             rows = self._read(f"SELECT payload FROM records WHERE job_id IN ({places}) "
                               f"AND outcome IN ({flags}) ORDER BY rowid", (*chunk, *outcomes))
-            yield from (json.loads(raw[0]) for raw in rows)
+            yield from (_observed_receipt(json.loads(raw[0])) for raw in rows)
 
     def seen_job_ids(self, job_ids, include_retryable_failed=False):
         """Return the IDs blocked by recorded contact, an unsettled attempt or a terminal failure."""
@@ -318,6 +350,10 @@ class Ledger:
             rows = list(self._job_rows(keys, outcomes))
         return {row["jobId"] for row in _current_outcomes(rows) if row["status"] in {"success", "unknown"}
                 or include_retryable_failed and row["status"] == "failed" or terminal_failure(row)}
+
+    def rejected_reviews(self, job_ids, session_id):
+        """Yield archived rejection snapshots in commit order for the requested IDs."""
+        return (row for row in self._job_rows(job_ids, ("rejected",)) if row.get("session_id") == session_id)
 
     def seen(self, job_id, include_retryable_failed=False):
         return bool(self.seen_job_ids((job_id,), include_retryable_failed))
@@ -347,10 +383,10 @@ class Ledger:
                 originals = []
                 for op, jid, sid in sorted(targets):
                     raw = db.execute(
-                        "SELECT payload FROM records WHERE operation_id=? AND job_id=? AND session_id=? AND outcome='unknown'",
+                        "SELECT payload FROM records WHERE operation_id=? AND job_id=? AND session_id=?",
                         (op, jid, sid),
                     ).fetchone()
-                    if raw:
+                    if raw and _observed_receipt(json.loads(raw[0]))["status"] == "unknown":
                         originals.append(json.loads(raw[0]))
                 now = local_now()
                 name = f"failed_archive_{now:%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}.json"
@@ -364,7 +400,7 @@ class Ledger:
                 })
                 db.executemany("DELETE FROM records WHERE operation_id=? AND outcome='failed'",
                                ((item,) for item in operations))
-                db.executemany("DELETE FROM records WHERE operation_id=? AND outcome='unknown'",
+                db.executemany("DELETE FROM records WHERE operation_id=?",
                                ((item["operation_id"],) for item in originals))
                 operations.extend(item["operation_id"] for item in originals)
         return {
@@ -397,18 +433,19 @@ class Ledger:
             timestamp=now.isoformat(timespec="seconds"), attempted_at=attempted.isoformat(timespec="seconds"),
             date=attempted.date().isoformat(),
         )
+        row = _observed_receipt(row)
         document = json.dumps(row, ensure_ascii=False, allow_nan=False)
         with closing(self._connect()) as db, db:
             db.execute(
                 "INSERT INTO records VALUES(?,?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING",
-                (op, key, session_id, row["date"], status, document),
+                (op, key, session_id, row["date"], row["status"], document),
             )
             stored = json.loads(db.execute(
                 "SELECT payload FROM records WHERE operation_id=?", (op,)
             ).fetchone()[0])
         if stored["jobId"] != key or stored["session_id"] != session_id:
             raise ValueError("这条操作编号已绑定到其他岗位或会话")
-        return stored
+        return _observed_receipt(stored)
 
     def review_attempt(self, operation_id, outcome, reason, *, existing_job_id=None):
         """Preserve the unresolved observation and attach its verified resolution as a new event."""
@@ -422,7 +459,7 @@ class Ledger:
                               (operation_id,)).fetchone()
             if not item:
                 raise ValueError("该操作没有待人工核对的结果。")
-            original = json.loads(item[0])
+            original = _observed_receipt(json.loads(item[0]))
             if existing_job_id is not None and original["jobId"] != existing_job_id:
                 raise ValueError("人工核账的岗位与原操作不一致。")
             if original["status"] != "unknown" and not (
@@ -452,8 +489,14 @@ class Ledger:
     def cumulative_success(self):
         if self.readonly:
             return self.stats(include_audit=False)["cumulative"]["success"]
-        rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE outcome='success'")
-        return rows[0][0] if rows else 0
+        return self._success_count()
+
+    def _success_count(self, day=None):
+        # Fetch a payload only for rows that could contain the old button-only receipt.
+        query = """SELECT job_id, CASE WHEN instr(payload, '"contact_transition"') > 0 THEN payload END
+                   FROM records WHERE outcome='success'"""
+        rows = self._read(query + (" AND day=?" if day else ""), (day,) if day else ())
+        return len({key for key, raw in rows if not raw or _observed_receipt(json.loads(raw))["status"] == "success"})
 
     def confirmed_round_receipts(self, round_id):
         if not round_id:
@@ -480,12 +523,13 @@ class Ledger:
 
     def reviewable_contacts(self, job_id):
         raw = self._read("SELECT payload FROM records WHERE job_id=? ORDER BY rowid", (job_id,))
-        outcomes = _current_outcomes([json.loads(body) for (body,) in raw])
+        outcomes = _current_outcomes([_observed_receipt(json.loads(body)) for (body,) in raw])
         return [row for row in outcomes if _reviewable_contact(row)]
 
     def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None):
         """Select the original unresolved operations and match reviews by operation, job and session."""
-        where = ["attempt.outcome='unknown'"]
+        where = ["""(attempt.outcome='unknown' OR
+                    (attempt.outcome='success' AND instr(attempt.payload, '"contact_transition"') > 0))"""]
         params = []
         for column, value in (("job_id", job_id), ("session_id", session_id)):
             if value is not None:
@@ -498,7 +542,9 @@ class Ledger:
             WHERE """ + " AND ".join(where) + " ORDER BY attempt.rowid"
         pending = []
         for raw, review in self._read(query, params):
-            row = json.loads(raw)
+            row = _observed_receipt(json.loads(raw))
+            if row["status"] != "unknown":
+                continue
             if round_id is not None and (row.get("round_id") != round_id or row.get("legacy_source")):
                 continue
             if review and _review_target(json.loads(review)) == (row["operation_id"], row["jobId"], row["session_id"]):
@@ -524,9 +570,7 @@ class Ledger:
     def today_success(self):
         if self.readonly:
             return self.stats(include_audit=False)["today"]["success"]
-        day = local_now().date().isoformat()
-        rows = self._read("SELECT COUNT(DISTINCT job_id) FROM records WHERE day=? AND outcome='success'", (day,))
-        return rows[0][0] if rows else 0
+        return self._success_count(local_now().date().isoformat())
 
     def stats(self, session_id="", *, include_audit=None, surface_patch=True, round_id=None):
         now = local_now()

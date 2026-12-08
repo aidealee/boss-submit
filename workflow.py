@@ -16,7 +16,7 @@ import source_lifecycle
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
-from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadata, decision_prompt,
+from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadata, decision_prompt, outdated_internship_rejection,
                     keyword_evaluation, parse_salary_max_k, search_city_code,
                     startup_selfcheck, validate_full_jd_decision,
                     validate_immediate_match, work_city)
@@ -60,7 +60,7 @@ def fresh_state(profile, fingerprint, groups):
                 date=now().date().isoformat(), profile_hash=fingerprint, effective_profile=deepcopy(profile), screening_mode="full_jd_first",
                 daily_target=profile["daily_target"], direction_makeup=False, phase="opening", started_at=now().isoformat(),
                 tab_id=None, work_id=None, stop_reason="", stop_label="", stop_detail="",
-                stop_manual=False, stop_at="", halted_from="", target_met=False,
+                stop_manual=False, stop_at="", halted_from="", target_met=False, message_receipts_checked=True,
                 page=dict(date=now().date().isoformat(), page_type="recommend", current_keyword="", tried_keywords=[], evolved_keywords=[],
                           pages_processed=0, page_start_delivered=0, keyword_runs=[], direction_groups=groups),
                 batch=blank_batch(), seen_ids=[], page_done_ids=[], window=[], queue=[], processed=[],
@@ -119,6 +119,8 @@ class Workflow:
         self.profile = None
         self.driver = None
         self.upgraded_queue = not fresh_task and full_jd.upgrade_checkpoint(self.s, self.ledger)
+        if not fresh_task:
+            round_lifecycle.upgrade_button_receipts(self)
 
     def log(self, event, **data):
         append_log(self.root / "run.jsonl", dict(event=event, session_id=self.s.get("session_id"), **data))
@@ -363,6 +365,11 @@ class Workflow:
     def round_wait(self):
         if not self.s.get("round_id") and not self.s.get("drain_approved"):
             return []
+        if self.s.get("stop_reason") == "message_receipt_recheck":
+            original = self.s["receipt_recheck_ops"]
+            return [{"operation_id": r["operation_id"], "jobId": r["jobId"]}
+                    for r in self.ledger.unresolved_round_attempts(self.s["round_id"])
+                    if original.get(r["operation_id"]) == r["jobId"]]
         remaining = self.target_progress()["remaining"]
         pending = round_lifecycle.unsettled_contacts(self)
         if self.s.get("drain_approved") and self.s.get("phase") == "tier_hold":
@@ -452,6 +459,10 @@ class Workflow:
             return "init"
         if self.s.get("pending_revision"):
             return round_revision.waiting(self)["next"]
+        if phase == "halted" and self.s.get("stop_reason") == "message_receipt_recheck":
+            return "reconcile" if self.round_wait() else "end-round"
+        if job_review.displaced_retry(self.s):
+            return "resume"
         if self.s.get("requirement_revision") and phase == "opening":
             return "resume"
         drain = self.s.get("drain_approved")
@@ -481,7 +492,13 @@ class Workflow:
                 and tiers.pending_keywords(self.s)):
             return "evolve"
         if phase == "tier_hold":
-            if self.s.get("jd_batch_stage") == "coverage_hold" or tiers.retryable_reviews(self.s):
+            choices = tiers.retryable_reviews(self.s)
+            if choices and all(self.s["cross_page"]["unread"].get(item["jobId"], {}).get("retry_deferred")
+                               for item in choices):
+                if any(row.get("kind") == "unconfirmed" for row in self.s["cross_page"]["blockers"]):
+                    return "reconcile"
+                return "recheck-job"
+            if self.s.get("jd_batch_stage") == "coverage_hold" or choices:
                 return "resume"
             if any(row.get("kind") == "unconfirmed" for row in self.s["cross_page"]["blockers"]):
                 return "reconcile"
@@ -1070,30 +1087,30 @@ class Workflow:
 
     def operation_id(self):
         s = self.s
-        if tiers.enabled(s) and full_jd.delivering(s):
-            key = tiers.operation_id(s, self.job()["jobId"])
-            correction = job_review.current(s, self.job()["jobId"]).get("request")
-            if correction or s.get("review_epoch"):
-                previous = self.ledger.get_operation(key)
-                if previous and previous.get("status") == "rejected":
-                    if correction:
-                        return f"{key}/job-review-{correction}"
-                    return f'{key}/revision-{s["review_epoch"]}'
-            return key
         epoch = s.get("review_epoch")
         prefix = s["session_id"] + (f"/revision-{epoch}" if epoch else "")
-        instruction = job_review.current(s, self.job()["jobId"])
+        job_id = self.job()["jobId"]
+        instruction = job_review.current(s, job_id)
+        key = f'{prefix}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/{s["next_index"]}'
+        if full_jd.delivering(s):
+            if tiers.enabled(s):
+                key = tiers.operation_id(s, job_id)
+            previous = self.ledger.get_operation(key)
+            if (previous and previous.get("status") == "rejected" and previous["jobId"] == job_id
+                    and previous["session_id"] == s["session_id"] and previous.get("round_id") == s.get("round_id")):
+                if instruction:
+                    return f'{key}/job-review-{instruction["request"]}'
+                if epoch and tiers.enabled(s):
+                    return f"{key}/revision-{epoch}"
+                if outdated_internship_rejection(previous):
+                    return f"{key}/employment-recheck"
+            return key
         if instruction and s.get("jd_batch_stage") == "review":
             return f'{prefix}/job-review/{self.job()["jobId"]}/{instruction["request"]}'
         if parallel.enabled(s) and s.get("parallel") and s.get("jd_batch_stage") == "review":
             return f'{prefix}/parallel-review/{self.job()["jobId"]}'
         if tiers.enabled(s) and s["cross_page"].get("retry"):
             return f'{prefix}/cross-page-review/{self.job()["jobId"]}'
-        key = f'{prefix}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/{s["next_index"]}'
-        if instruction and full_jd.delivering(s):
-            previous = self.ledger.get_operation(key)
-            if previous and previous.get("status") == "rejected":
-                return f'{key}/job-review-{instruction["request"]}'
         return key
 
     def read(self):
@@ -1211,7 +1228,8 @@ class Workflow:
         cross = self.s.get("cross_page", {})
         if full_jd.delivering(self.s) and job_id in cross.get("candidates", {}):
             return cross["candidates"][job_id]["keyword"]
-        if cross.get("retry"):
+        if (not self.s.get("round_plan", {}).get("subagent_count") and
+                (cross.get("retry") or {}).get("job", {}).get("jobId") == job_id):
             return cross["retry"]["keyword"]
         return self.s["page"]["current_keyword"]
 
@@ -1488,7 +1506,7 @@ class Workflow:
                 pending = self.round_wait()
                 if pending and not self.args.outcome:
                     return {"needs_user": True, "pending": pending, **self.target_progress(),
-                            "instructions": "核实原沟通记录后，使用 --job-id、--operation-id、--outcome 和 --reason 登记结果。"}
+                            "instructions": "在该岗的 BOSS 会话核实本次发出的消息，再用 --job-id、--operation-id、--outcome 和 --reason 登记结果。"}
                 raise ValueError("当前没有中断的发送。核对已记账的未知结果时请提供 --job-id。")
             outstanding = self.ledger.unresolved_attempts(job_id=self.args.job_id)
             if self.args.operation_id:
@@ -1501,7 +1519,7 @@ class Workflow:
             if not prior:
                 raise ValueError("此岗位没有待人工核对的结果。")
             if self.args.outcome not in {"success", "failed"} or not self.args.reason.strip():
-                return {"needs_user":True, "job":prior, "instructions":"本人核对后传入 --outcome success 或 failed 并附 --reason；否则保留待确认。"}
+                return {"needs_user":True, "job":prior, "instructions":"本人核实该岗位本次消息是否已发送后，传入 --outcome success 或 failed 并附 --reason。不能确认时保留待核。"}
             reviewed = self.ledger.review_attempt(prior["operation_id"], self.args.outcome, self.args.reason)
             immediate = prior.get("immediate_match") and prior.get("session_id") == s.get("session_id")
             same_round = prior.get("round_id") and prior["round_id"] == s.get("round_id")
@@ -1512,8 +1530,9 @@ class Workflow:
                                      reason=reviewed["detail"])
                     self.cp.save(refresh_views=False)
             self.log("manual_review", jobId=prior["jobId"], outcome=self.args.outcome)
-            if ((same_round or immediate) and s.get("phase") not in {"finished", "halted"}
-                    and (immediate or tiers.enabled(s) or not full_jd.reviewing(s))
+            receipt_hold = s.get("phase") == "halted" and s.get("stop_reason") == "message_receipt_recheck"
+            if ((same_round or immediate) and (s.get("phase") not in {"finished", "halted"} or receipt_hold)
+                    and (receipt_hold or immediate or tiers.enabled(s) or not full_jd.reviewing(s))
                     and self.target_state() == "target_reached"):
                 return self.halt("target_reached", "")
             if s.get("drain_approved") and s.get("phase") not in {"finished", "halted"}:
@@ -1714,6 +1733,10 @@ class Workflow:
         if self.args.ack_risk:
             self.browser().check()
         scope = s.get("cross_page", {})
+        if job_review.displaced_retry(s, phase):
+            s["phase"] = phase
+            job_review.recover_parallel(self)
+            phase = s["phase"]
         pending = s.get("pending_page") or {}
         only = s.get("round_plan", {}).get("cross_page_priority", {}).get("recommendation_only") or scope.get("recommendation_only")
         if only and pending and (pending.get("keyword") or "") not in recommendation_keys(scope):
@@ -1751,7 +1774,7 @@ class Workflow:
             result = self.open_first_source()
         elif s.get("parallel") and (phase in {"parallel_discovery", "parallel_wait", "tier_done"} or
                 (phase in {"judgment", "decide"} and s.get("jd_batch_stage") == "review") or
-                (phase == "queue" and full_jd.delivering(s))):
+                (phase == "queue" and (full_jd.delivering(s) or scope.get("retry")))):
             # Discovery owns one binding per lane. Each interaction rechecks its
             # own source; an offline review only needs its committed full JD.
             s["phase"] = phase
@@ -1927,6 +1950,16 @@ class Workflow:
             a.step = "resume"
         if a.step == "init" and (getattr(a, "new_round", False) or s.get("phase") == "finished"):
             return round_lifecycle.start(self)
+        if (s.get("phase") == "halted" and s.get("stop_reason") == "message_receipt_recheck"
+                and not s.get("inflight") and not s.get("pending_revision") and a.step in {"init", "resume", "finish"}):
+            # Keep an old goal stop read-only while its original operations are reconciled.
+            if self.target_progress()["remaining"] == 0:
+                return self.halt("target_reached", "")
+            pending = self.round_wait()
+            self.cp.save(refresh_views=False)
+            return {"phase": "halted", "pending": pending, "next": "reconcile" if pending else "end-round",
+                    "detail": s["stop_detail"] if pending else "原操作已核账，旧轮继续暂停；可明确结束或修订要求。",
+                    **self.target_progress()}
         if s.get("ended_explicitly"):
             if a.step == "resume":
                 return {"phase": "finished", "next": "init", **self.target_progress()}
@@ -2070,6 +2103,8 @@ class Workflow:
                 hold = self.recheck_serial_incident(acknowledged_marker)
                 if hold:
                     return hold
+            if a.step == "subagent-dispatch" and job_review.displaced_retry(s):
+                return self.resume_planned()
             if s.get("pending_page") and a.step not in {"init", "resume"}:
                 raise ValueError("本轮页面筛选尚未完成，请执行 resume。")
             if ((self.city_marker or (s.get("target_page") or {}).get("applied_filters"))

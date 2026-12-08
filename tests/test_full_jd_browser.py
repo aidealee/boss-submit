@@ -98,6 +98,10 @@ class FullJdBrowserTests(unittest.TestCase):
                 ([{"snippet": "context"}, {"snippet": "confirmed", "delivery_notice": "confirmed"}],
                  "success", "delivery_notice"),
                 ([{"snippet": "context"}], "unknown", "contextual_notice"),
+                ([{"stay": True, "dialog": True}], "unknown", "stay_dialog"),
+                ([{"button": "继续沟通"}], "unknown", "contact_transition"),
+                ([{"button": "继续沟通"}, {"snippet": "message sent", "delivery_notice": "message sent"}],
+                 "success", "delivery_notice"),
                 ([{"draft": True}], "unknown", "send_button")]:
             with self.subTest(kind=kind):
                 job = dict(card("fixture"), source_tab_id=42)
@@ -113,11 +117,15 @@ class FullJdBrowserTests(unittest.TestCase):
                     if name in {"begin", "send"}:
                         interactions.append(name)
                         return {"clicked":True, "explicit_send":name=="send"}
+                    if name == "stay":
+                        interactions.append(name)
+                        return {"clicked": True}
                     return original(name, arg)
                 with patch.object(tab, "_op", side_effect=observe):
                     receipt = tab.deliver(job, jd)
                 self.assertEqual((expected, kind), (receipt["status"], receipt["evidence_kind"]))
-                self.assertEqual(["begin", "send"] if kind == "send_button" else ["begin"], interactions)
+                expected_actions = {"send_button": ["begin", "send"], "stay_dialog": ["begin", "stay"]}
+                self.assertEqual(expected_actions.get(kind, ["begin"]), interactions)
 
     def test_first_batch_includes_all_observed_ids_even_above_batch_size(self):
         first = [card(str(i)) for i in range(60)]

@@ -92,6 +92,50 @@ class RecommendationPool(unittest.TestCase):
             tickets = self.state["subagent_wave"]["tickets"]
         self.fail("The independent fixture pages never reached their end")
 
+    def test_old_automatic_daily_pay_rejection_gets_a_fresh_review_when_seen_again(self):
+        from ledger import Ledger
+        tickets = self.start([["repeat"]], replacements=[["repeat"]], stalled=[0], goal=2)
+        dom = self.bridge.dom
+
+        def internship(tid, op, args):
+            response = dom(tid, op, args)
+            if op == "cards":
+                for card in response["jobs"]:
+                    card["salary"] = "140-190元/天"
+            if op == "detail":
+                response["jd_text"] += "\n每周实习三天以上者优先。"
+            return response
+
+        with patch.object(self.bridge, "dom", side_effect=internship):
+            self.cycle(tickets)
+            # Reproduce the old release's automatic override of a valid worker proposal.
+            with patch("policy._employment_type", return_value="unknown"):
+                self.cycle(self.state["subagent_wave"]["tickets"])
+            checkpoint = Checkpoint(self.root)
+            original = checkpoint.state["jd_reviews"]["repeat"]
+            self.assertEqual("非月薪（140-190元/天）", original["reason"])
+            checkpoint.state.pop("employment_review_version")
+            checkpoint.save()
+            self.drain(self.state["subagent_wave"]["tickets"])
+        self.assertEqual(2, len(self.bridge.details))
+        self.assertEqual("approved", self.state["jd_reviews"]["repeat"]["status"])
+        self.assertEqual(1, self.state["total_new_all"])
+        self.assertFalse(self.bridge.contacts)
+        ledger = Ledger(self.root, readonly=True)
+        saved, = ledger.rejected_reviews(["repeat"], self.state["session_id"])
+        self.assertEqual(original["reason"], saved["reason"])
+        self.assertFalse(ledger.confirmed_job_ids())
+        # A previous release could also have committed the exclusion at the send gate.
+        contact_op = self.state["session_id"] + "/cross-page/repeat"
+        Ledger(self.root).record(self.state["session_id"], saved, "rejected", "REJECT", saved["reason"],
+                                 operation_id=contact_op)
+        self.step("drain-approved")
+        with patch.object(self.bridge, "dom", side_effect=internship):
+            self.step("deliver-reviewed", "--job-id", "repeat")
+        self.assertEqual("rejected", ledger.get_operation(contact_op)["status"])
+        self.assertEqual("success", ledger.get_operation(contact_op + "/employment-recheck")["status"])
+        self.assertEqual(1, len(self.bridge.contacts))
+
     def test_three_identical_urls_contribute_distinct_jobs_and_deliver_from_original_tab(self):
         tickets = self.start([["shared", "one"], ["shared", "high"], ["shared", "three"]])
         self.assertEqual(3, len({t["tab_id"] for t in tickets}))

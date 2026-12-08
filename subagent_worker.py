@@ -31,7 +31,7 @@ def _generation(binding):
     return binding.get("review_epoch", 0), binding.get("subagent_pool_revision", 0)
 
 
-def create_ticket(flow, *, wave, slot, lane, agent_id=None, renewal=False):
+def create_ticket(flow, *, wave, slot, lane, agent_id=None, renewal=False, recheck_job_id=None):
     """Called by the coordinator under the normal run lock, before publishing the entire wave."""
     round_id = _component(flow.s["round_id"])
     _component(wave)
@@ -46,7 +46,8 @@ def create_ticket(flow, *, wave, slot, lane, agent_id=None, renewal=False):
     path = directory / "assignment.json"
     directory.mkdir(parents=True, exist_ok=False)
     handle = dict(ticket=str(path), lease=secrets.token_urlsafe(24), agent_id=agent_id,
-                  slot=slot, round_id=round_id, wave=wave, keyword=lane["keyword"], tab_id=target["tab_id"])
+                  slot=slot, round_id=round_id, wave=wave, keyword=lane["keyword"], tab_id=target["tab_id"],
+                  recheck_job_id=recheck_job_id)
     request = dict(handle=handle, lane=deepcopy(lane), account=flow.s["account_name"],
                    session=flow.s["bridge_session"], profile_hash=flow.s["profile_hash"],
                    review_epoch=flow.s.get("review_epoch", 0), subagent_pool_revision=flow.s.get("subagent_pool_revision", 0),
@@ -80,11 +81,35 @@ def _request(handle):
     contract = request["handle"]
     fields = ("lease", "round_id", "wave", "slot", "keyword", "tab_id")
     if (any(handle[k] != contract[k] for k in fields)
+            or ("recheck_job_id" in handle) != ("recheck_job_id" in contract)
+            or handle.get("recheck_job_id") != contract.get("recheck_job_id")
             or _slot(path) != contract["slot"] or path.parents[1].name != contract["wave"]
             or path.parents[2].name != contract["round_id"] or
             request["checkpoint"] not in {"serial_progress.json", "boss_submit_serial_progress.json"}):
         raise ValueError("分身或轮次与原工单不一致。")
     return path, request
+
+
+def ticket_recheck_id(handle, retry):
+    if "recheck_job_id" in handle:
+        return handle["recheck_job_id"]
+    if not retry or handle["keyword"] != retry["keyword"]:
+        return None
+    key = retry["job"]["jobId"]
+    # Older releases issued one original ticket with an isolated force-read cursor.
+    # A renewed discovery lease in the same wave never belongs to that recheck.
+    if Path(handle["ticket"]).parent.name != str(handle["slot"]):
+        return None
+    _, request = _request(handle)
+    cursor = request["lane"]
+    if cursor.get("force_full_ids") == [key] and [j["jobId"] for j in cursor.get("pending", ())] == [key]:
+        return key
+
+
+def assigned_lane(handle):
+    """Recover the signed discovery cursor when its worker exited without an observation."""
+    _, request = _request(handle)
+    return request["lane"]
 
 
 def _incident_file(path):
@@ -189,13 +214,17 @@ def _validate_observation(row, handle, request):
             or (request["handle"].get("agent_id") and row.get("agent_id") != request["handle"]["agent_id"])):
         raise ValueError("回传所属分身、批次或租约不匹配。")
     lane, event = row.get("lane") or {}, row.get("event") or {}
-    if lane.get("keyword") != handle["keyword"] or lane.get("target") != request["lane"]["target"]:
+    if (lane.get("keyword") != handle["keyword"] or lane.get("target") != request["lane"]["target"]
+            or lane.get("number") != request["lane"].get("number")):
         raise ValueError("工单回传的页面归属或筛选绑定发生变化。")
     job = event.get("job")
     if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete"}:
         if (not job or not job.get("jobId") or job.get("source_tab_id") != handle["tab_id"]
                 or job.get("source_url") != lane["target"]["url"]):
             raise ValueError("工单上的岗位与分身原标签、原来源不符。")
+        key = request["handle"].get("recheck_job_id")
+        if key and (job["jobId"] != key or event["kind"] not in {"jd", "incomplete"}):
+            raise ValueError("单岗复核工单只接受指定岗位的完整 JD 或未完成核查的证据。")
     if "reused_jobs" in event:
         extra = event["reused_jobs"]
         if (event.get("kind") != "review_reused" or not isinstance(extra, list)

@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.0** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
+**boss-submit 2.4.1** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
 
 ## 安装与首次使用
 
@@ -38,7 +38,7 @@
 
 跨页搜索遇到持续空白、无法核实页尾的列表时，会保留已审结果，将该词标为未查完并继续其他词。各模式在进度保存后释放本轮创建的闲置页，保留用户原有页面、指定保留页及仍需复核岗位或回执的页面。
 
-当次发送后的页面确认与仅观测到的点击分别记录。使用「本轮新增 N 个」时，只有不同岗位的已确认送达才计入 N。回执不明时保留记录以便核对，遇到登录、验证码或平台限制时暂停。默认数据目录为 `%USERPROFILE%\.boss-submit`，可打开其中的 `投递汇总.html` 查看结果。[计划格式和运行说明](references/round-plan.md)
+使用「本轮新增 N 个」时，每个不同岗位须有 BOSS 的消息已发送提示，或经本人核实本次消息后才计入 N。仅点击或按钮变为“继续沟通”时保留原操作，等待核账。遇到登录、验证码或平台限制时暂停。默认数据目录为 `%USERPROFILE%\.boss-submit`，可打开其中的 `投递汇总.html` 查看结果。[计划格式和运行说明](references/round-plan.md)
 
 同负载离线基准可比较旧版整批汇总与新版滚动调度，从启动一直计时到首笔模拟送达。包含合成岗位、固定审核结论及回执不明场景。[运行基准](https://github.com/aidealee/boss-submit/blob/main/benchmarks/native_pipeline.py)
 

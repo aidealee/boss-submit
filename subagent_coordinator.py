@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from browser import BrowserError
 import full_jd
+import job_review
 import tiers
 import parallel_coordinator as pages
 import parallel_lanes
@@ -149,11 +150,23 @@ def dispatch(flow):
         pages.require_discovery(flow)
     if s.get("inflight") or pool.get("pending_reviews") or ("safety_source" in pool):
         raise ValueError("本轮尚有待核验状态，不能发出新的分身工单。")
+    if retry:
+        target = (pool["lanes"].get(retry["keyword"]) or {}).get("target") or {}
+        job = retry["job"]
+        if ((target.get("keyword") or "") != retry["keyword"]
+                or not (target.get("tab_id") == retry["source_tab_id"] == job.get("source_tab_id"))
+                or not (target.get("url") == retry["source_url"] == job.get("source_url"))
+                or not (target.get("session") == retry["bridge_session"] == s["bridge_session"])
+                or retry["account_name"] != s["account_name"]):
+            job_review.defer_retry(flow, "stale_page", "单岗复核无法将原岗位与本轮已登记的来源对应。")
+            pages._schedule(flow)
+            flow.save()
+            return pages._result(flow)
     keys = [retry["keyword"]] if retry else pages.discovery_work(flow)
     count = s["round_plan"]["subagent_count"]
     assignments = _assignments(flow, keys, count)
     starting = not pool.get("agents") and not pool.get("replacing_agents")
-    if not assignments or (starting and len(assignments) != count):
+    if not assignments or (starting and not retry and len(assignments) != count):
         if starting and not retry:
             return {"next": "revisit-source" if plan.get("recommendation_only") else "set-keywords / revisit-source",
                     "required_sources": count,
@@ -161,16 +174,19 @@ def dispatch(flow):
         pages._schedule(flow)
         flow.save()
         return pages._result(flow)
-    ready = pages.prepare_sources(flow, assignments.values())
-    if starting and len(ready) < count:
+    try:
+        ready = pages.prepare_sources(flow, assignments.values(), single_recheck=bool(retry))
+    except BrowserError as exc:
+        if not retry or exc.code not in pages.LOCAL_STOPS:
+            raise
+        job_review.defer_retry(flow, exc.code, exc.detail)
+        ready = []
+    if starting and not retry and len(ready) < count:
         return {"next": ("subagent-dispatch / revisit-source" if plan.get("recommendation_only")
                          else "subagent-dispatch / set-keywords / revisit-source"), "required_sources": count,
                 "available_sources": len(ready), "detail": "部分来源尚未核实。请按各路原因恢复或补充本轮允许的来源。",
                 "parallel": pages.summary(s)}
     if not ready:
-        if retry:
-            return {"next": "subagent-dispatch", "detail": "指定重核岗位的原来源尚未核实。",
-                    "parallel": pages.summary(s)}
         pages._schedule(flow)
         flow.save()
         return pages._result(flow)
@@ -186,14 +202,18 @@ def dispatch(flow):
         if retry:
             cursor["pending"] = [deepcopy(retry["job"])]
             cursor["force_full_ids"] = [retry["job"]["jobId"]]
+            cursor.pop("scan_ahead", None)
         elif not parallel_lanes.prepare_reader_work(cursor, s, claimed):
             continue
         identities = {**pool.get("agents", {}), **pool.get("registered_agents", {})}
-        ticket = workers.create_ticket(flow, wave=wave, slot=slot, agent_id=identities.get(str(slot)), lane=cursor)
+        ticket = workers.create_ticket(flow, wave=wave, slot=slot, agent_id=identities.get(str(slot)), lane=cursor,
+                                       recheck_job_id=retry["job"]["jobId"] if retry else None)
         _claim(ticket, cursor, claimed)
         tickets.append(ticket)
     # Files created before this checkpoint are inert; only the committed set authorizes reads.
     s["subagent_wave"] = {"id": wave, "tickets": tickets}
+    if retry:
+        s["subagent_wave"]["draining"] = "job_recheck"
     flow.save()
     flow.log("subagent_dispatch", wave_id=wave, slots=[t["slot"] for t in tickets])
     return _offer(flow)
@@ -329,14 +349,16 @@ def _verify(flow, ticket, outcome, row):
             or not compare_digest(row["receipt"].encode(), outcome["receipt"].encode())):
         raise ValueError("本批回执未能对应实际分身返回的工单，须用原句柄和 receipt 汇总。")
     identity = row["agent_id"]
-    lane = flow.s["parallel"]["lanes"][ticket["keyword"]]
+    lane = flow.s["parallel"]["lanes"].get(ticket["keyword"], {})
     cursor = outcome["lane"]
-    if (outcome.get("agent_id") not in {None, "", identity} or cursor.get("keyword") != lane["keyword"]
-            or cursor.get("target") != lane["target"] or cursor.get("number") != lane["number"]):
+    is_current = cursor.get("target") == lane.get("target") and cursor.get("number") == lane.get("number")
+    global_incident = outcome["kind"] == "incident" and outcome["code"] not in pages.LOCAL_STOPS
+    if (outcome.get("agent_id") not in {None, "", identity} or cursor.get("keyword") != ticket["keyword"]
+            or (not is_current and not global_incident and not workers.ticket_recheck_id(ticket, flow.s["cross_page"].get("retry")))):
         raise ValueError("回传的分身、来源或页面绑定与已签发的工单不一致。")
 
 
-def _record_review(flow, snapshot, decision, identity, wave_id):
+def _record_review(flow, snapshot, decision, identity, wave_id, *, recheck=False):
     s = flow.s
     source = snapshot["review_source"]
     lane = s["parallel"]["lanes"][source["keyword"]]
@@ -348,7 +370,8 @@ def _record_review(flow, snapshot, decision, identity, wave_id):
     if snapshot.get("jd_fingerprint"):
         s["jd_reviews"][job["jobId"]]["jd_fingerprint"] = snapshot["jd_fingerprint"]
     s["jd_reviews"][job["jobId"]].update(agent_id=identity, agent_slot=lane["agent_slot"], wave_id=wave_id)
-    pages._check_switch(flow, lane)
+    if not recheck:
+        pages._check_switch(flow, lane)
 
 
 def _close_incidents(flow, incidents):
@@ -359,7 +382,21 @@ def _close_incidents(flow, incidents):
     pages._remember_stop(flow, *incidents[0])
 
 
-def _incident(lane, outcome):
+def _withdraw_recheck(flow, reason):
+    scope = flow.s["cross_page"]
+    if scope.get("retry"):
+        if job_review.retry_resolved(flow.s):
+            scope.pop("retry")
+        else:
+            job_review.defer_retry(flow, "subagent_unavailable", reason)
+
+
+def _incident(pool, outcome):
+    origin = outcome["lane"]
+    lane = pool["lanes"].get(origin["keyword"])
+    if lane is None:
+        # Cancellation and ordinary import must retain the source needed to recheck the platform stop.
+        lane = pool["lanes"][origin["keyword"]] = dict(origin, status="parked", code=outcome["code"], reason=outcome["detail"])
     error = BrowserError(outcome["code"], outcome["detail"])
     error.incident_tab = outcome.get("incident_tab") or outcome["lane"].get("incident_tab")
     return lane, error
@@ -387,8 +424,6 @@ def join(flow):
         _verify(flow, ticket, result, rows[ticket["slot"]])
     incidents = _import_results(flow, wave, tickets, results, rows)
     del s["subagent_wave"]
-    if s["cross_page"].pop("retry", None):
-        s.update(phase="parallel_discovery", jd_batch_stage=None, current_jd=None, decision=None)
     _close_incidents(flow, incidents)
     pages._schedule(flow)
     flow.save()
@@ -401,33 +436,60 @@ def _import_results(flow, wave, tickets, results, rows):
     s = flow.s
     pool = s["parallel"]
     retry = s["cross_page"].get("retry")
-    decisions, incidents = {}, []
+    staged, incidents = {}, []
+    recheck_read = False
+    recheck_failure = None
     roster = pool.setdefault("agents", {})
     for ticket, out in zip(tickets, results):
         kw, slot = ticket["keyword"], ticket["slot"]
         row = rows[slot]
         roster[str(slot)] = row["agent_id"]
-        lane = pool["lanes"][kw]
-        if out is None:
-            pages._park(flow, lane, "subagent_unavailable", row["reason"])
+        lane = pool["lanes"].get(kw)
+        recheck_id = workers.ticket_recheck_id(ticket, retry)
+        if out and out["kind"] == "incident" and out["code"] not in pages.LOCAL_STOPS:
+            incidents.append(_incident(pool, out))
             continue
-        if out["kind"] == "incident":
-            if out["code"] in pages.LOCAL_STOPS:
-                pages._unavailable(flow, lane, out["code"], out["detail"])
+        if recheck_id and (not retry or recheck_id != retry["job"]["jobId"]
+                           or kw != retry["keyword"] or ticket["tab_id"] != retry["source_tab_id"]):
+            flow.log("superseded_job_recheck", jobId=recheck_id, slot=slot)
+            continue
+        if recheck_id and (not lane or (out and (out["lane"]["target"] != lane.get("target")
+                                                 or out["lane"]["number"] != lane.get("number")))):
+            recheck_failure = ("stale_page", "复核结果属于旧绑定，请从当前原来源重新核实。")
+            continue
+        if not out or out["kind"] == "incident":
+            failure = (out["code"], out["detail"]) if out else ("subagent_unavailable", row["reason"])
+            if recheck_id:
+                recheck_failure = failure
             else:
-                incidents.append(_incident(lane, out))
+                if lane is None:
+                    lane = pool["lanes"][kw] = workers.assigned_lane(ticket)
+                pages._unavailable(flow, lane, *failure)
             continue
         event = out["event"]
-        cursor = lane if retry else out["lane"]
-        pages.accept_observation(flow, kw, cursor, event)
-        if event["kind"] == "jd":
-            decisions[(kw, event["job"]["jobId"])] = out["decision"], row["agent_id"]
+        if recheck_id:
+            if event["kind"] != "jd" or event["job"]["jobId"] != recheck_id:
+                recheck_failure = (event.get("code") or "incomplete_jd",
+                                   event.get("detail") or "本次复核未取得指定岗位的完整 JD。")
+                continue
+            recheck_read = True
+        # The one-job cursor is a temporary projection. Only discovery tickets advance their source.
+        snapshot = pages.accept_observation(flow, kw, lane if recheck_id else out["lane"], event, recheck=bool(recheck_id))
+        if snapshot is not None:
+            staged[event["job"]["jobId"]] = (snapshot, out["decision"], row["agent_id"], bool(recheck_id))
     # Resolve every conflict across the group before any staged approval can become a send.
     pending = pool["pending_reviews"]
-    for key, snapshot in pending.items():
-        decision, identity = decisions[(snapshot["review_source"]["keyword"], key)]
-        _record_review(flow, snapshot, decision, identity, wave["id"])
-    pending.clear()
+    for key, (snapshot, decision, identity, targeted) in staged.items():
+        if pending.get(key) is snapshot:
+            _record_review(flow, snapshot, decision, identity, wave["id"], recheck=targeted)
+            del pending[key]
+    if recheck_read:
+        if job_review.retry_resolved(s):
+            s["cross_page"].pop("retry")
+        else:
+            recheck_failure = ("job_identity_unverified", "复核结果仍存在岗位身份或审核证据冲突。")
+    if recheck_failure and not incidents:
+        job_review.defer_retry(flow, *recheck_failure)
     anchors = pool.setdefault("last_agent_tickets", {})
     for ticket, outcome in zip(tickets, results):
         key = str(ticket["slot"])
@@ -449,7 +511,7 @@ def _claim(ticket, cursor, claimed):
 
 def _renew(flow, wave):
     s, pool = flow.s, flow.s["parallel"]
-    if wave_incident(s):
+    if wave_incident(s) or s["cross_page"].get("retry"):
         return []
     occupied = {t["slot"]: t["keyword"] for t in wave["tickets"]}
     assignments = _assignments(flow, pages.discovery_work(flow), s["round_plan"]["subagent_count"], occupied)
@@ -524,7 +586,9 @@ def pump(flow):
         # Keep the reporting ticket until all still-running readers acknowledge or the host cancels.
         return {**_offer(flow), "draining": "platform_stop", "waiting_for_slots": [t["slot"] for t in waiting]}
     old_drain = wave.get("draining")
-    if s.get("drain_approved") or getattr(flow.args, "drain", False):
+    if s["cross_page"].get("retry"):
+        wave["draining"] = "job_recheck"
+    elif not wave.get("draining") and (s.get("drain_approved") or getattr(flow.args, "drain", False)):
         wave["draining"] = "coordinator_request"
     if tickets:
         incidents = _import_results(flow, wave, tickets, outcomes, rows)
@@ -534,10 +598,8 @@ def pump(flow):
         if incidents:
             del s["subagent_wave"]
             _close_incidents(flow, incidents)
-        if s["cross_page"].get("retry"):
-            wave["draining"] = "retry_complete"
         plan = s["cross_page"]
-        if (any(c["status"] == "ready" and c["decision"].get("immediate_match") and k not in plan["conflicts"]
+        if not wave.get("draining") and (any(c["status"] == "ready" and c["decision"].get("immediate_match") and k not in plan["conflicts"]
                 and tiers.quota_allows(flow, c["tier"])
                 for k, c in plan["candidates"].items()) or (plan.get("discovery_policy") and tiers.trigger(flow, "deliver", check_only=True))):
             wave["draining"] = "delivery_check"
@@ -548,7 +610,7 @@ def pump(flow):
     reports = [_receipt_summary(s, t, out) for t, out in zip(tickets, outcomes)]
     policy = s["cross_page"].get("discovery_policy") or {}
     manual = bool(tickets and (policy.get("switch_when") or policy.get("start_delivery_when", {}).get("condition")))
-    offer = (not wave_incident(s) and tiers.offer_stream(flow))
+    offer = wave.get("draining") != "job_recheck" and not wave_incident(s) and tiers.offer_stream(flow)
     if offer:
         # Keep this candidate's original page free. Other registered readers
         # retain their leases and can submit before the parent's next pump.
@@ -559,8 +621,6 @@ def pump(flow):
                  renewed=[t["slot"] for t in issued], active=len(wave["tickets"]), draining=wave.get("draining"))
     if not wave["tickets"]:
         s.pop("subagent_wave")
-        if wave.get("draining") == "retry_complete" or s["cross_page"].get("retry"):
-            s["cross_page"].pop("retry", None)
         pages._schedule(flow)
         flow.save()
         return {**pages._result(flow), "results": reports, "drained": True, "control_point": manual}
@@ -605,6 +665,7 @@ def stop_discovery(flow):
     if unmatched:
         return {**_offer(flow), "next": "subagent-join",
                 "detail": "仅余已交卷但未提前登记身份的工单，请用真实 Dot 句柄和回执汇总。"}
+    _withdraw_recheck(flow, "已停止查找新岗位，原复核工单已收回。")
     return None
 
 
@@ -618,7 +679,7 @@ def cancel(flow):
     for ticket in wave["tickets"]:
         out = workers.read_result(ticket)
         if out and out["kind"] == "incident" and out["code"] not in pages.LOCAL_STOPS:
-            incidents.append(_incident(s["parallel"]["lanes"][ticket["keyword"]], out))
+            incidents.append(_incident(s["parallel"], out))
     for ticket in wave["tickets"]:
         s["parallel"].get("last_agent_tickets", {}).pop(str(ticket["slot"]), None)
     del s["subagent_wave"]
@@ -631,6 +692,10 @@ def cancel(flow):
         lane, error = incidents[0]
         pages._mark_incident(flow, lane, error)
         return flow.halt(error.code, str(error))
+    if s["cross_page"].get("retry"):
+        _withdraw_recheck(flow, flow.args.reason)
+        if s.get("phase") != "halted" and not s.get("pending_revision"):
+            pages._schedule(flow)
     flow.save()
     return pages._result(flow)
 

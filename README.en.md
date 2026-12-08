@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
+**boss-submit 2.4.1** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally.
 
 ## Install and get started
 
@@ -38,7 +38,7 @@ You can change requirements mid-task. Tell Dot what changed. Earlier instruction
 
 If a search stays blank after bounded retries and the page has no verified end marker, the skill saves the unfinished search and continues with another term. All modes release idle tabs created for this round after saving progress. User-owned or explicitly retained tabs and pages still needed to verify jobs or receipts stay open.
 
-A site acknowledgement and an observed send click are recorded separately. A target of N additional deliveries counts distinct jobs with confirmed contact. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
+A target of N additional deliveries counts distinct jobs with a BOSS message-sent acknowledgement or a manually verified outgoing message. A button changing to “Continue chat” leaves the attempt pending. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
 
 The offline benchmark times startup through the first simulated receipt for both coordinators, using identical jobs and review decisions. It also supports uncertain receipts. [Run the benchmark](https://github.com/aidealee/boss-submit/blob/main/benchmarks/native_pipeline.py)
 

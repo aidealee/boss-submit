@@ -314,7 +314,7 @@ def _check_switch(flow, lane):
         _park(flow, lane, "switch_threshold", "本轮指定的连续核查换词条件已达到。")
 
 
-def _merge(flow, lane, event):
+def _merge(flow, lane, event, *, recheck=False):
     s, kind = flow.s, event["kind"]
     kw, plan, pool = lane["keyword"], s["cross_page"], s["parallel"]
     _select(flow, lane)
@@ -339,19 +339,23 @@ def _merge(flow, lane, event):
     if kind in {"window", "stopped"}:
         return
     job = event["job"]
-    lane.pop("recheck", None)
-    lane.pop("reason", None)
-    lane.pop("code", None)
+    if not recheck:
+        lane.pop("recheck", None)
+        lane.pop("reason", None)
+        lane.pop("code", None)
     key = job["jobId"]
     source = tiers.review_source(s, job)
-    prior = (pool["pending_reviews"].get(key) or s.get("jd_reviews", {}).get(key)
+    retry = plan.get("retry")
+    scoped_job = retry and retry["job"]["jobId"] == key and s["round_plan"].get("subagent_count")
+    peer = retry.get("peer_review") if scoped_job else None
+    prior = (pool["pending_reviews"].get(key) or peer or s.get("jd_reviews", {}).get(key)
              or s.get("card_exclusions", {}).get(key))
     origin = (prior or {}).get("review_source")
     # An ambiguous live ID on either page must also block an approval from
     # the other page, regardless of the order in which readers finish.
     unresolved_id = (kind == "incomplete" and event.get("code") == "job_identity_unverified"
                      or prior and prior.get("code") == "job_identity_unverified")
-    earlier_jd = (pool["pending_reviews"].get(key) or plan["candidates"].get(key) or {}).get("jd")
+    earlier_jd = (pool["pending_reviews"].get(key) or peer or plan["candidates"].get(key) or {}).get("jd")
     changed_details = kind == "jd" and earlier_jd and not same_reviewed_job(earlier_jd, event["jd"])
     signature = None
     if kind == "jd" and (plan.get("recommendation_only") or len(recommendation_keys(plan)) > 1):
@@ -381,7 +385,8 @@ def _merge(flow, lane, event):
         candidate = plan["candidates"].get(key)
         if candidate and candidate["status"] == "ready":
             candidate.update(status="incomplete", reason=event["detail"])
-    elif prior and (key in pool["pending_reviews"] or prior.get("status") in {"approved", "rejected", "duplicate"}):
+    elif (key in pool["pending_reviews"] or prior and prior.get("status") in {"approved", "rejected", "duplicate"}
+          and not recheck and not prior.get("recheck_pay_on_sighting")):
         return
     if kind == "card_excluded":
         if key in plan["unread"]:
@@ -406,16 +411,26 @@ def _merge(flow, lane, event):
         s.get("card_exclusions", {}).pop(key, None)
         jd = {**job, **event["jd"], "surface_info": job, "index": 1}
         jd["salary"] = jd.get("salary_decrypted") or jd.get("salary") or job.get("salary")
-        pool["pending_reviews"][key] = {"jd": jd, "review_source": source}
+        snapshot = {"jd": jd, "review_source": source}
         if signature:
-            pool["pending_reviews"][key]["jd_fingerprint"] = signature
+            snapshot["jd_fingerprint"] = signature
+        if scoped_job and not recheck:
+            # A legacy peer can supply comparison evidence, but cannot decide the requested recheck.
+            retry.setdefault("peer_review", snapshot)
+            return
+        pool["pending_reviews"][key] = snapshot
+        return snapshot
     else:
         raise ValueError("无效的并行页面读取结果：" + kind)
 
 
 def _schedule(flow):
     s, pool = flow.s, flow.s["parallel"]
-    if s.get("drain_approved") and not s["cross_page"].get("retry"):
+    if s["cross_page"].get("retry") and s["round_plan"].get("subagent_count") and not s.get("subagent_wave"):
+        # A withdrawn legacy wave can leave an unresolved review outside its private queue.
+        s.update(phase="parallel_discovery", jd_batch_stage=None)
+        return
+    if (s.get("drain_approved") or s["cross_page"].get("early_delivery")) and not s["cross_page"].get("retry"):
         tiers.advance(flow)
         return
     if tiers.offer_stream(flow):
@@ -551,7 +566,7 @@ def recheck_safety(flow):
         return page
 
 
-def prepare_sources(flow, keywords, *, suspended=None):
+def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False):
     s = flow.s
     lanes = s["parallel"]["lanes"]
     ready = []
@@ -579,6 +594,8 @@ def prepare_sources(flow, keywords, *, suspended=None):
         except BrowserError as exc:
             if exc.code not in LOCAL_STOPS:
                 _remember_stop(flow, lane, exc)
+            if single_recheck:
+                raise
             _unavailable(flow, lane, exc.code, str(exc))
         else:
             ready.append(kw)
@@ -588,7 +605,7 @@ def prepare_sources(flow, keywords, *, suspended=None):
     return ready
 
 
-def accept_observation(flow, keyword, cursor, observation):
+def accept_observation(flow, keyword, cursor, observation, *, recheck=False):
     s = flow.s
     lanes = s["parallel"]["lanes"]
     old = lanes[keyword]
@@ -615,9 +632,10 @@ def accept_observation(flow, keyword, cursor, observation):
         kind = observation["kind"]
         counts[kind] = counts.get(kind, 0) + 1 + len(observation.get("reused_jobs", ()))
     lanes[keyword] = cursor
-    _merge(flow, cursor, observation)
+    staged = _merge(flow, cursor, observation, recheck=recheck)
     for job in observation.get("reused_jobs", ()):
         _merge(flow, cursor, {"kind": "review_reused", "job": job})
+    return staged
 
 
 def discover(flow):

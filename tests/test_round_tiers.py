@@ -107,6 +107,20 @@ class RoundTiers(unittest.TestCase):
     def _identity_error():
         raise BrowserError("job_identity_unverified", "registered title changed")
 
+    def test_unavailable_conflict_source_holds_one_job_and_platform_gates_still_stop(self):
+        self.s["round_plan"] = {"subagent_count": 1}
+        job = self.stage("shared", "先序")
+        source = tiers.review_source(self.s, job)
+        self.plan["conflicts"]["shared"] = [source, dict(source, source_tab_id=4)]
+        self.flow.restore_candidate_source = Mock(side_effect=BrowserError("stale_page", "source unavailable"))
+        self.assertEqual("source unavailable", tiers.recheck_conflict(self.flow, "shared"))
+        self.assertIn("shared", self.plan["conflicts"])
+        self.assertEqual("stale_page", self.plan["unread"]["shared"]["retry_deferred"])
+        self.flow.restore_candidate_source.side_effect = BrowserError("risk_control", "verification required")
+        with self.assertRaises(BrowserError) as blocked:
+            tiers.recheck_conflict(self.flow, "shared")
+        self.assertEqual("risk_control", blocked.exception.code)
+
     def test_uncertified_page_and_unidentified_job_prevent_downgrade(self):
         self.stage("lower", "后序")
         self.end(verified=False)

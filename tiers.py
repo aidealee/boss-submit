@@ -157,7 +157,8 @@ def validate_decision(state, decision):
 def note_screened(state, key, *, card=False, new_top=False):
     """Increment once per distinct, conclusively screened job for this round."""
     plan = state.get("cross_page")
-    if not plan or not plan.get("discovery_policy") or plan.get("retry"):
+    if (not plan or not plan.get("discovery_policy") or
+            (plan.get("retry") or {}).get("job", {}).get("jobId") == key):
         return
     inspected = plan.setdefault("condition_ids", {})
     keyword = state["page"]["current_keyword"]
@@ -369,8 +370,9 @@ def operation_id(state, job_id):
 
 def review_source(state, job):
     retry = state["cross_page"].get("retry")
-    if retry:
-        return retry
+    if (not state.get("round_plan", {}).get("subagent_count") and retry and retry["job"]["jobId"] == job.get("jobId") and
+            (retry["source_tab_id"], retry["source_url"]) == (job.get("source_tab_id"), job.get("source_url"))):
+        return {**retry, "job": deepcopy(job)}
     return {"job": deepcopy(job), "page_type": state["page"]["page_type"],
             "keyword": state["page"]["current_keyword"], "source_url": job.get("source_url"),
             "source_tab_id": job.get("source_tab_id"), "bridge_session": state["bridge_session"],
@@ -506,6 +508,10 @@ def end_window(flow):
     if retry is not None:
         from job_review import restore_cursor
         saved = restore_cursor(flow)
+        if state.get("parallel"):
+            from parallel_coordinator import _schedule
+            _schedule(flow)
+            return
         if saved and not state.get("drain_approved") and saved.get("jd_batch_stage") == "stream":
             continue_stream(flow)
             return
@@ -660,12 +666,17 @@ def recheck_conflict(flow, key):
     sources = plan["conflicts"][key]
     evidence = []
     verified = []
+    def deferred(reason, code="job_identity_unverified"):
+        if state.get("round_plan", {}).get("subagent_count"):
+            plan["unread"][key] = dict(sources[0], reason=reason, retry_deferred=code)
+        return reason
+
     # A stale name on the first source is not authoritative. Each live source
     # must match a previously observed identity for this ID and agree on the JD.
     for source in sources:
-        flow.restore_candidate_source(source)
         job = source["job"]
         try:
+            flow.restore_candidate_source(source)
             try:
                 jd = flow.browser().read_complete(job)
             except BrowserError as exc:
@@ -675,21 +686,22 @@ def recheck_conflict(flow, key):
                 # must match another identity we actually recorded for this job.
                 mounted = flow.browser().align_card({"jobId": key})
                 if not isinstance(mounted, dict) or mounted.get("jobId") != key:
-                    return str(exc)
+                    return deferred(str(exc), exc.code)
                 names = tuple(display_name_key(mounted.get(k)) for k in ("title", "company"))
                 known = {tuple(display_name_key(row["job"].get(k)) for k in ("title", "company")) for row in sources}
                 if not all(names) or names not in known or names == tuple(display_name_key(job.get(k)) for k in ("title", "company")):
-                    return str(exc)
+                    return deferred(str(exc), exc.code)
                 job = dict(job, title=mounted["title"], company=mounted["company"])
                 jd = flow.browser().read_complete(job)
         except BrowserError as exc:
-            if exc.code in {"incomplete_jd", "job_identity_unverified", "stale_job"}:
-                return str(exc)
+            if exc.code in {"incomplete_jd", "job_identity_unverified", "stale_job", "stale_page", "empty_list",
+                            "wrong_landing", "page_filter_unverified", "page_timeout"}:
+                return deferred(str(exc), exc.code)
             raise
         verified.append(dict(source, job=job))
         evidence.append(dict(jd, salary=jd.get("salary_decrypted") or jd.get("salary")))
     if any(not same_reviewed_job(evidence[0], item) for item in evidence[1:]):
-        return "各来源重新读取的岗位、账号、职责或审核字段仍不一致。"
+        return deferred("各来源重新读取的岗位、账号、职责或审核字段仍不一致。")
     del plan["conflicts"][key]
     plan["candidates"].pop(key, None)
     plan["unread"][key] = verified[0]
@@ -721,6 +733,8 @@ def resume(flow):
     for blocker in blockers:
         key = blocker.get("jobId")
         source = plan["unread"].get(key)
+        if not job_id and (source or {}).get("retry_deferred"):
+            continue
         if blocker["kind"] == "identity_conflict":
             reason = recheck_conflict(flow, key)
             if reason:
@@ -730,12 +744,8 @@ def resume(flow):
         if not source and blocker["kind"] == "incomplete":
             source = plan["candidates"].get(key)
         if source:
-            plan["retry"] = {k: deepcopy(source[k]) for k in
-                             ("job", "page_type", "keyword", "source_url", "source_tab_id",
-                              "bridge_session", "borrowed_tab", "account_name")}
-            state.update(phase="queue", jd_batch_stage="review", queue=[source["job"]], jd_batch_reviews={},
-                         jd_delivery_order=[], processed=[], next_index=1, current_index=0,
-                         decision=None, current_jd=None)
+            from job_review import queue_retry
+            queue_retry(state, source)
             return
 
 

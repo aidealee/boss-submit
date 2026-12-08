@@ -1,13 +1,15 @@
 """Registered workers keep independent leases while the parent alone selects delivery."""
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import patch
 
 from browser import Browser, BrowserError
 from scripts.serial_loop import parser, serve_pump
-from storage import exclusive, file_stamp, write_json
-from subagent_worker import mailbox, revoke
+from storage import Checkpoint, exclusive, file_stamp, read_json, write_json
+from subagent_worker import _digest, create_ticket, mailbox, revoke
 import test_dot_inbox as fixture
 from test_round_workflow import DUTIES, FIRST, LATER
 import test_round_workflow as serial_fixture
@@ -38,6 +40,154 @@ class RollingSubagents(unittest.TestCase):
 
     def pump(self, *args):
         return self.step("subagent-pump", "--wave-id", self.wave, *args)
+
+    def start_recheck(self, peer_job="next-two"):
+        self.bridge.pages = {"alpha": ["one", "next-one"], "beta": ["two", peer_job]}
+        initial = self.start(goal=5)
+        for ticket in initial:
+            self.review(ticket)
+        self.pump("--drain")
+        self.step("recheck-job", "--job-id", "one", "--reason", "Clarified duties")
+        group = self.step("subagent-dispatch")
+        self.wave = group["wave_id"]
+        ticket, = group["tickets"]
+        return ticket
+
+    def test_recheck_waits_for_only_the_named_job_then_releases_the_discovery_queue(self):
+        ticket = self.start_recheck()
+        self.assertEqual("one", ticket["recheck_job_id"])
+        before = self.state["parallel"]["lanes"]
+        self.assertEqual([], self.pump()["renewed_slots"])
+        self.assertEqual([ticket], self.step("resume")["tickets"])
+        self.assertEqual([ticket], self.pump()["tickets"])
+        self.assertEqual(before, self.state["parallel"]["lanes"])
+        self.review(ticket)
+        self.assertTrue(self.pump()["drained"])
+        self.assertNotIn("retry", self.state["cross_page"])
+        self.assertEqual("approved", self.state["jd_reviews"]["one"]["status"])
+        self.assertEqual(before["alpha"]["pending"], self.state["parallel"]["lanes"]["alpha"]["pending"])
+        next_wave = self.step("subagent-dispatch")
+        self.assertCountEqual(["alpha", "beta"], [t["keyword"] for t in next_wave["tickets"]])
+        self.assertFalse(self.bridge.contacts)
+
+    def legacy_mixed_recheck(self, peer_job="next-two"):
+        self.start_recheck(peer_job)
+        cp = Checkpoint(self.root)
+        wave = cp.state["subagent_wave"]
+        wave.pop("draining")
+        target, = wave["tickets"]
+        other = create_ticket(SimpleNamespace(root=self.root, cp=cp, s=cp.state, args=SimpleNamespace(daemon_url=None)),
+                              wave=self.wave, slot=2, lane=cp.state["parallel"]["lanes"]["beta"],
+                              renewal=True, agent_id="fixture-child-2")
+        wave["tickets"].append(other)
+        # Rebuild the 2.4.0 contract, where the original one-job cursor is the scope evidence.
+        for ticket in wave["tickets"]:
+            path = Path(ticket["ticket"])
+            request = read_json(path)
+            request["handle"].pop("recheck_job_id")
+            ticket.pop("recheck_job_id")
+            write_json(path, request)
+            ticket["assignment_sha256"] = _digest(request)
+        cp.save()
+        return target, other
+
+    def test_legacy_recheck_wave_imports_discovery_from_its_own_ticket(self):
+        target, other = self.legacy_mixed_recheck()
+        self.review(other)
+        self.assertEqual([target], self.pump()["tickets"])
+        review = self.state["jd_reviews"]["next-two"]["review_source"]
+        self.assertEqual(("next-two", "beta", other["tab_id"]),
+                         (review["job"]["jobId"], review["keyword"], review["source_tab_id"]))
+        self.assertEqual([], self.state["parallel"]["lanes"]["beta"]["pending"])
+        self.assertIn("retry", self.state["cross_page"])
+        self.review(target)
+        self.assertTrue(self.pump()["drained"])
+        self.assertNotIn("retry", self.state["cross_page"])
+        self.assertEqual("alpha", self.state["jd_reviews"]["one"]["review_source"]["keyword"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_ordinary_peer_with_same_job_id_cannot_complete_a_named_recheck(self):
+        target, other = self.legacy_mixed_recheck(peer_job="one")
+        original = self.bridge.dom
+        def changed(tid, op, args):
+            result = original(tid, op, args)
+            if tid == other["tab_id"] and op == "detail":
+                result["jd_text"] += " Extra fixture duties."
+                result["full_text"] = result["jd_text"]
+            return result
+        with patch.object(self.bridge, "dom", side_effect=changed):
+            self.review(other)
+        self.pump()
+        self.assertFalse(self.state["job_requirements"]["one"].get("completed"))
+        self.assertEqual("incomplete", self.state["cross_page"]["candidates"]["one"]["status"])
+        self.review(target)
+        self.pump()
+        self.assertNotIn("retry", self.state["cross_page"])
+        self.assertEqual("incomplete", self.state["jd_reviews"]["one"]["status"])
+        self.assertEqual({"alpha", "beta"}, {s["keyword"] for s in self.state["cross_page"]["conflicts"]["one"]})
+        self.assertFalse(self.bridge.contacts)
+
+    def test_lost_recheck_job_preserves_other_work_and_holds_only_its_approval(self):
+        ticket = self.start_recheck()
+        self.bridge.pages["alpha"] = ["next-one"]
+        dom = self.bridge.dom
+        with patch.object(self.bridge, "dom", side_effect=lambda tid, op, args: {} if op == "restore_list" else dom(tid, op, args)):
+            self.review(ticket)
+        self.assertTrue(self.pump()["drained"])
+        state = self.state
+        self.assertNotIn("retry", state["cross_page"])
+        self.assertEqual("incomplete", state["jd_reviews"]["one"]["status"])
+        self.assertNotEqual("parked", state["parallel"]["lanes"]["alpha"]["status"])
+        self.assertEqual("ready", state["cross_page"]["candidates"]["two"]["status"])
+        self.assertEqual("subagent-dispatch", self.step("resume")["next"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_scoped_result_from_retired_binding_never_replaces_the_discovery_cursor(self):
+        ticket = self.start_recheck()
+        self.review(ticket)
+        cp = Checkpoint(self.root)
+        lane = cp.state["parallel"]["lanes"]["alpha"]
+        lane.update(status="parked", code="coverage_unverified", reason="Unverified frontier")
+        lane["target"]["released"] = True
+        before = lane["pending"]
+        cp.save()
+        self.assertTrue(self.pump()["drained"])
+        state = self.state
+        self.assertNotIn("retry", state["cross_page"])
+        self.assertFalse(state["job_requirements"]["one"].get("completed"))
+        self.assertEqual("incomplete", state["jd_reviews"]["one"]["status"])
+        self.assertEqual(before, state["parallel"]["lanes"]["alpha"]["pending"])
+        self.assertEqual("coverage_unverified", state["parallel"]["lanes"]["alpha"]["code"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_cancel_preserves_signed_platform_incident_after_source_cursor_was_lost(self):
+        first, _ = self.start()
+        self.bridge.failures[self.bridge.pages[first["keyword"]][0]] = "risk_control"
+        self.assertEqual("risk_control", self.worker(first, "read")["code"])
+        cp = Checkpoint(self.root)
+        del cp.state["parallel"]["lanes"][first["keyword"]]
+        cp.save()
+        halted = self.step("subagent-cancel", "--reason", "Stop these workers")
+        self.assertEqual("risk_control", halted["code"])
+        pool = self.state["parallel"]
+        self.assertEqual(first["keyword"], pool["safety_source"])
+        self.assertEqual(first["tab_id"], pool["lanes"][first["keyword"]]["incident_tab"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_missing_discovery_cursor_and_failed_worker_do_not_discard_peer_review(self):
+        first, second = self.start()
+        completed = self.review(second)
+        cp = Checkpoint(self.root)
+        del cp.state["parallel"]["lanes"][first["keyword"]]
+        cp.save()
+        path = self.root / "returned.json"
+        failed = {"slot": first["slot"], "agent_id": "fixture-child-1", "status": "failed", "reason": "Worker ended"}
+        write_json(path, {"wave_id": self.wave, "agents": [failed, completed]})
+        self.step("subagent-join", "--agents-file", str(path))
+        lane = self.state["parallel"]["lanes"][first["keyword"]]
+        self.assertEqual(("parked", first["tab_id"]), (lane["status"], lane["target"]["tab_id"]))
+        self.assertEqual(second["keyword"], self.state["jd_reviews"]["high"]["review_source"]["keyword"])
+        self.assertFalse(self.bridge.contacts)
 
     def test_cancel_interrupted_after_fencing_completed_tickets_cannot_renew(self):
         tickets = self.start()

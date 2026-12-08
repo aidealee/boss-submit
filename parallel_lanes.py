@@ -351,7 +351,8 @@ def _same_surface(old, job):
 
 def reviewed_card(review, job):
     """A committed full review can be reused only for the same observable job."""
-    if not review or review.get("status") not in {"approved", "rejected", "duplicate"} or not review.get("duties_evidence"):
+    if (not review or review.get("recheck_pay_on_sighting")
+            or review.get("status") not in {"approved", "rejected", "duplicate"} or not review.get("duties_evidence")):
         return False
     return _same_surface((review.get("review_source") or {}).get("job") or {}, job)
 
@@ -516,7 +517,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if old and any(display_name_key(old.get(k)) != display_name_key(job.get(k)) for k in ("title", "company")):
             driver.card_exclusions.pop(job_id)
             raise BrowserError("job_identity_unverified", "同一岗位的来源名片与先前登记的名称或公司冲突")
-        match = card_match(job, rules) if rules and job_id not in forced else None
+        match = card_match(job, rules) if rules and job_id not in forced and not (prior or {}).get("recheck_pay_on_sighting") else None
         if match and (not old or (old["rule"], old["evidence"]) == (match["rule"], match["evidence"])):
             try:
                 current = driver.align_card(job)

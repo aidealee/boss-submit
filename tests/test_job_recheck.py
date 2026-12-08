@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import test_round_workflow as fixture
 import test_native_subagents as native
-from storage import write_json
+import test_parallel_discovery as parallel
+from ledger import Ledger
+from storage import Checkpoint, write_json
 import policy
 
 
@@ -93,6 +95,33 @@ class JobRecheck(unittest.TestCase):
         self.assertEqual([key], [jid for action, jid, _ in self.site.events if action == "contact"])
 
 
+class ThreadedJobRecheck(unittest.TestCase):
+    setUp = parallel.ParallelDiscovery.setUp
+    step = parallel.ParallelDiscovery.step
+    state = parallel.ParallelDiscovery.state
+    start = parallel.ParallelDiscovery.start
+
+    def test_job_retry_returns_to_another_pending_review(self):
+        self.start()
+        for _ in range(4):
+            self.step("parallel-discover")
+            if self.state["phase"] == "judgment":
+                break
+        previous = self.state["parallel"]["pending_reviews"]
+        key = self.state["current_jd"]["jobId"]
+        self.assertGreater(len(previous), 1)
+        self.step("recheck-job", "--job-id", key, "--reason", "Read the complete duties again.")
+        self.assertEqual(key, self.step("read")["job"]["jobId"])
+        path = self.root / "decision.json"
+        write_json(path, fixture.RoundWorkflow.approval(key))
+        self.step("write-decision", "--decision-file", str(path))
+        self.step("decide")
+        self.assertNotIn("retry", self.state["cross_page"])
+        self.assertEqual("judgment", self.state["phase"])
+        self.assertIn(self.state["current_jd"]["jobId"], previous.keys()-{key})
+        self.assertFalse(self.bridge.contacts)
+
+
 class NativeJobRecheck(unittest.TestCase):
     setUp = native.NativeSubagents.setUp
     state = native.NativeSubagents.state
@@ -102,6 +131,59 @@ class NativeJobRecheck(unittest.TestCase):
     worker = native.NativeSubagents.worker
     review = native.NativeSubagents.review
     join = native.NativeSubagents.join
+
+    def interrupt_retry(self, source):
+        cp = Checkpoint(self.root)
+        cp.state["cross_page"]["retry"] = source
+        cp.state.update(phase="parallel_discovery", jd_batch_stage=None, queue=[], next_index=0,
+                        current_index=0, current_jd=None, decision=None)
+        cp.save()
+
+    def test_withdrawn_legacy_wave_keeps_a_completed_rejection_and_prior_receipt(self):
+        self.start()
+        self.discover_all()
+        key = "high"
+        self.step("recheck-job", "--job-id", key, "--reason", "Check for an already-reviewed opening.")
+        source = self.state["cross_page"]["retry"]
+        wave = self.step("subagent-dispatch")
+        ticket, = wave["tickets"]
+        self.worker(ticket, "read")
+        verdict = fixture.RoundWorkflow.approval(key) | {"decision": "REJECT", "reason": "Documented overlap."}
+        result = self.worker(ticket, "submit", decision=verdict)
+        self.join(wave, [{"slot": ticket["slot"], "agent_id": f"fixture-child-{ticket['slot']}",
+                          "receipt": result["receipt"]}])
+        cp = Checkpoint(self.root)
+        cp.state["round_target"] = 2
+        cp.save()
+        ledger = Ledger(self.root)
+        receipt = ledger.record(cp.state["session_id"], {"jobId": "recorded"}, "success",
+                                round_id=cp.state["round_id"], operation_id="confirmed-operation",
+                                receipt={"evidence_kind": "delivery_notice", "evidence": "消息已发送"})
+        self.interrupt_retry(source)
+        reviews = self.state["jd_reviews"]
+        self.assertEqual("resume", self.step("status")["next"])
+        resumed = self.step("resume")
+        self.assertEqual(1, resumed["round_confirmed"])
+        self.assertNotIn("retry", self.state["cross_page"])
+        self.assertEqual("delivery", self.state["jd_batch_stage"])
+        self.assertNotEqual(key, self.state["queue"][0]["jobId"])
+        self.assertEqual(reviews, self.state["jd_reviews"])
+        self.assertEqual(receipt, ledger.get_operation("confirmed-operation"))
+        self.assertFalse(self.bridge.contacts)
+
+    def test_withdrawn_unanswered_legacy_retry_queues_only_its_original_job(self):
+        self.start()
+        self.discover_all()
+        self.step("recheck-job", "--job-id", "high", "--reason", "Read the updated duties.")
+        source = self.state["cross_page"]["retry"]
+        self.interrupt_retry(source)
+        self.assertEqual("subagent-dispatch", self.step("subagent-dispatch")["next"])
+        self.assertEqual(["high"], [job["jobId"] for job in self.state["queue"]])
+        wave = self.step("subagent-dispatch")
+        ticket, = wave["tickets"]
+        self.assertEqual(source["keyword"], ticket["keyword"])
+        self.assertEqual("high", self.worker(ticket, "read")["job"]["jobId"])
+        self.assertFalse(self.bridge.contacts)
 
     def test_one_worker_rereads_one_job_and_returns_to_approved_list(self):
         self.start()

@@ -205,6 +205,75 @@ class RoundWorkflow(unittest.TestCase):
         self.assertEqual(QUERY, self.state["target_page"]["keyword"])
         self.assertEqual([], self.contacts())
 
+    def old_button_stop(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+        self.start()
+        cp = Checkpoint(self.root)
+        s = cp.state
+        s.pop("message_receipts_checked")
+        s.update(phase="halted", halted_from="tier_done", stop_reason="target_reached", target_met=True)
+        ledger = Ledger(self.root)
+        for key, evidence in (("weak", "contact_transition"), ("strong", "delivery_notice")):
+            row = ledger.record(s["session_id"], {"jobId": key}, "success", operation_id=key,
+                                round_id=s["round_id"], receipt={"evidence_kind": evidence})
+            if key == "weak":
+                row["status"] = "success"
+                with closing(sqlite3.connect(ledger.database)) as db, db:
+                    db.execute("UPDATE records SET outcome='success', payload=? WHERE operation_id=?",
+                               (json.dumps(row), key))
+            s["results"].append(dict(jobId=key, status="success", operation_id=key))
+            s["cross_page"]["candidates"][key] = dict(job={"jobId": key}, tier=FIRST, status="confirmed",
+                                                      operation_id=key, priority=1)
+        cp.save(refresh_views=False)
+        return ledger
+
+    def test_old_goal_stop_reconciles_only_the_unverified_message(self):
+        self.old_button_stop()
+        events = list(self.site.events)
+        status = self.step("status")
+        self.assertEqual((1, 1, False, "reconcile"), (status["round_confirmed"], status["remaining"],
+                                                      status["target_met"], status["next"]))
+        self.assertEqual("success", self.state["results"][0]["status"])  # status did not change the file
+        for command in ("resume", "finish", "init"):
+            self.assertEqual([{"jobId": "weak", "operation_id": "weak"}], self.step(command)["pending"])
+            self.assertEqual("unconfirmed", self.state["cross_page"]["candidates"]["weak"]["status"])
+            self.assertEqual("confirmed", self.state["cross_page"]["candidates"]["strong"]["status"])
+        self.assertEqual("weak", self.step("reconcile")["pending"][0]["operation_id"])
+        logged = self.step("reconcile", "--job-id", "weak", "--operation-id", "weak",
+                           "--outcome", "success", "--reason", "Verified the posted message.")
+        self.assertEqual((2, "finish"), (logged["round_confirmed"], logged["next"]))
+        self.assertEqual("confirmed", self.state["cross_page"]["candidates"]["weak"]["status"])
+        self.assertEqual(events, self.site.events)
+
+    def test_unrelated_stop_closed_round_and_previously_reviewed_message_are_preserved(self):
+        ledger = self.old_button_stop()
+        cp = Checkpoint(self.root)
+        cp.state.update(stop_reason="risk_control", target_met=False, stop_manual=True)
+        cp.save(refresh_views=False)
+        self.assertEqual("risk_control", self.step("status")["stop_reason"])
+        cp.state.update(phase="finished", ended_explicitly=True)
+        cp.save(refresh_views=False)
+        self.assertEqual("init", self.step("resume")["next"])
+        cp.state.update(phase="halted", ended_explicitly=False, stop_reason="target_reached", target_met=True)
+        cp.save(refresh_views=False)
+        ledger.review_attempt("weak", "success", "Verified this message before reopening the checkpoint.")
+        status = self.step("status")
+        self.assertEqual((2, True, "finish"), (status["round_confirmed"], status["target_met"], status["next"]))
+
+    def test_manually_failed_old_click_does_not_reopen_discovery_or_send(self):
+        ledger = self.old_button_stop()
+        events = list(self.site.events)
+        self.assertEqual("reconcile", self.step("resume")["next"])
+        self.step("reconcile", "--job-id", "weak", "--operation-id", "weak",
+                  "--outcome", "failed", "--reason", "No outbound message in the original conversation.")
+        result = self.step("resume")
+        self.assertEqual(("halted", 1, [], "end-round"),
+                         (result["phase"], result["round_confirmed"], result["pending"], result["next"]))
+        self.assertEqual("failed", ledger.get_operation("weak/review")["status"])
+        self.assertEqual(events, self.site.events)
+
     def test_raise_only_replacement_budget_keeps_saved_jds_and_legacy_scope(self):
         self.plan["cross_page_priority"].update(keywords=[], recommendation_only=True, recommendation_replacement_limit=0)
         write_json(self.criteria, self.plan)

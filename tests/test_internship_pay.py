@@ -1,7 +1,14 @@
 """Exercise daily-pay screening with fictional jobs and a local browser substitute."""
 import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from types import SimpleNamespace
 
-from policy import decision_override, normalize_profile, rule_screen, approval_reject_reason
+from full_jd import refresh_pay_review_cache
+from ledger import Ledger
+from workflow import Workflow
+
+from policy import apply_review_policy, decision_override, normalize_profile, rule_screen, approval_reject_reason
 
 
 CARD = {"jobId": "fixture-modeling", "title": "模型评估工程师", "company": "示例计算研究中心",
@@ -31,6 +38,78 @@ class InternshipScreening(unittest.TestCase):
             with self.subTest(heading=heading):
                 self.assertEqual("REVIEW", rule_screen(job, self.profile)["verdict"])
                 self.assertEqual("", decision_override(job, self.profile, body, {"decision": "APPROVE"}))
+
+    def test_options_for_this_role_and_prospective_attendance_across_the_whole_jd(self):
+        for body in (
+                "团队简介\n我们开发软件。\n" + CARD["title"] + "（平台组）（全职和实习转正）\n【岗位职责】\n" + DUTIES,
+                "工作类型：全职 / 带薪实习。\n" + DUTIES,
+                DUTIES + "\n任职要求\n2. 每周实习 3 天及以上、能连续到岗者优先。",
+                DUTIES + "\n能够每周至少实习四天，持续到岗。",
+                DUTIES + "\n可每周实习 2 至 3 天者优先。"):
+            with self.subTest(body=body):
+                job = detail(CARD, jd_text=body)
+                self.assertNotEqual("REJECT", rule_screen(job, self.profile)["verdict"])
+                self.assertEqual("", approval_reject_reason(CARD, self.profile, job, {"decision": "APPROVE"}))
+
+    def test_another_position_past_attendance_and_explicit_restrictions_do_not_qualify(self):
+        for body in (
+                "往期岗位\n别的职位（全职或实习）\n【岗位职责】\n" + DUTIES,
+                "过往履历\n" + CARD["title"] + "（实习）\n参与过多个团队。\n" + DUTIES,
+                DUTIES + "\n曾每周实习 3 天及以上者优先。",
+                DUTIES + "\n曾在研发组工作，每周实习三天。",
+                DUTIES + "\n过往实习经历：\n每周实习三天以上。",
+                DUTIES + "\n2. 每周实习 3 天及以上的经历须能提供证明。",
+                CARD["title"] + "（实习）（兼职）\n岗位职责\n" + DUTIES,
+                "岗位性质：全职或实习。\n本岗位不接受实习。\n" + DUTIES):
+            with self.subTest(body=body):
+                job = detail(CARD, jd_text=body)
+                self.assertEqual("非月薪", rule_screen(job, self.profile)["rule"])
+
+    def test_identified_daily_internship_retains_round_pay_judgment(self):
+        job = detail(CARD, jd_text=DUTIES + "\n每周实习三天以上者优先。")
+        sub = {key: {"verdict": "PASS", "evidence": DUTIES} for key in ("function", "direction")}
+        for salary_verdict, expected in (("PASS", "APPROVE"), ("REJECT", "REJECT"), ("UNKNOWN", "REJECT")):
+            with self.subTest(salary_verdict=salary_verdict):
+                proposal = {"decision": "APPROVE", "priority": 1,
+                            "sub": dict(sub, salary={"verdict": salary_verdict, "evidence": CARD["salary"]})}
+                effective, gate = apply_review_policy(CARD, self.profile, job, proposal)
+                self.assertEqual(expected, effective["decision"])
+                self.assertEqual(salary_verdict, gate["sub_report"]["salary"]["verdict"])
+
+    def test_old_review_cache_is_expired_only_with_attributable_rule_evidence(self):
+        with TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory))
+            state = {"session_id": "session", "round_id": "round", "jd_reviews": {}}
+            for key in ("affected", "unknown_type", "contact_pending", "human", "later_human"):
+                job = detail(CARD, jobId=key, jd_text=DUTIES if key == "unknown_type" else DUTIES + BENEFIT)
+                reason = "非月薪（" + CARD["salary"] + "）"
+                state["jd_reviews"][key] = dict(CARD, jobId=key, status="rejected", reason=reason)
+                ledger.record("session", job, "rejected", "REJECT", reason, round_id="round",
+                              decision_source="semantic" if key == "human" else "rule")
+                if key == "contact_pending":
+                    ledger.record("session", job, "unknown", "APPROVE", round_id="round")
+                if key == "later_human":
+                    ledger.record("session", job, "rejected", "REJECT", reason, round_id="round", decision_source="semantic")
+            refresh_pay_review_cache(state, ledger)
+            self.assertEqual(["affected"], [key for key, row in state["jd_reviews"].items() if row.get("recheck_pay_on_sighting")])
+            self.assertTrue(all(row["status"] == "rejected" for row in state["jd_reviews"].values()))
+
+    def test_serial_contact_operation_preserves_original_attempts(self):
+        with TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory))
+            job = detail(CARD, jd_text=DUTIES + BENEFIT)
+            reason = "非月薪（" + CARD["salary"] + "）"
+            for idx, old in enumerate(("rejected", "unknown", "success", "failed"), 1):
+                session = f"serial-{idx}"
+                state = {"session_id": session, "job_requirements": {}, "phase": "decide",
+                         "jd_batch_stage": "delivery", "next_index": 1, "page": {"pages_processed": 1},
+                         "batch": {"batch_num": 1}}
+                flow = SimpleNamespace(s=state, ledger=ledger, job=lambda: job)
+                base = session + "/1/1/1"
+                ledger.record(session, job, old, "REJECT" if old == "rejected" else "APPROVE", reason,
+                              operation_id=base, decision_source="rule")
+                self.assertEqual(base + "/employment-recheck" if old == "rejected" else base,
+                                 Workflow.operation_id(flow))
 
     def test_heading_requires_a_role_and_only_the_first_nonempty_line_is_eligible(self):
         for body in ("曾任模型实习生\n" + DUTIES, "负责带教模型实习生\n" + DUTIES,

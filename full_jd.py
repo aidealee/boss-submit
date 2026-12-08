@@ -3,13 +3,45 @@ from collections import Counter
 import tiers
 import job_review
 
-from browser import BrowserError, MissingCardError, approved_detail_matches, display_name_key
-from policy import apply_review_policy, salary_bounds, validate_full_jd_decision, validate_immediate_match
+from browser import BrowserError, MissingCardError, approved_detail_matches, display_name_key, review_fingerprint
+from policy import (apply_review_policy, outdated_internship_rejection, salary_bounds,
+                    validate_full_jd_decision, validate_immediate_match)
+
+
+def refresh_pay_review_cache(state, ledger):
+    """Keep historical verdicts; expire only proven obsolete pay exclusions on the next sighting."""
+    if not state.get("session_id") or state.get("employment_review_version"):
+        return
+    reviews = state.get("jd_reviews", {})
+    keys = {key for key, row in reviews.items()
+            if row.get("status") == "rejected" and str(row.get("reason") or "").startswith("非月薪（")}
+    if keys:
+        keys -= ledger.seen_job_ids(keys)
+        latest = {row["jobId"]: row for row in ledger.rejected_reviews(keys, state["session_id"])
+                  if row.get("round_id") == state.get("round_id")}
+        for record in latest.values():
+            prior = reviews[record["jobId"]]
+            if (prior["reason"] != record.get("reason") or prior.get("source_url") != record.get("source_url")
+                    or any(display_name_key(prior.get(k)) != display_name_key(record.get(k)) for k in ("title", "company"))):
+                continue
+            # The ledger fills absent card fields with empty strings. Reconstruct
+            # the original surface shape when an older review has a JD fingerprint.
+            expected = prior.get("jd_fingerprint")
+            if expected and expected != review_fingerprint(record):
+                card = (prior.get("review_source") or {}).get("job", {})
+                original = {k: v for k, v in record.items() if v != "" or k in card}
+                if expected != review_fingerprint(original):
+                    continue
+            if outdated_internship_rejection(record):
+                prior["recheck_pay_on_sighting"] = True
+    state["employment_review_version"] = 1
 
 
 def upgrade_checkpoint(state, ledger, *, reconciled=False):
     """Promote unfinished card queues without reusing their approvals or changing operation IDs."""
     phase = state.get("phase")
+    if phase and phase != "finished":
+        refresh_pay_review_cache(state, ledger)
     if (not phase or phase == "finished" or state.get("screening_mode") == "full_jd_first"
             or state.get("inflight") or (phase == "sending" and not reconciled)):
         return False
@@ -170,11 +202,16 @@ def build_queue(flow):
             continue
         if tiers.enabled(state) and tiers.conflicting_card(state, reviews.get(key), card):
             continue
+        prior = reviews.get(key)
         if key in seen:
+            if (prior or {}).get("recheck_pay_on_sighting") and state["jd_batch_reviews"].get(key, {}).get("status") == "rejected":
+                index = next(i for i, previous in enumerate(queue) if previous["jobId"] == key)
+                queue[index] = dict(card, page_index=index + 1)
+                del state["jd_batch_reviews"][key]
             continue
         seen.add(key)
-        prior = reviews.get(key)
-        if prior and (prior["status"] != "incomplete" or prior["page"] == page_number(state)):
+        if (prior and not prior.get("recheck_pay_on_sighting")
+                and (prior["status"] != "incomplete" or prior["page"] == page_number(state))):
             continue
         queue.append(dict(card, page_index=len(queue) + 1))
     state["jd_batch_stage"] = "review"
@@ -215,7 +252,8 @@ def _advance(flow, *, observed_window):
                 prior = state.get("jd_reviews", {}).get(job["jobId"])
                 if (tiers.enabled(state) and not state["cross_page"].get("retry") and prior
                         and prior.get("page") != page_number(state)):
-                    if tiers.conflicting_card(state, prior, job) or prior["status"] != "incomplete":
+                    if (tiers.conflicting_card(state, prior, job) or
+                            prior["status"] != "incomplete" and not prior.get("recheck_pay_on_sighting")):
                         batch[job["jobId"]] = {"status": "reviewed_elsewhere"}
                         continue
                 state.update(next_index=index, phase="queue")
@@ -365,7 +403,10 @@ def archive_review(flow, job, jd, decision):
     if status == "approved":
         review.update(jd=jd, decision=decision)
     elif status == "rejected":
-        flow.commit(job, decision, "rejected", reason, flow.operation_id())
+        operation = flow.operation_id()
+        if state.get("jd_reviews", {}).get(job["jobId"], {}).get("recheck_pay_on_sighting"):
+            operation += "/employment-recheck"
+        flow.commit(job, decision, "rejected", reason, operation)
     record(flow, job["jobId"], job, status, reason, priority=decision.get("priority"),
            duties=decision["sub"]["function"]["evidence"])
     if instruction:

@@ -12,6 +12,36 @@ from storage import CHINA, RunLocked, exclusive, now, read_json, recheckable_pro
 PLATFORM = {"daily_limit", "risk_control", "auth_fail", "comm_limit", "account_mismatch"}
 
 
+def upgrade_button_receipts(flow):
+    """Correct only old approvals whose own stored operation lacked a message receipt."""
+    s = flow.s
+    if (not s.get("round_id") or s.get("message_receipts_checked") or s.get("inflight")
+            or s.get("ended_explicitly") or s.get("phase") == "finished"):
+        return
+    candidates = s.get("cross_page", {}).get("candidates", {})
+    operations = {r["operation_id"]: r["jobId"] for r in s.get("results", [])
+                  if r.get("operation_id") and r.get("jobId") and r.get("status") == "success"}
+    operations.update({c["operation_id"]: key for key, c in candidates.items()
+                       if c.get("operation_id") and c.get("status") == "confirmed"})
+    weak = flow.ledger.checkpoint_button_receipts(s["round_id"], operations)
+    s["message_receipts_checked"] = True
+    if not weak:
+        return
+    detail = "旧版只记录了沟通按钮变化。请核对该岗位 BOSS 会话中的实际发出消息。"
+    for result in s.get("results", []):
+        op = result.get("operation_id")
+        if result.get("status") == "success" and op in weak and weak[op] == result.get("jobId"):
+            result.update(status="unknown", detail=detail)
+    for op, key in weak.items():
+        candidate = candidates.get(key)
+        if candidate and candidate.get("operation_id") == op and candidate["status"] == "confirmed":
+            candidate.update(status="unconfirmed", reason=detail)
+    if (s.get("phase") == "halted" and s.get("stop_reason") == "target_reached" and s.get("target_met")
+            and flow.target_progress()["remaining"]):
+        s.update(target_met=False, stop_reason="message_receipt_recheck", stop_label="原轮回执待核",
+                 stop_detail=detail, receipt_recheck_ops=weak)
+
+
 def _end_wave(flow):
     """Fence a wave without needing a reply from an absent host agent."""
     state = flow.s

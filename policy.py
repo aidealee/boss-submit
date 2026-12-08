@@ -317,12 +317,22 @@ _ROLE_FIELD = (r"(?:(?:岗位|职位|工作|用工|雇佣)(?:性质|类型|形�
                r"|这是(?:一份|一个))\s*")
 _ROLE_START = r"(?:^|[\n。；;，,！？!?【〔（(])\s*(?:[-•·*]|\d{1,2}[、.])?\s*"
 _INTERN = r"(?:(?:暑期|寒假|暑假|日常|全职|全日制|带薪|长期|短期|在校生)\s*)*实习"
+_INTERN_OPTION = _INTERN + r"(?:生|岗位|岗)?(?:\s*转(?:正|全职))?"
+_REGULAR_OPTION = r"(?:全职|正式(?:员工|岗)?)"
+_OPTION_SEP = r"\s*(?:或(?:者)?|和|及|与|[/、&])\s*"
+_JOINT_OPTIONS = (rf"(?:{_REGULAR_OPTION}{_OPTION_SEP}{_INTERN_OPTION}|"
+                  rf"{_INTERN_OPTION}{_OPTION_SEP}{_REGULAR_OPTION})(?:\s*(?:均可|皆可))?")
+_OFFER_FIELD = re.compile(_ROLE_FIELD + _JOINT_OPTIONS + r"(?=\s*(?:$|[\n。;,，、)】]))")
+_TITLE_WITH_TAGS = re.compile(r"(?:(?:岗位名称|职位名称|招聘岗位|招聘职位)\s*:\s*)?"
+                              r"(?P<title>[^():\n]+?)\s*(?P<tags>(?:\([^()\n]+\)\s*)+)")
+_DUTIES_HEADER = re.compile(r"^\s*[【\[(]?\s*(?:岗位职责|职位职责|工作职责|职责描述|工作内容|任职要求|岗位要求)")
 _PART_TIME_ROLE = re.compile(
     _ROLE_FIELD + r"(?:远程|线下|线上|纯)?\s*兼职|"
     + _ROLE_START + r"(?:(?:本次|现)?(?:招募|招聘|诚聘|急招|只招|仅招)\s*(?:远程)?兼职|"
     r"(?:兼职(?:岗位|职位|岗)|(?:本|该|此)(?:岗位|职位|岗)\s*兼职)(?=[\s,，。:;；]|$))")
 _REGULAR_ROLE = re.compile(
-    r"(?:非|不是|不属于)实习(?:岗|职|生|$)|(?:不招(?:收|聘)?|不接受)实习生|"
+    r"(?:非|不是|不属于)实习(?:岗|职|生|$)|"
+    r"(?:不招(?:收|聘)?|不接受|不考虑)实习(?:生|岗位|岗)?(?=[\s。,，；;、!！)]|$)|"
     + _ROLE_FIELD + r"(?:非实习|正式(?:员工|岗)|全职(?!\s*实习))")
 _INTERN_POSITION = r"[\w-]{0,16}?实习(?:生|岗位|职位|岗)(?=[\s。，,；;:（(、！!]|$)"
 _INTERN_ROLE = re.compile(
@@ -335,7 +345,9 @@ _INTERN_ROLE = re.compile(
     + _ROLE_START + r"(?:(?:我们|公司|本岗(?:位)?)?提供\s*)?实习(?:生)?(?:补贴|津贴|薪资|薪酬|工资|待遇)\s*[:为]?\s*"
     r"(?:日薪|时薪|月薪|薪资面议|面议|[￥¥]?\s*\d)|"
     + _ROLE_START + r"实习(?:时长|期(?:限)?)\s*[:为]?\s*(?:至少|不少于|不低于)?\s*[\d一二三四五六半]+\s*个?月|"
-    + _ROLE_START + r"(?:要求|需要|需)?每周实习\s*(?:至少|不少于)?\s*[1-7一二三四五六七]\s*天(?=[\s。，,；;]|$)")
+    + _ROLE_START + r"(?:(?:要求|需要|需|能够|能|可|保证)\s*)*每周\s*(?:(?:至少|能够|可|需|保证)\s*)*实习\s*"
+    r"(?:至少|不少于)?\s*[1-7一二三四五六七](?:\s*[-~至到]\s*[1-7一二三四五六七])?\s*天"
+    r"\s*(?:及以上|或以上|以上|\+)?\s*(?:者?优先(?:考虑)?)?(?=[\n。，,；;、]|$)")
 
 # A JD can start with its own position title followed by a separate duties section.
 # Match the entire first line: a qualification or a listed duty is not a title.
@@ -355,18 +367,60 @@ _INCIDENTAL_INTERN = re.compile(
     r"(?:带教|指导|辅导|培训|管理|对接|协助|培养)\s*实习生|"
     r"实习(?:生)?(?:经验|经历|带教|导师|辅导员|指导(?:师|老师)|培训师)")
 _NEGATED_PART_TIME = re.compile(r"(?:不(?:招收|招|接受|考虑)|非|拒绝)\s*兼职")
+_PAST_ROLE = re.compile(r"曾经?|过往|以往|以前|此前|既往|上一[段份]")
+_HISTORY_HEADING = re.compile(r"[【\[]?(?:过往|以往|既往|个人|历史)?(?:实习|任职|工作)(?:经历|履历|经验)(?:要求)?[】\]:]?")
+
+
+def _current_internship_clause(body):
+    for match in _INTERN_ROLE.finditer(body):
+        # Keep comma-linked descriptions with their subject. A prior role's
+        # weekly schedule or allowance is not an offer by the present employer.
+        start = match.start()
+        if body[start] in "\n。；;！？!?":
+            start += 1
+        context = body[:start].rsplit("\n", 2)
+        sentence = re.split(r"[。；;！？!?]", context[-1])[-1]
+        if (_PAST_ROLE.search(sentence)
+                or len(context) > 1 and _HISTORY_HEADING.fullmatch(context[-2].strip())):
+            continue
+        return True
+    return False
+
+
+def _position_contract(title, lines):
+    """Read employment options attached to this job's own JD heading."""
+    for i, line in enumerate(lines):
+        heading = _TITLE_WITH_TAGS.fullmatch(line)
+        if not heading or _normal(heading["title"]) != _normal(title):
+            continue
+        # Introductions sometimes precede the job section. Anchor later titles
+        # to its responsibilities, rather than a biography or another vacancy.
+        if i and not (i + 1 < len(lines) and _DUTIES_HEADER.match(lines[i + 1])):
+            continue
+        tags = [tag.strip() for tag in re.findall(r"\(([^()]+)\)", heading["tags"])]
+        if any(re.fullmatch(r"(?:远程|线下|线上)?兼职(?:岗(?:位)?)?", tag) for tag in tags):
+            return "part_time"
+        if any(re.fullmatch(rf"(?:{_INTERN_OPTION}|{_JOINT_OPTIONS})", tag) for tag in tags):
+            return "internship"
+    return None
 
 
 def _employment_type(title, body):
     """Distinguish declarations about this position from mentions of other staff and past roles."""
-    lines = body.lstrip().splitlines()
-    heading = lines[0].strip() if lines else ""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    heading = lines[0] if lines else ""
     internship_heading = _INTERN_HEADING.fullmatch(heading) and not _NON_ROLE_HEADING.search(heading)
-    if "兼职" in _NEGATED_PART_TIME.sub("", title) or _PART_TIME_ROLE.search(body) or (internship_heading and "兼职" in heading):
+    position = _position_contract(title, lines)
+    if ("兼职" in _NEGATED_PART_TIME.sub("", title) or _PART_TIME_ROLE.search(body)
+            or (internship_heading and "兼职" in heading) or position == "part_time"):
         return "part_time"
-    if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(body):
+    # A declaration offering both tracks is positive evidence. A separate
+    # exclusion or regular-only declaration still takes precedence.
+    other_terms, offered = _OFFER_FIELD.subn("", body)
+    if _REGULAR_ROLE.search(title) or _REGULAR_ROLE.search(other_terms):
         return "regular"
-    if "实习" in _INCIDENTAL_INTERN.sub("", title) or _INTERN_ROLE.search(body) or internship_heading:
+    if ("实习" in _INCIDENTAL_INTERN.sub("", title) or _current_internship_clause(body) or internship_heading
+            or offered or position == "internship"):
         return "internship"
     return "unknown"
 
@@ -374,6 +428,15 @@ def _employment_type(title, body):
 def _short_pay(salary):
     value = _width(salary)
     return bool(_SHORT_PAY.search(value) or any(unit in value for unit in rules()["non_monthly"]))
+
+
+def outdated_internship_rejection(record):
+    """Verify a legacy automatic exclusion from its original, identity-checked JD."""
+    pay = record.get("salary_decrypted") or record.get("salary")
+    return (record.get("decision_source") == "rule" and record.get("decision") == "REJECT" and complete_review_detail(record)
+            and _short_pay(pay) and record.get("reason") == f"非月薪（{pay}）"
+            and _employment_type(_width(record.get("job_title") or record.get("title")),
+                                 _width(record["jd_text"])) == "internship")
 
 
 def _part_time(job, jd=""):
@@ -535,10 +598,10 @@ def decision_prompt(profile):
         location_rule + " BOSS 求职意向名称中的城市、页面标题和推荐页城市只作界面上下文。工作地证据取自岗位自身。",
         "职能与方向：按本轮提示或已保存的 review_criteria 及生效画像，对照岗位主要职责中的工作对象、具体任务和产出。结合上下文理解不同语言、缩写、同义表达或不同标题下的同类工作，引用 JD 原文并说明对应关系。若仅提及某个术语，核实它是否属于本岗实际职责。",
         "搜索词仅用于发现来源。分档取决于本轮条件和已核实的岗位事实。即使搜索词和岗位字面不同，或搜某公司返回其他雇主，也要独立审核。涉及企业条件时在决策中填写 employer，复制本岗位 company 的显示原文；搜索词、客户、合作方和项目名称均不能证明雇主身份。",
-        "薪资：" + r["salary_instruction"] + " 以完整详情中的薪资栏原值或正文为据。已设金额要求而面议或缺少必要数字时标 UNKNOWN；min_salary_k=0 表示未设月薪下限。用工性质照常核查。",
+        "薪资：按本轮 review_criteria 指定的单位、门槛、地区例外和排序口径，引用完整详情中的薪资栏原值或正文。只按本轮约定换算。沿用画像月薪条件时：" + r["salary_instruction"] + " 已设金额要求而面议或缺少必要数字时标 UNKNOWN。min_salary_k=0 表示未设画像月薪下限。",
         "画像排除猎头时，拒绝代招和外包。本人排除特定规模的企业时，按本轮要求及已核实的招聘企业信息判断；规模界限不明确时保留待核。画像排除保险业务时检查岗位标题、公司与行业标签，命中以下行业词则拒绝：" + "、".join(r["insurance"]) + "。福利中的五险与保险业务须区分。",
         "画像排除匿名代招时，核实以某、知名等模糊称呼替代真实名称的雇主。核实招募性质：以下词可能指合作招募，也可能只是普通岗位的协作职责。仅在实际招募条件与本人要求冲突时排除，并引用证据：" + "、".join(r["cooperation"]) + "。公司/标题额外排除词一并核查，理由写明命中项。",
-        "标题或本岗位完整 JD 明示实习性质（如 JD 首行的实习岗位名、正文的实习补贴及金额）时，日薪实习按画像偏好审核。单有日薪、过往实习或带教不足以认定本岗实习。兼职按本轮条件和画像 part_time_policy 核查。要求专门方向时，在 part_time_evidence.direction 填对应的 core_prefer 原值，在 core 引用本岗实际职责，并在 reason 解释跨语言或同义的职责关系。要求成立年限、规模或企业背景时，引用实际雇主的页面证据。方向泛词、客户、任职经历和公司愿景不能代替证明。",
+        "核对完整 JD 中属于本岗位的用工证据，包括本岗名称及所列聘用方式、允许实习转正的选项、对入岗后每周实习出勤的要求、实习补贴。日薪实习按本轮薪资口径审核。单有日薪、过往实习或带教不足以认定本岗实习。兼职按本轮条件和画像 part_time_policy 核查。要求专门方向时，在 part_time_evidence.direction 填对应的 core_prefer 原值，在 core 引用本岗实际职责，并在 reason 解释跨语言或同义的职责关系。要求成立年限、规模或企业背景时，引用实际雇主的页面证据。方向泛词、客户、任职经历和公司愿景不能代替证明。",
         "本轮生效的条件需要原文证据，去空白规范化后的最短长度 " + json.dumps(
             {k:v for k,v in mins.items() if k != "location" or city}, ensure_ascii=False
         ) + "。引用整段中连续的一句或片段。生效条件缺证据时填 UNKNOWN、evidence 为空，reason 写清缺项。拒绝也要引用判负项。",

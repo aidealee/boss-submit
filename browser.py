@@ -1562,16 +1562,18 @@ class Browser:
                 if not outcome.get("delivery_notice"):
                     kind = "contact_transition"
                     evidence = "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
-            if outcome.get("stay") and self._op("stay",arg).get("clicked"):
-                if not evidence:
+            if outcome.get("stay"):
+                if kind == "delivery_notice":
+                    self._op("stay",arg)
+                elif not evidence:
                     kind = "stay_dialog"
-                    evidence = "已点击当前岗位提示框的“留在此页”"
+                    evidence = "当前岗位出现“留在此页”提示，尚无消息已发送回执"
             if evidence:
-                if outcome["dialog"] and not outcome["stay"]:
+                if kind == "delivery_notice" and outcome["dialog"] and not outcome["stay"]:
                     self._op("dismiss",arg)
                 receipt = {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":kind,
                            "remaining":outcome["remaining"],"used":outcome["used"]}
-                if kind in {"delivery_notice", "contact_transition"}:
+                if kind == "delivery_notice":
                     return receipt
                 weak_receipt = dict(receipt, status="unknown")
             if outcome["draft"] and not sent and weak_receipt is None:
@@ -1586,6 +1588,12 @@ class Browser:
                 break
             time.sleep(self.timing["delivery_poll_seconds"])
         if weak_receipt is not None:
+            # A message notice can follow the button change in this same dialog.
+            # Release a recognized acknowledgement only after its observation window.
+            if outcome.get("verified") and outcome.get("stay"):
+                self._op("stay",arg)
+            elif outcome.get("verified") and outcome.get("dialog") and outcome.get("proof"):
+                self._op("dismiss",arg)
             return weak_receipt
         if clicked_send:
             evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"

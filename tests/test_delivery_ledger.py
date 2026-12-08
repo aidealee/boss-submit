@@ -1,6 +1,9 @@
 """Offline checks for receipt identity, lifetime deduplication and session accounting."""
+import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,6 +43,30 @@ class DeliveryLedger(unittest.TestCase):
         self.assertIn("still-unsettled", saved.read_text(encoding="utf8"))
         with self.assertRaisesRegex(ValueError, "--session-id"):
             write_report(root, "past", progress=root / "delivery_unified.json", output=root / "other.html")
+
+    def test_pre_upgrade_button_transition_needs_message_confirmation_without_resending(self):
+        row = self.ledger.record("session", {"jobId": "job"}, "unknown", operation_id="old-click",
+                                 round_id="round", receipt={"evidence_kind": "contact_transition"})
+        # Reproduce the exact distinction in an old DB: the event was stored as success.
+        row["status"] = "success"
+        with closing(sqlite3.connect(self.ledger.database)) as db, db:
+            db.execute("UPDATE records SET outcome='success', payload=? WHERE operation_id='old-click'",
+                       (json.dumps(row),))
+        self.assertEqual(0, self.ledger.confirmed_round_success("round"))
+        self.assertEqual(0, self.ledger.cumulative_success())
+        self.assertEqual(0, self.ledger.today_success())
+        self.assertTrue(self.ledger.seen("job"))
+        self.assertEqual("unknown", self.ledger.get_operation("old-click")["status"])
+        self.assertEqual(["old-click"], [r["operation_id"] for r in self.ledger.pending_round_contacts("round")])
+        self.assertEqual(1, self.ledger.stats("session")["session"]["unknown"])
+        for _ in range(2):
+            self.ledger.review_attempt("old-click", "success", "Verified the outbound message for this job.")
+            self.assertEqual(1, self.ledger.confirmed_round_success("round"))
+            self.assertEqual(1, self.ledger.cumulative_success())
+            self.assertTrue(self.ledger.seen("job"))
+            self.assertEqual([], self.ledger.pending_round_contacts("round"))
+        with closing(sqlite3.connect(self.ledger.database)) as db:
+            self.assertEqual("success", db.execute("SELECT outcome FROM records WHERE operation_id='old-click'").fetchone()[0])
 
     def test_bulk_dedup_uses_bounded_queries_and_preserves_reviews(self):
         for key, status, detail in [
