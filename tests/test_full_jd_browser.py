@@ -127,6 +127,38 @@ class FullJdBrowserTests(unittest.TestCase):
                 expected_actions = {"send_button": ["begin", "send"], "stay_dialog": ["begin", "stay"]}
                 self.assertEqual(expected_actions.get(kind, ["begin"]), interactions)
 
+    def test_confirmed_notice_survives_popup_cleanup_error(self):
+        for action in ("stay", "dismiss"):
+            with self.subTest(action=action):
+                job = dict(card("fixture"), source_tab_id=42, receiptTarget={"jobId": "older", "bossId": "other"})
+                tab = ReviewTab([{"jobs": [job]}])
+                jd = tab.read_complete(job)
+                start = dict(verified=True, button="立即沟通", dialog=False, remaining=None, used=None)
+                noticed = dict(start, button="继续沟通", dialog=True, stay=action == "stay",
+                               snippet="已向BOSS发送消息", delivery_notice="已向BOSS发送消息")
+                polls = iter([start, noticed])
+                original = tab._op
+                clicked_target = {"jobId": job["jobId"], "bossId": "fixture-recipient"}
+                def observe(name, args=None):
+                    if name == "inspect_delivery":
+                        snapshot = next(polls)
+                        self.assertEqual(clicked_target if snapshot is noticed else None, args.get("receiptTarget"))
+                        return snapshot
+                    if name == "begin":
+                        self.assertNotIn("receiptTarget", args)
+                        return {"clicked": True, "receiptTarget": clicked_target}
+                    if name == action:
+                        self.assertEqual(clicked_target, args.get("receiptTarget"))
+                        raise BrowserError("risk_control", "fixture platform check")
+                    return original(name, args)
+                with patch.object(tab, "_op", side_effect=observe) as commands:
+                    receipt = tab.deliver(job, jd)
+                self.assertEqual(("success", "delivery_notice", noticed["snippet"]),
+                                 (receipt["status"], receipt["evidence_kind"], receipt["evidence"]))
+                self.assertEqual("risk_control", receipt["popup_cleanup_error"]["code"])
+                self.assertEqual(["inspect", "detail", "inspect_delivery", "begin", "inspect_delivery", action],
+                                 [call.args[0] for call in commands.call_args_list])
+
     def test_existing_contact_at_preflight_or_atomic_begin_never_clicks_send(self):
         for contact_at in ("inspect_delivery", "begin"):
             with self.subTest(contact_at=contact_at):

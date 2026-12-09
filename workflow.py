@@ -1637,13 +1637,13 @@ class Workflow:
         if status == "success" and not is_confirmed_delivery({"status": status, "receipt": result}):
             status = "unknown"
             detail = "缺少当前岗位的送达确认，待核账。" + detail
-        restoration = result.get("source_restore_error")
+        popup_error = result.get("popup_cleanup_error")
+        cleanup_error = popup_error or result.get("source_restore_error")
         extra = {}
-        if restoration:
-            # Preserve the receipt first. An account, platform or binding failure on
-            # the return to the list still needs the regular resume verification.
-            extra["halt_after"] = restoration["code"]
-            detail += "；返回原列表时需要复核：" + restoration["detail"]
+        if cleanup_error:
+            # Commit the original receipt before applying the subsequent page stop.
+            extra["halt_after"] = cleanup_error["code"]
+            detail += ("；关闭回执弹窗时需要复核：" if popup_error else "；返回原列表时需要复核：") + cleanup_error["detail"]
         row = self.commit(job, decision, status, detail, op, receipt=result, **extra)
         return self.complete(row)
 

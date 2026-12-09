@@ -41,6 +41,21 @@ class PageReceipts(unittest.TestCase):
         with patch.object(Workflow, "browser", side_effect=AssertionError("reconcile used the browser")):
             return self.fx.step("reconcile", *options)
 
+    def test_confirmed_receipt_is_booked_before_popup_cleanup_stop(self):
+        self.begin("acknowledged", "next")
+        deliver = serial.OfflineDriver.deliver
+        def popup_gate(driver, job, jd):
+            receipt = deliver(driver, job, jd)
+            return dict(receipt, popup_cleanup_error={"code": "risk_control", "detail": "fixture challenge"})
+        with patch.object(serial.OfflineDriver, "deliver", popup_gate):
+            result = self.send("acknowledged")
+        self.assertEqual(("risk_control", 1), (result["code"], result["round_confirmed"]))
+        self.assertEqual(0, self.fx.state["unknown_streak"])
+        self.assertEqual("success", self.fx.state["results"][-1]["status"])
+        self.assertFalse(self.ledger.pending_round_contacts(self.fx.state["round_id"]))
+        self.assertTrue(self.ledger.seen("acknowledged"))
+        self.assertEqual(["acknowledged"], [key for key, _ in self.fx.contacts()])
+
     def test_weak_page_evidence_stays_pending_while_next_job_can_send(self):
         self.fx.site.weak_receipts.add("pending")
         self.begin("pending", "next")

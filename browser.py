@@ -1594,7 +1594,7 @@ class Browser:
                 result = dict(current_detail, source_tab_id=tid)
             else:
                 result = self._deliver(job, approved)
-                keep = result.get("status") == "unknown"
+                keep = result.get("status") == "unknown" or bool(result.get("popup_cleanup_error"))
             return result
         except BrowserError as exc:
             keep = getattr(self, "attempted", False) or exc.code in {"account_unverified","account_mismatch","auth_fail","risk_control",
@@ -1723,6 +1723,7 @@ class Browser:
                 jd.get("jd_clipped") is not False or jd.get("has_more") is not False or not jd.get("identity_basis")):
             raise BrowserError("incomplete_jd", "发送前缺少原审批岗位的完整详情证据")
         arg = dict(job, expectedJD=_review_body(jd), expectedUser=jd.get("account_name",""))
+        arg.pop("receiptTarget", None)
         # Use the decoded salary on both sides, including when the page uses its icon font.
         fields = {k: jd[k] for k in ("job_title", "company", *REVIEW_FIELDS) if k in jd and k != "salary"}
         if jd.get("salary_decrypted") or jd.get("salary"):
@@ -1772,6 +1773,7 @@ class Browser:
         if not action.get("clicked"):
             self.attempted = False
             raise BrowserError("stale_job","点击前的岗位身份核验未通过")
+        arg["receiptTarget"] = action.get("receiptTarget")
         sent = False
         clicked_send = False
         weak_receipt = None
@@ -1792,26 +1794,30 @@ class Browser:
                 return {"status":"failed","detail":outcome["failure"]}
             if outcome.get("unavailable"):
                 return {"status":"skip","detail":outcome["unavailable"]}
+            if outcome.get("delivery_notice"):
+                evidence = outcome.get("snippet") or outcome["delivery_notice"]
+                receipt = {"status":"success", "detail":evidence, "evidence":evidence, "evidence_kind":"delivery_notice",
+                           "remaining":outcome["remaining"], "used":outcome["used"]}
+                # A later platform or page error must not erase an observed receipt.
+                try:
+                    if outcome.get("stay"):
+                        self._op("stay", arg)
+                    elif outcome.get("dialog"):
+                        self._op("dismiss", arg)
+                except BrowserError as exc:
+                    receipt["popup_cleanup_error"] = {"code":exc.code, "detail":str(exc)}
+                return receipt
             evidence = outcome.get("snippet")
-            kind = "delivery_notice" if outcome.get("delivery_notice") else "contextual_notice"
+            kind = "contextual_notice"
             if outcome["button"] in self.plan["words"]["contacted"]:
-                if not outcome.get("delivery_notice"):
-                    kind = "contact_transition"
-                    evidence = "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
-            if outcome.get("stay"):
-                if kind == "delivery_notice":
-                    self._op("stay",arg)
-                elif not evidence:
-                    kind = "stay_dialog"
-                    evidence = "当前岗位出现“留在此页”提示，尚无消息已发送回执"
+                kind = "contact_transition"
+                evidence = "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
+            elif outcome.get("stay") and not evidence:
+                kind = "stay_dialog"
+                evidence = "当前岗位出现“留在此页”提示，尚无消息已发送回执"
             if evidence:
-                if kind == "delivery_notice" and outcome["dialog"] and not outcome["stay"]:
-                    self._op("dismiss",arg)
-                receipt = {"status":"success","detail":evidence,"evidence":evidence,"evidence_kind":kind,
-                           "remaining":outcome["remaining"],"used":outcome["used"]}
-                if kind == "delivery_notice":
-                    return receipt
-                weak_receipt = dict(receipt, status="unknown")
+                weak_receipt = {"status":"unknown","detail":evidence,"evidence":evidence,"evidence_kind":kind,
+                                "remaining":outcome["remaining"],"used":outcome["used"]}
             if outcome["draft"] and not sent and weak_receipt is None:
                 if before_contact:
                     before_contact()

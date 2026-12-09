@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.6** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
+**boss-submit 2.4.7** 是在 Dot 中运行的 BOSS 直聘个人求职技能。你给出条件，执行 AI 阅读职位描述、记录匹配依据，并在你授权的范围内联系招聘方。技能通过已登录 Google Chrome 的 Kimi WebBridge 操作页面，画像、岗位缓存、台账、断点和 HTML 报告保存在本机。技能免费使用，规则与页面指令随包提供。
 
 ## 安装与首次使用
 

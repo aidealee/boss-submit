@@ -659,8 +659,24 @@
       salary:rawSalary, salary_decrypted:decode(rawSalary), city:text(first(s.panel_city,panel)) || target.info.city,
       location:target.info.location, industry:target.info.industry, stage:target.info.stage, scale:target.info.scale};
   };
+  function receiptRecipient() {
+    const ids = new Set();
+    for (const row of sameId) {
+      for (const node of [row.wrapper, row.el]) {
+        const model = viewModel(node);
+        if (model.encryptJobId === jobId && model.encryptBossId) ids.add(model.encryptBossId);
+      }
+    }
+    // Some panels expose a more specific ID than the displayed title and employer.
+    for (const wrapper of panels.filter(el => panel && (el === panel || el.contains(panel)))) {
+      const role = viewModel(wrapper).jobInfo;
+      if (role?.encryptId && role.encryptId !== jobId) return "";
+      if (role?.encryptId === jobId && role.encryptUserId) ids.add(role.encryptUserId);
+    }
+    return ids.size === 1 ? [...ids][0] : "";
+  }
   return operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-    verifiedFields,ambiguousButton:duplicateTitle || outsideIds.size,availabilityText:text(panel),
+    receiptRecipient,verifiedFields,ambiguousButton:duplicateTitle || outsideIds.size,availabilityText:text(panel),
     metadata:{jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),boss_name:bossName || "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""}});
 
@@ -700,13 +716,16 @@
     };
     return operateDetail({button,verified,identityBasis:verified?"saved_link_id_title_company":"",
       identityUnverified:!verified,jd,expandControl,clippedDescription,verifiedFields:()=>fields,ambiguousButton:true,
-      availabilityText:text(banner), metadata:{detail_url:location.origin+path,jd_source:"description",
+      receiptRecipient:() => {
+        const role = viewModel(banner).jobInfo;
+        return role && role.encryptId === job.jobId ? role.encryptUserId : "";
+      }, availabilityText:text(banner), metadata:{detail_url:location.origin+path,jd_source:"description",
         full_text:[text(banner),text(panel),company].filter(Boolean).join("\n"),
         boss_name:value(".job-boss-info h2",document),boss_title:value(".job-boss-info .boss-info-attr",document)}});
   }
 
   function operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-      verifiedFields,ambiguousButton,availabilityText,metadata}) {
+      receiptRecipient,verifiedFields,ambiguousButton,availabilityText,metadata}) {
     const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
     const confirmedProof = word(notice,w.delivery_proof);
     const proof = confirmedProof || word(notice,w.proof);
@@ -720,9 +739,52 @@
       draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
       remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
         notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
+    // The start-chat widget is mounted outside the detail panel and has no role=dialog.
+    // Its body is the user's greeting. Only its own visible heading can attest delivery.
+    let greet = null;
+    if (["begin","send","inspect_delivery","stay","dismiss"].includes(op)) {
+      greet = greetingPopup();
+      if (greet) {
+        reply.dialog = greet.count;
+        reply.proof = greet.title;
+        reply.delivery_notice = greet.attributed ? greet.title : "";
+        reply.snippet = reply.delivery_notice;
+        reply.stay = Boolean(greet.attributed && greet.stay);
+        reply.draft = false;
+      }
+    }
+    function greetingPopup() {
+      const shown = el => visible(el) && (el.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true}) ?? true);
+      const layers = all(".zp-start-chat-greet-dialog").filter(shown);
+      if (!layers.length) return null;
+      const layer = layers[0];
+      const other = notices.filter(n => !n.contains(layer) && !layer.contains(n));
+      const count = layers.length + dialogs.filter(d => other.includes(d)).length;
+      const unique = (selector, scope) => {
+        const nodes = all(selector,scope).filter(shown);
+        return nodes.length === 1 ? nodes[0] : null;
+      };
+      const heading = text(unique(".zp-start-chat-greet-header h3",layer));
+      const title = w.delivery_proof.find(term => compact(heading) === compact(term)) || "";
+      const footer = unique(".zp-start-chat-greet-footer",layer);
+      const buttons = footer ? all(s.dialog_button,footer).filter(el=>shown(el) && exact(el,w.stay)) : [];
+      const unambiguous = count === 1 && !other.some(n => word(text(n),w.delivery_proof));
+      const stay = title && unambiguous && buttons.length === 1 ? buttons[0] : null;
+      const props = layer.__vue__?.$props || layer.__vueParentComponent?.props;
+      const bossId = props?.greetData?.encBossId;
+      const witness = job.receiptTarget;
+      const attributed = Boolean(stay && verified && bossId && witness?.jobId === job.jobId &&
+        witness.bossId === bossId && receiptRecipient() === bossId);
+      return {count,title,stay,attributed};
+    }
     if (op==="inspect_delivery") return reply;
     if (op==="dismiss") {
       // Only dismiss identified, benign acknowledgement layers. Never dismiss quotas/verification.
+      if (greet) {
+        // Before a new attempt a recognized old popup may only be closed in place.
+        if (greet.stay) greet.stay.click();
+        return {clicked:!!greet.stay, dialog:greet.count};
+      }
       const el = dialogs.map(d=>{
         if (word(text(d),w.proof)) return dialogButton(d,w.stay) || dialogButton(d,w.dismiss);
         if (word(text(d),w.draft)) return null;
@@ -764,20 +826,26 @@
         return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
       }
       if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
-      if (!button || !exact(button,w.start) || dialogs.length || button.matches(":disabled,[aria-disabled='true']")) {
+      if (!button || !exact(button,w.start) || dialogs.length || greet || proof || button.matches(":disabled,[aria-disabled='true']")) {
         return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");
       }
-      button.click(); return {clicked:true};
+      const bossId = receiptRecipient();
+      button.click();
+      return {clicked:true, receiptTarget:bossId ? {jobId:job.jobId,bossId} : null};
     }
     if (op==="send") {
-      if (sendEl && !proof && !sentFailure) {
+      if (sendEl && !greet && !proof && !sentFailure) {
         const explicit_send = exact(sendEl,w.explicit_send);
         sendEl.click();
         return {clicked:true,explicit_send};
       }
       return {clicked:false};
     }
-    if (op==="stay") {if(stayEl)stayEl.click();return{clicked:!!stayEl};}
+    if (op==="stay") {
+      const el = greet ? (greet.attributed && greet.stay) : stayEl;
+      if (el) el.click();
+      return {clicked:!!el};
+    }
     return failure("bridge_error","未知本地页面指令");
   }
 })
