@@ -86,19 +86,84 @@ def _job_id(job):
 
 
 class ChatReceiptConflict(ValueError):
-    """This message has already been attributed to a different contact attempt."""
+    """A visible message cannot be exclusively attributed to this operation."""
+
+    def __init__(self, message, code="message_already_claimed"):
+        super().__init__(message)
+        self.code = code
+
+
+def first_contact_witness(row):
+    receipt = row.get("receipt") or {}
+    if not isinstance(receipt, dict):
+        return False
+    if "first_contact_clicked" in receipt:
+        return receipt["first_contact_clicked"] is True
+    # Before this flag existed, only the guarded first-contact click and completed
+    # receipt poll emitted this result. An interrupted intent is insufficient.
+    return (receipt.get("status") == "unknown" and bool(row.get("identity_basis"))
+            and receipt.get("detail") == "页面未提供可归属的送达证据，已保留记录防止重复联系")
+
+
+FIRST_CONTACT_MAX_LEAD_MS = 2_000
 
 
 def _chat_proof(receipt, operation_id, job_id, account):
-    return (isinstance(receipt, dict) and receipt.get("status") == "confirmed"
+    if not isinstance(receipt, dict):
+        return False
+    attribution = receipt.get("attribution")
+    if attribution == "first_contact_card":
+        card_id = receipt.get("card_message_id")
+        lead = receipt.get("clock_lead_ms")
+        if (not isinstance(card_id, str) or not card_id.strip() or card_id == receipt.get("message_id")
+                or type(lead) is not int or not 0 < lead <= FIRST_CONTACT_MAX_LEAD_MS):
+            return False
+    elif attribution not in {"before_after", "send_window"}:
+        return False
+    return (receipt.get("status") == "confirmed"
             and receipt.get("evidence_kind") == "chat_outgoing"
             and operation_id and receipt.get("operation_id") == operation_id
             and job_id and receipt.get("jobId") == job_id
             and account and receipt.get("account_name") == account
             and receipt.get("message_status") in {"read","delivered"}
-            and receipt.get("attribution") in {"before_after","send_window"}
             and type(receipt.get("sent_at_ms")) is int and receipt["sent_at_ms"] > 0
             and isinstance(receipt.get("message_id"), str) and bool(receipt["message_id"].strip()))
+
+
+def _check_chat_overlap(db, original, receipt):
+    """Protect a skewed greeting against two plausible local sends, regardless of import order."""
+    others = db.execute("SELECT payload FROM records WHERE job_id=? AND operation_id<>? "
+                        "AND outcome IN ('unknown','success')",
+                        (original["jobId"], original["operation_id"]))
+    moment = receipt["sent_at_ms"]
+    skewed = receipt["attribution"] == "first_contact_card"
+    for (raw,) in others:
+        other = json.loads(raw)
+        if (other.get("reviewed_operation") or other.get("legacy_source") or other.get("decision") != "APPROVE"
+                or other.get("account_name") not in {None, "", original["account_name"]}):
+            continue
+        other_click = first_contact_witness(other)
+        if not skewed and not other_click:
+            continue
+        window = other.get("chat_window") or {}
+        start = window.get("started_at") or other.get("attempted_at")
+        end = window.get("finished_at") or other.get("timestamp")
+        try:
+            first = datetime.fromisoformat(start)
+            last = datetime.fromisoformat(end)
+        except (TypeError, ValueError):
+            continue
+        if not first.tzinfo or not last.tzinfo or last < first:
+            continue
+        start_ms = first.timestamp() * 1000
+        # Legacy outcomes were stored to whole seconds. Include their final fraction
+        # only to rule out unsafe attribution, never to establish a positive receipt.
+        end_ms = last.timestamp() * 1000 + (999 if not window.get("finished_at") else 0)
+        inside = start_ms <= moment <= end_ms
+        early = other_click and 0 < start_ms - moment <= FIRST_CONTACT_MAX_LEAD_MS
+        if (skewed and inside) or early:
+            raise ChatReceiptConflict("该消息还可能来自同一岗位的另一笔发送，两笔保留原账。",
+                                      code="ambiguous_operation")
 
 
 def _review_target(row):
@@ -518,6 +583,7 @@ class Ledger:
                     raise ValueError("此操作已登记了另一份核对结果。")
                 return row
             if receipt is not None:
+                _check_chat_overlap(db, original, receipt)
                 db.execute("CREATE TABLE IF NOT EXISTS chat_message_claims (account TEXT NOT NULL, "
                            "message_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, PRIMARY KEY(account,message_id))")
                 claim = db.execute("INSERT INTO chat_message_claims VALUES(?,?,?) ON CONFLICT DO NOTHING",

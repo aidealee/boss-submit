@@ -74,10 +74,29 @@ assert.deepEqual(Array.from(result.outgoing,m=>[m.message_id,m.sent_at_ms,m.stat
   [["out",clock,"delivered"],["out-old",clock-86400000,"read"]]);
 assert.ok(!JSON.stringify(result).includes("Sent text"));
 const history=[message("before",clock-2000,{msg:{isSelf:false}}),ok];
-map(list,".message-item[data-mid]",...history);
+map(list,".message-item",...history);
 assert.deepEqual(Array.from(request("messages",{conversation_key:"thread-role-1"}).visible_message_ids),["before","out"]);
-map(list,".message-item[data-mid]",...history.reverse());
+map(list,".message-item",...history.reverse());
 assert.equal(request("messages",{conversation_key:"thread-role-1"}).visible_message_ids.length,0);
+
+const outbound=message("new-greeting",clock,{msg:{fromId:"my-id",bizType:101,type:3,bodyType:1}});
+const title="你与该职位竞争者PK情况",article={title,url:"https://m.zhipin.com/mpa/html/props/transit?targetId=role-1"};
+const data={isSelf:false,fromId:"peer-role-1",toId:"my-id",messageType:"articles",bizType:317,type:4,bodyType:16,
+  received:true,mid:"return-card",time:clock+16,friendId:"peer-role-1",articles:[article]};
+const card=mount(node(title,"item-friend"),{message:data});card.attrs["data-mid"]=data.mid;
+const caption=map(card,".message-card-top-title",node(title));
+map(list,".message-item",outbound,card);map(list,".message-item.item-myself[data-mid]",outbound);
+const cardProof=()=>request("messages",{conversation_key:"thread-role-1"}).outgoing[0].first_contact_card;
+assert.equal(cardProof().job_id,"role-1");
+assert.equal(cardProof().message_id,"return-card");
+assert.equal(cardProof().sent_at_ms,clock+16);
+article.url="https://m.zhipin.com/mpa/html/props/transit?targetId=another";assert.equal(cardProof().job_id,"another");
+article.url+="&targetId=role-1";assert.equal(cardProof().job_id,"");
+article.url="https://unrelated.invalid/mpa/html/props/transit?targetId=role-1";assert.equal(cardProof().job_id,"");
+caption.innerText="ordinary text";assert.equal(cardProof(),undefined);caption.innerText=title;
+data.toId="another";assert.equal(cardProof(),undefined);data.toId="my-id";
+data.bizType=0;assert.equal(cardProof(),undefined);data.bizType=317;
+map(list,".message-item",outbound,message("intervening",clock+1),card);assert.equal(cardProof(),undefined);
 
 const absent={jobId:"missing",boss_name:"Missing",company:"New"};
 assert.equal(request("lookup",absent).recent_prefix_since_ms,clock-1000);

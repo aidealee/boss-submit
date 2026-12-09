@@ -179,7 +179,8 @@
       return {status:"ambiguous"};
     const list = single(box,".chat-record .im-list");
     if (!list) return {status:"loading"};
-    const sequence=shown(list,".message-item[data-mid]").map(el=>{
+    const items=shown(list,".message-item");
+    const sequence=items.map(el=>{
       const msg=props(el).message, id=stableId(el.getAttribute("data-mid"));
       if (!id || !msg || id!==stableId(msg.mid) || !epoch(msg.time) || stableId(msg.friendId)!==peerId)
         return null;
@@ -189,6 +190,27 @@
       new Set(sequence.map(r=>r.id)).size===sequence.length;
     const outgoing=[];
     const messageIds=new Set();
+    const cardTitle="你与该职位竞争者PK情况";
+    function contactCard(el, msg) {
+      const index=items.indexOf(el);
+      if (!ordered || index<0 || index+1>=items.length) return null;
+      const next=items[index+1], card=props(next).message;
+      if (!next.classList.contains("item-friend") || card.isSelf!==false || card.received!==true ||
+          stableId(card.fromId)!==peerId || !stableId(msg.fromId) || stableId(card.toId)!==stableId(msg.fromId) ||
+          card.messageType!=="articles" || card.bizType!==317 || card.type!==4 || card.bodyType!==16) return null;
+      const article=Array.isArray(card.articles) && card.articles.length===1 && card.articles[0];
+      if (!article || article.title!==cardTitle || text(single(next,".message-card-top-title"))!==cardTitle) return null;
+      // The rendered BOSS card has no anchor; the link is in this visible message's props.
+      // Keep a malformed/conflicting job target as negative evidence, even inside the ordinary send window.
+      let target="";
+      try {
+        const url=new URL(article.url);
+        const ids=url.searchParams.getAll("targetId");
+        if (url.origin==="https://m.zhipin.com" && !url.username && !url.password &&
+            url.pathname==="/mpa/html/props/transit" && ids.length===1) target=ids[0];
+      } catch { /* unknown target */ }
+      return {job_id:target, message_id:stableId(card.mid), sent_at_ms:card.time};
+    }
     for (const el of shown(list,".message-item.item-myself[data-mid]")) {
       const msg=props(el).message, id=stableId(el.getAttribute("data-mid"));
       const state=single(el,".message-status");
@@ -200,7 +222,12 @@
             (state.classList.contains("status-delivery") && ["送达","已送达"].includes(status)))) continue;
       if (messageIds.has(id)) return {status:"unverified"};
       messageIds.add(id);
-      outgoing.push({message_id:id,sent_at_ms:msg.time,status:state.classList.contains("status-read")?"read":"delivered"});
+      const entry={message_id:id,sent_at_ms:msg.time,status:state.classList.contains("status-read")?"read":"delivered"};
+      if (msg.bizType===101 && msg.type===3 && msg.bodyType===1) {
+        const card=contactCard(el,msg);
+        if (card) entry.first_contact_card=card;
+      }
+      outgoing.push(entry);
     }
     return {status:"ready",job_id:jobId,account,conversation_key:attempt.conversation_key,outgoing,
       visible_message_ids:ordered ? sequence.map(r=>r.id) : []};

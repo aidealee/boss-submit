@@ -4,10 +4,11 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from ledger import Ledger
+from ledger import ChatReceiptConflict, Ledger
 from reporting import write_report
 
 
@@ -16,6 +17,36 @@ class DeliveryLedger(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.ledger = Ledger(Path(temp.name))
+
+    def test_overlapping_first_contact_attempts_cannot_race_to_claim_the_message(self):
+        start = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
+        sent = start + timedelta(milliseconds=300)
+        def attempt(op, at, account="fixture"):
+            window = dict(started_at=at.isoformat(timespec="microseconds"),
+                          finished_at=(at + timedelta(seconds=1)).isoformat(timespec="microseconds"))
+            return self.ledger.record("session", {"jobId":"role", "account_name":account}, "unknown",
+                                      "APPROVE", operation_id=op, attempted_at=window["started_at"],
+                                      round_id="round", receipt={"first_contact_clicked":True}, chat_window=window)
+        def check(row, attribution):
+            proof = dict(status="confirmed", evidence_kind="chat_outgoing", jobId="role",
+                         operation_id=row["operation_id"], account_name=row["account_name"], message_id="outgoing",
+                         message_status="delivered", sent_at_ms=int(sent.timestamp()*1000), attribution=attribution)
+            if attribution == "first_contact_card":
+                proof.update(card_message_id="card", clock_lead_ms=1700)
+            return self.ledger.review_attempt(row["operation_id"], "success", "Chat evidence", receipt=proof)
+
+        direct = attempt("direct", start)
+        offset = attempt("offset", start + timedelta(seconds=2))
+        for row, mode in ((offset, "first_contact_card"), (direct, "send_window")):
+            with self.assertRaises(ChatReceiptConflict) as err:
+                check(row, mode)
+            self.assertEqual("ambiguous_operation", err.exception.code)
+            self.assertIsNone(self.ledger.get_operation(row["operation_id"] + "/review"))
+        self.assertEqual(0, self.ledger.confirmed_round_success("round"))
+        independent = attempt("independent", start + timedelta(seconds=2), account="other")
+        self.assertTrue(check(independent, "first_contact_card")["receipt_review"])
+        self.assertTrue(check(independent, "first_contact_card")["receipt_review"])
+        self.assertEqual(1, self.ledger.confirmed_round_success("round"))
 
     def test_session_totals_cannot_inherit_another_sessions_success(self):
         self.ledger.record("older", {"jobId": "same"}, "success", attempted_at="2023-01-02",

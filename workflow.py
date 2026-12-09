@@ -128,7 +128,7 @@ class Workflow:
             round_lifecycle.upgrade_button_receipts(self)
             tiers.restore_precontact_skips(self)
             if args.step in {"status","resume","init","reconcile"}:
-                self._restore_reviewed_candidates()
+                self._restore_reviewed_outcomes()
             if (self.s.get("stop_reason") == "consecutive_unknown" or
                     self.s.get("unknown_streak") and args.step in {"status", "init", "resume", "reconcile"}):
                 self.sync_receipt_streak()
@@ -461,7 +461,8 @@ class Workflow:
             # Missing ledger evidence cannot settle a previously recorded contact.
             return s.get("unknown_streak", 0)
         s["unknown_streak"] = count
-        if s.get("phase") == "halted" and s.get("stop_reason") == "consecutive_unknown" and count < UNCONFIRMED_PAUSE_LIMIT:
+        if (s.get("phase") == "halted" and s.get("stop_reason") in {"consecutive_unknown", "receipt_streak_resolved"}
+                and count < UNCONFIRMED_PAUSE_LIMIT):
             s.update(stop_reason="receipt_streak_resolved", stop_label="回执已核账，可恢复",
                      stop_detail=f"当前连续待核 {count} 次，可从已保存的岗位进度继续。", stop_manual=False)
         return count
@@ -1403,17 +1404,40 @@ class Workflow:
                 and (review.get("manual_review") or is_confirmed_delivery(review))):
             return dict(record, status=review["status"], detail=review["detail"], receipt=review["receipt"],
                         receipt_review=bool(review.get("receipt_review")), reviewed_operation=op,
-                        account_name=review.get("account_name"))
+                        account_name=review.get("account_name"), keyword=review.get("keyword"))
         return record
 
-    def _restore_reviewed_candidates(self):
-        # A review commits in SQLite before the checkpoint can release the candidate.
+    def _apply_result_review(self, item, reviewed):
+        if item.get("status") != "unknown" or reviewed["status"] == "unknown":
+            return
+        if reviewed["status"] == "success":
+            runs = self.s["page"]["keyword_runs"]
+            index = item.get("keyword_run")
+            keyword = reviewed.get("keyword")
+            if index is None and keyword:
+                # Older checkpoints lack the run index. Attribute only an unambiguous source.
+                matches = [i for i, run in enumerate(runs) if run["keyword"] == keyword]
+                index = matches[0] if len(matches) == 1 else None
+            if type(index) is int and 0 <= index < len(runs) and runs[index]["keyword"] == keyword:
+                runs[index]["delivered"] += 1
+        item.update(status=reviewed["status"], detail=reviewed["detail"])
+
+    def _restore_reviewed_outcomes(self):
+        # A ledger review can commit before either its candidate or its result is saved.
         candidates = (self.s.get("cross_page") or {}).get("candidates", {})
-        for key, candidate in candidates.items():
-            if candidate.get("status") != "unconfirmed" or not candidate.get("operation_id"):
-                continue
-            row = self._reviewed_result(dict(jobId=key, operation_id=candidate["operation_id"], status="unknown"))
-            if row["status"] == "success":
+        unresolved = {(r["jobId"], r["operation_id"]): r for r in self.s.get("results", [])
+                      if r.get("status") == "unknown" and r.get("jobId") and r.get("operation_id")}
+        operations = set(unresolved)
+        operations.update((key, c["operation_id"]) for key, c in candidates.items()
+                          if c.get("status") == "unconfirmed" and c.get("operation_id"))
+        for key, op in operations:
+            item = unresolved.get((key, op))
+            row = self._reviewed_result(dict(jobId=key, operation_id=op, status="unknown"))
+            if item is not None:
+                self._apply_result_review(item, row)
+            candidate = candidates.get(key)
+            if (row["status"] == "success" and candidate and candidate.get("status") == "unconfirmed"
+                    and candidate.get("operation_id") == op):
                 candidate.update(status="confirmed", reason=row["detail"])
 
     def complete(self, row):
@@ -1432,16 +1456,18 @@ class Workflow:
             s["processed"].append(i)
         if row["jobId"] not in s["page_done_ids"]:
             s["page_done_ids"].append(row["jobId"])
-        s["results"].append({k:row.get(k) for k in (
-            "index","jobId","title","decision","reason","status","detail","operation_id")})
-        if row["status"] == "success" and tiers.enabled(s):
-            keyword = self.outcome_keyword(row["jobId"])
-            for run in reversed(s["page"]["keyword_runs"]):
-                if keyword and run["keyword"] == keyword:
-                    run["delivered"] += 1
+        item = {k: row.get(k) for k in (
+            "index","jobId","title","decision","reason","status","detail","operation_id")}
+        s["results"].append(item)
+        keyword = row.get("keyword") or self.outcome_keyword(row["jobId"])
+        runs = s["page"]["keyword_runs"]
+        if keyword and row["status"] in {"success", "unknown"}:
+            for index in reversed(range(len(runs))):
+                if runs[index]["keyword"] == keyword:
+                    item["keyword_run"] = index
+                    if row["status"] == "success":
+                        runs[index]["delivered"] += 1
                     break
-        elif row["status"] == "success" and s["page"]["keyword_runs"] and s["page"]["page_type"] == "search":
-            s["page"]["keyword_runs"][-1]["delivered"] += 1
         if row["decision"] == "APPROVE":
             self.sync_receipt_streak()
             s["selector_streak"] = s["selector_streak"]+1 if row.get("outcome_code") == "selector_broken" else 0
@@ -1467,7 +1493,8 @@ class Workflow:
         self.save()
         # The combined sender has already committed the receipt and checkpoint. Full exports
         # are rendered at status, reconcile, halt or finish, outside the next send's critical path.
-        if row["decision"] == "APPROVE" and (self.args.step != "deliver-reviewed" or row["status"] != "success"):
+        if row["decision"] == "APPROVE" and (self.args.step != "deliver-reviewed" or row["status"] != "success"
+                                            or row.get("receipt_review")):
             self.report()
         return {"status": row["status"], "detail":row["detail"], "next":self.next_step(), **self.target_progress()}
 
@@ -1690,8 +1717,7 @@ class Workflow:
         self.sync_receipt_streak()
         for item in s.get("results", []):
             if item.get("operation_id") == prior["operation_id"] and item.get("jobId") == prior["jobId"]:
-                item.update(status=reviewed["status"], detail=reviewed["detail"])
-        self.cp.save(refresh_views=False)
+                self._apply_result_review(item, reviewed)
         immediate = prior.get("immediate_match") and prior.get("session_id") == s.get("session_id")
         same_round = prior.get("round_id") and prior["round_id"] == s.get("round_id")
         if (same_round or immediate) and tiers.enabled(s):
@@ -1699,9 +1725,10 @@ class Workflow:
             if candidate and candidate.get("operation_id") == prior["operation_id"]:
                 candidate.update(status="confirmed" if is_confirmed_delivery(reviewed) else "unconfirmed",
                                  reason=reviewed["detail"])
-                self.cp.save(refresh_views=False)
+        self.cp.save(refresh_views=False)
         self.log("chat_receipt_confirmed" if reviewed.get("receipt_review") else "manual_review", jobId=prior["jobId"], outcome=reviewed["status"])
-        receipt_hold = s.get("phase") == "halted" and s.get("stop_reason") == "message_receipt_recheck"
+        receipt_hold = (s.get("phase") == "halted" and s.get("stop_reason") in
+                        {"consecutive_unknown", "receipt_streak_resolved", "message_receipt_recheck"})
         if ((same_round or immediate) and (s.get("phase") not in {"finished", "halted"} or receipt_hold)
                 and (receipt_hold or immediate or tiers.enabled(s) or not full_jd.reviewing(s))
                 and self.target_state() == "target_reached"):
@@ -1729,6 +1756,10 @@ class Workflow:
             try:
                 reviewed = receipt_check.inspect_record(self, row)
             except BrowserError as exc:
+                # The chat reader commits evidence before it tries to restore the
+                # tab. Reflect that commit even when restoration exposes a safety stop.
+                self._restore_reviewed_outcomes()
+                self.sync_receipt_streak()
                 return self.halt(exc.code, str(exc), incident_tab=getattr(exc, "incident_tab", None))
             if reviewed:
                 last = self._after_receipt_review(row, reviewed)
@@ -1742,6 +1773,13 @@ class Workflow:
         s = self.s
         intent = s.get("inflight")
         if not intent and not self.args.outcome:
+            if self.args.operation_id and self.args.job_id:
+                op, key = self.args.operation_id, self.args.job_id
+                reviewed = self._reviewed_result(dict(operation_id=op, jobId=key, status="unknown"))
+                if reviewed["status"] != "unknown":
+                    self.cp.save(refresh_views=False)
+                    return {"status": reviewed["status"], "already_reconciled": True,
+                            "next": self.next_step(), "report": self.report(), **self.target_progress()}
             scanned = self._inspect_pending_chats()
             if scanned:
                 return scanned

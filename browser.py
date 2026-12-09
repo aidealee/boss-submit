@@ -1695,8 +1695,14 @@ class Browser:
             if job.get("recheck_detail_url"):
                 if jd.get("detail_url") != self.saved_detail_url(job) or jd.get("identity_basis") != "saved_link_id_title_company":
                     raise BrowserError("job_identity_unverified", "发送前需要归档岗位当前独立详情的审批")
-                return self._visit_saved_detail(job, jd)
-            return self._deliver(job, jd)
+                result = self._visit_saved_detail(job, jd)
+            else:
+                result = self._deliver(job, jd)
+            if self.attempted and result.get("status") == "unknown":
+                # Normal returns here follow the verified job's acknowledged start click.
+                # A bridge exception while dispatching it cannot establish this fact.
+                result["first_contact_clicked"] = True
+            return result
         except BrowserError as err:
             err.attempted = self.attempted
             raise

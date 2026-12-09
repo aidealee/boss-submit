@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import json
 
 from browser import BrowserError, approved_detail_matches
-from ledger import ChatReceiptConflict
+from ledger import ChatReceiptConflict, first_contact_witness
 from storage import read_json
 
 
@@ -63,12 +63,12 @@ def _legacy_start(flow, row):
                 if (event.get("event") == "contact_intent" and event.get("operation_id") == op
                         and event.get("jobId") == row["jobId"] and event.get("session_id") == row["session_id"]
                         and event.get("round_id") == row.get("round_id") and event.get("started_at")):
-                    return event["started_at"]
+                    return event["started_at"], True
     try:
         start = datetime.fromisoformat(row["attempted_at"])
-        return (start if start.microsecond else start + timedelta(seconds=1)).isoformat(timespec="microseconds")
+        return (start if start.microsecond else start + timedelta(seconds=1)).isoformat(timespec="microseconds"), False
     except (KeyError, TypeError, ValueError):
-        return None
+        return None, False
 
 
 def inspect_record(flow, row, *, live=False):
@@ -87,20 +87,23 @@ def inspect_record(flow, row, *, live=False):
     window = row.get("chat_window") or {}
     if not window and (row.get("receipt") or {}).get("manual"):
         return None
-    attempt.update(attempted_at=window.get("started_at") or _legacy_start(flow,row),
+    started, traced = ((window["started_at"], True) if window.get("started_at") else _legacy_start(flow, row))
+    attempt.update(attempted_at=started, first_contact_clicked=traced and first_contact_witness(row),
                    finished_at=window.get("finished_at") or row.get("timestamp"),
                    chat_baseline=window.get("baseline"), live_check=live)
     if not attempt["attempted_at"] or not attempt["finished_at"]:
         return None
     reviewed = None
+    published = False
     reason = "已在该岗位的 BOSS 会话核对本次本人发出的消息。"
 
     def record_proof(proof):
-        nonlocal reviewed
+        nonlocal reviewed, published
+        published = True
         try:
             reviewed = flow.ledger.review_attempt(op, "success", reason, receipt=proof)
-        except ChatReceiptConflict:
-            flow.log("chat_receipt_unverified", operation_id=op, code="message_already_claimed")
+        except ChatReceiptConflict as exc:
+            flow.log("chat_receipt_unverified", operation_id=op, code=exc.code)
 
     # The page adapter publishes before restoring the list. An interruption there
     # must not erase evidence already obtained from the original conversation.
@@ -108,6 +111,6 @@ def inspect_record(flow, row, *, live=False):
     result = _inspect(flow, attempt)
     if result.get("status") != "confirmed":
         flow.log("chat_receipt_unverified", operation_id=op, code=result.get("code") or "no_unique_message")
-    elif reviewed is None:
+    elif not published:
         record_proof(result)
     return reviewed

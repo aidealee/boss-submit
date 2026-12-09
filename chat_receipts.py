@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from browser import BrowserError, CHROME_KIND_JS
+from ledger import FIRST_CONTACT_MAX_LEAD_MS
 from source_lifecycle import _preparations, _used_pages
 
 
@@ -374,6 +376,10 @@ def _latest_possible(timestamp):
     return timestamp + 999 if timestamp % 1000 == 0 else timestamp
 
 
+def _message_key(conversation, mid):
+    return hashlib.sha256(json.dumps([conversation, mid], separators=(",", ":")).encode()).hexdigest()
+
+
 def _receipt(attempt, evidence):
     if (
         evidence.get("account") != attempt["account_name"]
@@ -417,6 +423,9 @@ def _receipt(attempt, evidence):
         ):
             continue
         mid = str(mid)
+        card = message.get("first_contact_card")
+        if card is not None and (not isinstance(card, dict) or card.get("job_id") != attempt["jobId"]):
+            continue
         after_anchor = None
         if same_baseline and baseline.get("conversation_key"):
             if anchor in positions and mid in positions:
@@ -434,23 +443,38 @@ def _receipt(attempt, evidence):
                 change = True
             elif type(baseline.get("recent_prefix_since_ms")) is int:
                 change = moment > _latest_possible(baseline["recent_prefix_since_ms"])
-        if precise or change:
-            choices[mid] = (moment, "before_after" if change else "send_window", message["status"])
+        proof = {}
+        if change or precise:
+            binding = "before_after" if change else "send_window"
+        elif card and attempt.get("first_contact_clicked") is True and "." in start_iso:
+            # The two clocks alone cannot identify an earlier message. Require the
+            # callback card generated for THIS opening directly after the greeting.
+            card_id, card_time = card.get("message_id"), card.get("sent_at_ms")
+            lead = math.ceil(begin - moment)
+            if (not 0 < lead <= FIRST_CONTACT_MAX_LEAD_MS or type(card_time) is not int
+                    or not 0 <= card_time - moment <= 1000 or not isinstance(card_id, str) or not card_id
+                    or mid not in positions or positions.get(card_id) != positions[mid] + 1):
+                continue
+            binding = "first_contact_card"
+            proof.update(card_message_id=_message_key(conversation, card_id), clock_lead_ms=lead)
+        else:
+            continue
+        choices[mid] = (moment, binding, message["status"], proof)
     if len(choices) != 1:
         return _unknown("没有找到唯一可归属于本次发送的已送达出站消息")
-    mid, (moment, binding, delivery) = next(iter(choices.items()))
-    key = hashlib.sha256(json.dumps([conversation, mid], separators=(",", ":")).encode()).hexdigest()
+    mid, (moment, binding, delivery, proof) = next(iter(choices.items()))
     return dict(
         status="confirmed",
         evidence_kind="chat_outgoing",
         operation_id=attempt["operation_id"],
         jobId=attempt["jobId"],
         account_name=attempt["account_name"],
-        message_id=key,
+        message_id=_message_key(conversation, mid),
         sent_at_ms=moment,
         attribution=binding,
         message_status=delivery,
         detail="在同账号、岗位和招聘人的对应会话内核实了本次发出的消息",
+        **proof,
     )
 
 
