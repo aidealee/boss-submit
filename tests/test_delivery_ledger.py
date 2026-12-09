@@ -31,6 +31,24 @@ class DeliveryLedger(unittest.TestCase):
         self.assertEqual(["unsettled"], [r["operation_id"] for r in self.ledger.unresolved_attempts(session_id="current")])
         self.assertEqual([], self.ledger.unresolved_attempts(job_id="same"))
 
+    def test_unconfirmed_tail_uses_original_operations_and_round_scope(self):
+        ledger = self.ledger
+        for key in ("before", "middle", "recent"):
+            ledger.record("session", {"jobId": key}, "unknown", "APPROVE", operation_id=key, round_id="round")
+        ledger.review_attempt("before", "success", "Verified prior greeting")
+        ledger.record("session", {"jobId":"other-round"}, "success", "APPROVE", round_id="other")
+        ledger.record("session", {"jobId":"review-only"}, "rejected", "REJECT", round_id="round")
+        ledger.record("other-session", {"jobId":"elsewhere"}, "success", "APPROVE", round_id="other")
+        # The later review of the first contact leaves two newer unknowns.
+        self.assertEqual(2, ledger.consecutive_unknown("session", "round"))
+        ledger.review_attempt("middle", "failed", "Verified message was not sent")
+        self.assertEqual(1, ledger.consecutive_unknown("session", "round"))
+        ledger.record("resumed-session", {"jobId":"another"}, "unknown", "APPROVE", operation_id="late", round_id="round")
+        self.assertEqual(2, ledger.consecutive_unknown("resumed-session", "round"))
+        ledger.review_attempt("late", "success", "Verified newest greeting")
+        self.assertEqual(0, ledger.consecutive_unknown("session", "round"))
+        self.assertEqual(["recent"], [r["jobId"] for r in ledger.unresolved_round_attempts("round")])
+
     def test_saved_unified_report_keeps_session_totals_and_unsettled_operations(self):
         root = self.ledger.directory
         self.ledger.record("past", {"jobId": "shared"}, "success", receipt={"evidence_kind": "delivery_notice"})

@@ -37,6 +37,9 @@ def _dependencies(s):
     # be recovered by their source binding/job or reconciled by operation ID.
     # Only a live operation or explicit user retention requires a physical tab.
     needed = set(s.get("retained_tab_ids", ()))
+    visit = s.get("chat_receipt_visit") or {}
+    if visit.get("tab_id"):
+        needed.add(visit["tab_id"])
     needed.update(v["job"]["source_tab_id"] for v in s.get("saved_detail_visits", {}).values())
     retry = s.get("cross_page", {}).get("retry") or {}
     if retry.get("job", {}).get("recheck_detail_url"):
@@ -201,7 +204,8 @@ def _preparations(s):
     lanes = [*s.get("parallel", {}).get("lanes", {}).values(),
              *s.get("parallel_bootstrap_deferred", {}).values(), pending.get("lane") or {},
              s.get("archive_witness_preparation") or {}]
-    openings = [s.get("opening_source_tab") or {}, *(lane.get("opening") or {} for lane in lanes)]
+    openings = [s.get("opening_source_tab") or {}, s.get("chat_receipt_visit") or {},
+                *(lane.get("opening") or {} for lane in lanes)]
     partials = [pending.get("filter_page") or {}, *s.get("reopening_sources", {}).values(),
                 *(lane.get("pending_filter") or {} for lane in lanes)]
     return openings, partials

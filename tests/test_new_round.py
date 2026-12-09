@@ -29,6 +29,31 @@ class NewRound(unittest.TestCase):
         validate_options(options)
         return Workflow(self.root, options).run()
 
+    def test_serial_receipt_migration_keeps_goal_and_platform_holds(self):
+        self.run_step("init", "--additional", "4")
+        cp = Checkpoint(self.root)
+        state = cp.state
+        ledger = Ledger(self.root)
+        for key in ("one", "two", "three"):
+            ledger.record(state["session_id"], {"jobId":key}, "unknown", "APPROVE",
+                          operation_id=key, round_id=state["round_id"])
+            ledger.review_attempt(key, "success", "Confirmed the corresponding outgoing message")
+        phase = state["phase"]
+        state.update(phase="halted", halted_from=phase, stop_manual=True, unknown_streak=3,
+                     stop_reason="daily_limit", stop_at=now().isoformat())
+        cp.save()
+        status = self.run_step("status")
+        self.assertEqual("daily_limit", status["stop_reason"])
+        self.assertEqual(0, status["unknown_streak"])
+        state["stop_reason"] = "consecutive_unknown"
+        cp.save()
+        self.assertEqual("resume", self.run_step("status")["next"])
+        self.run_step("init")
+        saved = Checkpoint(self.root).state
+        self.assertEqual((phase, state["round_id"], 4, 0),
+                         (saved["phase"], saved["round_id"], saved["round_target"], saved["unknown_streak"]))
+        self.assertEqual(3, ledger.confirmed_round_success(state["round_id"]))
+
     def test_new_task_detaches_legacy_workorders_revision_and_unconfirmed_operation(self):
         self.run_step("init", "--additional", "3")
         cp = Checkpoint(self.root)

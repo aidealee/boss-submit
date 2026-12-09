@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import test_round_workflow as fixture
 from ledger import Ledger
-from storage import write_json
+from storage import Checkpoint, write_json
 
 
 CATEGORY = "Current round category"
@@ -218,6 +218,40 @@ class ImmediateDelivery(unittest.TestCase):
         self.assertEqual(0, ledger.cumulative_success())
         self.assertEqual(["ordinary"], [row["jobId"] for row in ledger.stats()["unresolved_attempts"]])
         self.assertTrue(ledger.seen("ordinary"))
+
+    def test_true_receipt_hold_and_old_checkpoint_resume_without_repeating_contacts(self):
+        keys = ["position-a", "position-b", "position-c", "position-d"]
+        self.begin(keys, goal=8)
+        self.site.weak_receipts.update(keys)
+        for key in keys[:3]:
+            self.assess(key, category=CATEGORY)
+            self.finish_immediate(key)
+        state = self.state
+        self.assertEqual("consecutive_unknown", state["stop_reason"])
+        self.assertEqual(3, state["unknown_streak"])
+        held = self.step("resume", "--ack-risk")
+        self.assertEqual("reconcile", held["next"])
+        self.assertEqual(3, len(held["pending"]))
+
+        ledger = Ledger(self.root)
+        pending = ledger.unresolved_round_attempts(state["round_id"])
+        for original in pending:
+            self.step("reconcile", "--job-id", original["jobId"], "--operation-id", original["operation_id"],
+                      "--outcome", "success", "--reason", "Verified an outgoing greeting for the original contact.")
+        # Simulate the persisted 2.4.3 halt after these operations were accounted.
+        cp = Checkpoint(self.root)
+        cp.state.update(stop_reason="consecutive_unknown", stop_manual=True, unknown_streak=3)
+        cp.save()
+        self.assertEqual("resume", self.step("status")["next"])
+        self.assertNotEqual("halted", self.step("resume")["phase"])
+        self.assertEqual(state["round_id"], self.state["round_id"])
+        self.assess(keys[-1], category=CATEGORY)
+        self.finish_immediate(keys[-1])
+        self.assertEqual(1, self.state["unknown_streak"])
+        self.assertNotEqual("halted", self.state["phase"])
+        self.assertEqual(keys, [key for key,_ in self.contacts()])
+        self.assertEqual(3, self.step("status")["round_confirmed"])
+        self.assertEqual([keys[-1]], [row["jobId"] for row in ledger.unresolved_round_attempts(state["round_id"])])
 
     def test_inflight_review_rejects_wrong_job_operation_or_queue_index(self):
         self.begin(["intended", "other"], goal=1)

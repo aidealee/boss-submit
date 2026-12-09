@@ -85,10 +85,27 @@ def _job_id(job):
     return str(job.get("jobId") or job.get("job_id") or "").strip()
 
 
+class ChatReceiptConflict(ValueError):
+    """This message has already been attributed to a different contact attempt."""
+
+
+def _chat_proof(receipt, operation_id, job_id, account):
+    return (isinstance(receipt, dict) and receipt.get("status") == "confirmed"
+            and receipt.get("evidence_kind") == "chat_outgoing"
+            and operation_id and receipt.get("operation_id") == operation_id
+            and job_id and receipt.get("jobId") == job_id
+            and account and receipt.get("account_name") == account
+            and receipt.get("message_status") in {"read","delivered"}
+            and receipt.get("attribution") in {"before_after","send_window"}
+            and type(receipt.get("sent_at_ms")) is int and receipt["sent_at_ms"] > 0
+            and isinstance(receipt.get("message_id"), str) and bool(receipt["message_id"].strip()))
+
+
 def _review_target(row):
     op = row["operation_id"]
-    if (row.get("manual_review") is True and row["status"] in {"success", "failed"}
-            and op.endswith("/review")):
+    reviewed = (row.get("manual_review") is True or row.get("receipt_review") is True
+                and row["status"] == "success" and _chat_proof(row.get("receipt"), op.removesuffix("/review"), row["jobId"], row.get("account_name")))
+    if reviewed and row["status"] in {"success", "failed"} and op.endswith("/review"):
         return op[:-len("/review")], row["jobId"], row["session_id"]
     return None
 
@@ -111,7 +128,7 @@ def _paired_unknown(row, targets):
 
 
 def _current_outcomes(rows):
-    targets = {_review_target(row) for row in rows if row.get("manual_review")}
+    targets = {_review_target(row) for row in rows if row.get("manual_review") or row.get("receipt_review")}
     return [row for row in rows if not _paired_unknown(row, targets)]
 
 
@@ -150,6 +167,8 @@ def is_confirmed_delivery(row):
     if isinstance(receipt, dict):
         if receipt.get("manual") is True:
             return bool(str(row.get("detail") or "").strip())
+        if row.get("receipt_review") is True:
+            return bool(_chat_proof(receipt, row.get("reviewed_operation"), row.get("jobId"), row.get("account_name")))
         kind = receipt.get("evidence_kind")
     else:
         # Standalone batch receipts store the driver's kind at the top level.
@@ -471,7 +490,7 @@ class Ledger:
             raise ValueError("这条操作编号已绑定到其他岗位或会话")
         return _observed_receipt(stored)
 
-    def review_attempt(self, operation_id, outcome, reason, *, existing_job_id=None):
+    def review_attempt(self, operation_id, outcome, reason, *, existing_job_id=None, receipt=None):
         """Preserve the unresolved observation and attach its verified resolution as a new event."""
         self._require_writer()
         if outcome not in {"success", "failed"} or not str(reason or "").strip():
@@ -486,18 +505,29 @@ class Ledger:
             original = _observed_receipt(json.loads(item[0]))
             if existing_job_id is not None and original["jobId"] != existing_job_id:
                 raise ValueError("人工核账的岗位与原操作不一致。")
+            if receipt is not None and (outcome != "success" or original["status"] != "unknown"
+                    or not _chat_proof(receipt, operation_id, original["jobId"], original.get("account_name"))):
+                raise ValueError("消息凭证未绑定该账号的原始待核操作。")
             if original["status"] != "unknown" and not (
                     existing_job_id and outcome == "success" and _reviewable_contact(original)):
                 raise ValueError("该操作没有可核对的沟通回执。")
             previous = db.execute("SELECT payload FROM records WHERE operation_id=?", (review_op,)).fetchone()
             if previous:
                 row = json.loads(previous[0])
-                if row["status"] != outcome or not row.get("manual_review"):
+                if row["status"] != outcome or _review_target(row) != (operation_id, original["jobId"], original["session_id"]):
                     raise ValueError("此操作已登记了另一份核对结果。")
                 return row
+            if receipt is not None:
+                db.execute("CREATE TABLE IF NOT EXISTS chat_message_claims (account TEXT NOT NULL, "
+                           "message_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, PRIMARY KEY(account,message_id))")
+                claim = db.execute("INSERT INTO chat_message_claims VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                                   (original["account_name"], receipt["message_id"], operation_id))
+                if not claim.rowcount:
+                    raise ChatReceiptConflict("此条消息已有归属，当前操作保留待核。")
             row = dict(original, operation_id=review_op, status=outcome, detail=str(reason).strip(),
-                       manual_review=True, pending_receipt=False, timestamp=local_now().isoformat(timespec="seconds"),
-                       receipt={"manual": True}, reviewed_operation=operation_id)
+                       pending_receipt=False, timestamp=local_now().isoformat(timespec="seconds"),
+                       receipt=receipt if receipt is not None else {"manual": True}, reviewed_operation=operation_id)
+            row["manual_review" if receipt is None else "receipt_review"] = True
             for prior_only in ("legacy_source", "legacy_record", "outcome_code", "evidence_kind"):
                 row.pop(prior_only, None)
             if original["status"] != "unknown":
@@ -549,6 +579,37 @@ class Ledger:
         raw = self._read("SELECT payload FROM records WHERE job_id=? ORDER BY rowid", (job_id,))
         outcomes = _current_outcomes([_observed_receipt(json.loads(body)) for (body,) in raw])
         return [row for row in outcomes if _reviewable_contact(row)]
+
+    def consecutive_unknown(self, session_id, round_id=None):
+        """Count the unresolved tail in commit order, or return None if there is no eligible ledger evidence."""
+        if not session_id or not self.database.is_file():
+            return None
+        # A late review resolves its own attempt in place. Its insertion time
+        # cannot resolve or interrupt a sequence of more recent unknown sends.
+        # A resumed round can keep its round ID across more than one session.
+        # For earlier cumulative-mode checkpoints the session itself is the boundary.
+        session_filter, params = ("", ()) if round_id else (" AND attempt.session_id=?", (session_id,))
+        sql = """
+            SELECT attempt.payload, review.payload
+            FROM records AS attempt NOT INDEXED
+            LEFT JOIN records AS review ON review.operation_id=attempt.operation_id || '/review'
+                AND review.job_id=attempt.job_id AND review.session_id=attempt.session_id
+            WHERE attempt.outcome <> 'rejected'
+        """ + session_filter + " ORDER BY attempt.rowid DESC"
+        streak = None
+        with closing(self._connect()) as db:
+            if self.readonly and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
+                return None
+            for raw, review in db.execute(sql, params):
+                row = _observed_receipt(json.loads(raw))
+                if (row.get("legacy_source") or row.get("round_id") != round_id
+                        or row.get("decision") != "APPROVE" or _review_target(row)):
+                    continue
+                key = (row["operation_id"], row["jobId"], row["session_id"])
+                if row["status"] != "unknown" or (review and _review_target(json.loads(review)) == key):
+                    return streak or 0
+                streak = (streak or 0) + 1
+        return streak
 
     def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None):
         """Select the original unresolved operations and match reviews by operation, job and session."""

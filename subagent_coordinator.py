@@ -101,7 +101,7 @@ def guard(flow):
     if not wave:
         return None
     s = flow.s
-    if step == "reconcile" and getattr(flow.args, "job_id", None):
+    if step == "reconcile" and (getattr(flow.args, "job_id", None) or not getattr(flow.args, "outcome", None)):
         # A verified receipt can release quota while independent readers still have leases.
         return None
     if s.get("inflight"):
@@ -119,6 +119,8 @@ def guard(flow):
             return {"wave_id": wave["id"], "code": "lane_cancelled",
                     "next": "drain-approved" if s.get("drain_approved") else action,
                     "detail": "原工单已停止。按已保存的收回或汇总操作继续。"}
+    if step == "resume" and s.get("phase") == "halted" and s.get("stop_reason") == "receipt_streak_resolved":
+        return None  # Recheck the account/platform before returning the saved worker pool.
     if s.get("jd_batch_stage") == "stream" and s.get("phase") in {"queue", "decide"}:
         if step in {"resume", "subagent-dispatch"}:
             return {**_offer(flow), "next": flow.next_step()}

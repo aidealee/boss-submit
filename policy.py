@@ -143,6 +143,9 @@ def _check_package(cache_dir):
 
 def startup_selfcheck(cache_dir=None):
     critical, warnings = [], []
+    for asset in ("chat-receipt.js", "chat_receipts.py", "receipt_check.py"):
+        if not (ROOT / asset).is_file():
+            critical.append(f"缺少消息核账组件 {asset}")
     try:
         config, fallback = _read_rules()
         if fallback:

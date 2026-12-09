@@ -1680,6 +1680,15 @@ class Browser:
             summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
         return summary
 
+    def inspect_chat_receipt(self, attempt, *, state, checkpoint, baseline_only=False):
+        """Use the coordinator's Chrome session to inspect one BOSS conversation."""
+        from chat_receipts import inspect_attempt
+        return inspect_attempt(self, attempt, state, checkpoint, baseline_only=baseline_only)
+
+    def restore_chat_visit(self, state, checkpoint, *, acknowledged=False):
+        from chat_receipts import restore_visit
+        return restore_visit(self, state, checkpoint, acknowledged=acknowledged)
+
     def deliver(self, job, jd):
         self.attempted = False
         try:
@@ -1737,6 +1746,8 @@ class Browser:
         before_contact = getattr(self, "before_contact", None)
         if before_contact:
             before_contact()
+        if callback := getattr(self, "before_first_contact", None):
+            callback()
         self.attempted = True
         try:
             action = self._op("begin",arg)

@@ -809,6 +809,7 @@ def reconcile(flow):
     if row["status"] != "unknown" and args.outcome != "success":
         return {"needs_user": True, "detail": "此观察记录以前的沟通，尚无本人确认的送达证据，本档继续保留。"}
     reviewed = flow.ledger.review_attempt(row["operation_id"], args.outcome, args.reason, existing_job_id=args.job_id)
+    flow.sync_receipt_streak()
     if not is_confirmed_delivery(reviewed):
         candidate["reason"] = reviewed["detail"]
     flow.log("manual_review", jobId=args.job_id, outcome=args.outcome)
