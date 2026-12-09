@@ -22,10 +22,14 @@
   if (location.origin !== "https://" + plan.urls.host) {
     return failure("wrong_landing", "标签页已离开岗位列表：" + location.origin + path);
   }
-  const body = text(document.body);
+  // A 2.4.4/2.4.5 checkpoint may still own a temporary inbox tab. On
+  // retirement inspect only its platform notices and signed-in account.
+  const retiringInbox = op === "inspect" && job.retireLegacyInbox === true &&
+    path.replace(/\/$/, "") === "/web/geek/chat";
+  const body = retiringInbox ? text(document.body).replace(text(first(".chat-container")), "") : text(document.body);
   const dialogs = all(s.dialog).filter(visible);
   const notices = dialogs.concat(all(s.feedback).filter(visible));
-  const notice = notices.map(text).join("\n");
+  const notice = (retiringInbox ? notices.filter(el => !el.closest(".im-list,.friend-content")) : notices).map(text).join("\n");
   const gate = word(body, w.strong_risk);
   if (gate || first(s.security_frame)) return failure("risk_control", "平台安全验证：" + (gate || "验证框"));
   if (word(body, w.auth) || all(s.login).some(el => visible(el) && /登录|注册/.test(text(el)))) {
@@ -43,6 +47,10 @@
   if (quota && notice.includes(quota[0])) return {quota_notice:quota[0],url};
   const weak = word(body, w.weak_risk);
   if (weak) return {weak, url};
+  if (retiringInbox) {
+    const users = new Set(all(".user-nav .nav-figure .label-text").filter(visible).map(text).filter(Boolean));
+    return {url, user:users.size === 1 ? [...users][0] : ""};
+  }
   const identityOnly = op === "inspect" && job.identityOnly === true;
   const cleanPath = path.replace(/\/$/, "");
   const savedDetail = Boolean(job.savedDetailUrl);
@@ -456,6 +464,11 @@
       end:word(body,w.end)||"",virtual:!!first(s.virtual),
       empty:Boolean(first(s.empty) || word(body,w.empty)),remaining,used:num};
     const root = listScrollRoot(cards.at(-1)?.el || first(s.cards));
+    // A failed targeted lookup can reconcile a saved queue at this exact scroll
+    // position using the IDs already read above. An unidentified row leaves a gap.
+    if (focusId && jobs.length && !unidentified.length && !jobs.some(row=>row.jobId===String(focusId))) {
+      result.mounted_ids = jobs.map(row=>row.jobId);
+    }
     const anchors = [...cards.map(row=>row.el),...all(s.cards).filter(visible)];
     const regions = all(s.list_container).filter(el=>visible(el) && !el.closest(s.panels) &&
       !el.closest(s.cards) && (!anchors.length || anchors.some(row=>el.contains(row))));

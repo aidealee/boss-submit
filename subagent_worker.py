@@ -249,6 +249,16 @@ def _validate_observation(row, handle, request):
                        or card.get("source_tab_id") != handle["tab_id"] or card.get("source_url") != lane["target"]["url"]
                        for card in extra) or len({job["jobId"], *(card["jobId"] for card in extra)}) != len(extra) + 1):
             raise ValueError("重复名片的岗位编号或来源与工单不符。")
+    if "missing_jobs" in event:
+        extra = event["missing_jobs"]
+        assigned = {j["jobId"]: j for j in request["lane"].get("pending", ())}
+        if (event.get("kind") != "incomplete" or request["handle"].get("recheck_job_id")
+                or event.get("code") not in {"stale_job", "job_identity_unverified"} or not isinstance(extra, list)
+                or any(not isinstance(card, dict) or assigned.get(card.get("jobId")) != card
+                       or card.get("source_tab_id") != handle["tab_id"] or card.get("source_url") != lane["target"]["url"]
+                       or card.get("source_position") is None or card["source_position"] != job.get("source_position")
+                       for card in extra) or len({job["jobId"], *(card["jobId"] for card in extra)}) != len(extra) + 1):
+            raise ValueError("离开当前窗口的岗位与工单的来源或原位置不符。")
     if event.get("kind") == "jd":
         jd = event.get("jd") or {}
         snapshot = request["lane"].get("archived_job_detail")

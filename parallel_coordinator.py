@@ -650,11 +650,13 @@ def accept_observation(flow, keyword, cursor, observation, *, recheck=False):
     if observation["kind"] in {"jd", "review_reused", "card_excluded", "incomplete"}:
         counts = cursor.setdefault("reader_events", {})
         kind = observation["kind"]
-        counts[kind] = counts.get(kind, 0) + 1 + len(observation.get("reused_jobs", ()))
+        counts[kind] = counts.get(kind, 0) + 1 + len(observation.get("reused_jobs", ())) + len(observation.get("missing_jobs", ()))
     lanes[keyword] = cursor
     staged = _merge(flow, cursor, observation, recheck=recheck)
     for job in observation.get("reused_jobs", ()):
         _merge(flow, cursor, {"kind": "review_reused", "job": job})
+    for job in observation.get("missing_jobs", ()):
+        _merge(flow, cursor, dict(kind="incomplete", job=job, code="stale_job", detail=parallel_lanes.MissingCardError.absent))
     return staged
 
 

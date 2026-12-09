@@ -42,6 +42,20 @@ class BrowserError(RuntimeError):
 class MissingCardError(BrowserError):
     """The original ID is absent in this window; restoring its original position may locate it."""
 
+    position = None
+    mounted_ids = frozenset()
+    absent = "原岗位 ID 已离开当前列表"
+    namesake = "原岗位 ID 已离开列表，当前同名卡片不能替代原岗位"
+
+    @classmethod
+    def from_rows(cls, job, rows):
+        if job.get("title") and any(display_name_key(row["title"]) == display_name_key(job["title"]) for row in rows):
+            return cls("job_identity_unverified", cls.namesake)
+        return cls("stale_job", cls.absent)
+
+    def covers(self, job):
+        return self.position is not None and self.position == job.get("source_position")
+
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -1349,6 +1363,14 @@ class Browser:
             else:
                 if observation.get("total_rows") or observation["jobs"] or observation.get("unidentified") or observation.get("empty"):
                     self._owned_tab(tidy=True)
+                    mounted = observation.get("mounted_ids")
+                    if (focus and mounted and not observation.get("unidentified") and self.expected_user and self.expected_url
+                            and self._page_key(observation.get("source_url")) == self.expected_url
+                            and focus["jobId"] not in mounted):
+                        exc = MissingCardError.from_rows(focus, observation["jobs"])
+                        exc.position = observation.get("position")
+                        exc.mounted_ids = frozenset(mounted)
+                        raise exc
                     return [dict(card, source_tab_id=self.tab_id) for card in observation["jobs"]]
             if attempt + 1 < self.timing["landing_checks"]:
                 time.sleep(self.timing["landing_poll_seconds"])
@@ -1362,9 +1384,7 @@ class Browser:
         rows = self.surface(focus=job)
         same_id = [row for row in rows if job.get("jobId") and str(row["jobId"]) == str(job["jobId"])]
         if not same_id:
-            if job.get("title") and any(display_name_key(row["title"]) == display_name_key(job["title"]) for row in rows):
-                raise MissingCardError("job_identity_unverified","原岗位 ID 已离开列表，当前同名卡片不能替代原岗位")
-            raise MissingCardError("stale_job","原岗位 ID 已离开当前列表")
+            raise MissingCardError.from_rows(job, rows)
         if len({(display_name_key(row.get("title")), display_name_key(row.get("company"))) for row in same_id}) > 1:
             raise BrowserError("job_identity_unverified","同一岗位 ID 在当前列表对应多条相互冲突的卡片")
         match = next((r for r in same_id if r["page_order"]==job.get("page_order")),same_id[0])
@@ -1619,8 +1639,8 @@ class Browser:
         try:
             try:
                 aligned = self.align_card(job)
-            except MissingCardError:
-                if job.get("source_position") is None:
+            except MissingCardError as exc:
+                if job.get("source_position") is None or exc.covers(job):
                     raise
                 self._op("restore_list", {"position": job["source_position"], "source_url": source})
                 time.sleep(self.timing["render_wait_seconds"])
@@ -1680,29 +1700,14 @@ class Browser:
             summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
         return summary
 
-    def inspect_chat_receipt(self, attempt, *, state, checkpoint, baseline_only=False):
-        """Use the coordinator's Chrome session to inspect one BOSS conversation."""
-        from chat_receipts import inspect_attempt
-        return inspect_attempt(self, attempt, state, checkpoint, baseline_only=baseline_only)
-
-    def restore_chat_visit(self, state, checkpoint, *, acknowledged=False):
-        from chat_receipts import restore_visit
-        return restore_visit(self, state, checkpoint, acknowledged=acknowledged)
-
     def deliver(self, job, jd):
         self.attempted = False
         try:
             if job.get("recheck_detail_url"):
                 if jd.get("detail_url") != self.saved_detail_url(job) or jd.get("identity_basis") != "saved_link_id_title_company":
                     raise BrowserError("job_identity_unverified", "发送前需要归档岗位当前独立详情的审批")
-                result = self._visit_saved_detail(job, jd)
-            else:
-                result = self._deliver(job, jd)
-            if self.attempted and result.get("status") == "unknown":
-                # Normal returns here follow the verified job's acknowledged start click.
-                # A bridge exception while dispatching it cannot establish this fact.
-                result["first_contact_clicked"] = True
-            return result
+                return self._visit_saved_detail(job, jd)
+            return self._deliver(job, jd)
         except BrowserError as err:
             err.attempted = self.attempted
             raise
@@ -1752,8 +1757,6 @@ class Browser:
         before_contact = getattr(self, "before_contact", None)
         if before_contact:
             before_contact()
-        if callback := getattr(self, "before_first_contact", None):
-            callback()
         self.attempted = True
         try:
             action = self._op("begin",arg)

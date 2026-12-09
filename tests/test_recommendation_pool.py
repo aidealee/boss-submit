@@ -92,6 +92,25 @@ class RecommendationPool(unittest.TestCase):
             tickets = self.state["subagent_wave"]["tickets"]
         self.fail("The independent fixture pages never reached their end")
 
+    def test_native_ticket_resumes_a_changed_window_and_preserves_unread_jobs(self):
+        feeds = [["gone", "gone-too", "present"]]
+        tickets = self.start(feeds)
+        self.cycle(tickets)
+        feeds[0] = ["fresh", "present"]
+        dom = self.bridge.dom
+        def changed(tid, op, args):
+            result = dom(tid, op, args)
+            if op == "cards" and args.get("focusId") and args["focusId"] not in feeds[0]:
+                result.update(jobs=[], total_rows=len(feeds[0]), mounted_ids=list(feeds[0]))
+            return result
+        with patch.object(self.bridge, "dom", side_effect=changed):
+            self.cycle(self.state["subagent_wave"]["tickets"])
+            self.assertEqual({"gone", "gone-too"}, set(self.state["cross_page"]["unread"]))
+            self.assertEqual(["present"], [j["jobId"] for j in self.state["parallel"]["lanes"][""]["pending"]])
+            self.cycle(self.state["subagent_wave"]["tickets"])
+        self.assertIn("present", self.state["jd_reviews"])
+        self.assertEqual([], self.bridge.contacts)
+
     def test_old_automatic_daily_pay_rejection_gets_a_fresh_review_when_seen_again(self):
         from ledger import Ledger
         tickets = self.start([["repeat"]], replacements=[["repeat"]], stalled=[0], goal=2)

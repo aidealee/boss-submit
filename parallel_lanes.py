@@ -466,6 +466,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     multiple_feeds = scope.get("recommendation_only") or len(recommendation_keys(plan)) > 1
     recommendation_pool = multiple_feeds and source_query(lane["keyword"], plan) is None
     scan_ahead = lane.pop("scan_ahead", False)
+    saved_queue = bool(queue) and not scan_ahead
     try:
         saved_detail = lane.pop("archived_job_detail", None)
         if saved_detail is not None:
@@ -488,7 +489,13 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
             if scan_ahead:
                 lane["last_overlap_frontier"] = len(set(seen))
             try:
-                result = driver.collect(seen, previous)
+                # A previously absent card may be reviewed when it actually returns.
+                # Keep it in the source's cumulative discovery count across retries.
+                queued = {job["jobId"] for job in queue}
+                retryable = {jid for jid in seen if jid not in queued and (review := (reviews or {}).get(jid))
+                             and review.get("status") == "incomplete"
+                             and review.get("reason") in (MissingCardError.absent, MissingCardError.namesake)}
+                result = driver.collect([jid for jid in seen if jid not in retryable], previous)
             except BrowserError as exc:
                 if scan_ahead and queue and exc.code == "empty_list":
                     return {"kind": "window"}
@@ -502,7 +509,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                     raise BrowserError("wrong_landing", "卡片来源与本路绑定不符")
                 job.update(jobId=str(job["jobId"]), source_url=driver.expected_url,
                            salary_max_k=parse_salary_max_k(job.get("salary", "")))
-            seen.extend(job["jobId"] for job in new)
+            seen.extend(job["jobId"] for job in new if job["jobId"] not in retryable)
             batch = lane["batch"] = dict(result["state"], batch_num=previous.get("batch_num", 0) + 1,
                                          total_cards=len(jobs), total_extracted=len(seen))
             if scan_ahead:
@@ -541,7 +548,9 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                     return dict(kind="review_reused", job=repeats[0], reused_jobs=repeats[1:], unidentified=unidentified)
             try:
                 mounted = driver.align_card(job)
-            except MissingCardError:
+            except MissingCardError as exc:
+                if exc.covers(job):
+                    raise
                 mounted = {}
             if reviewed_card(prior, mounted):
                 queue.pop(0)
@@ -555,7 +564,9 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if match and (not old or (old["rule"], old["evidence"]) == (match["rule"], match["evidence"])):
             try:
                 current = driver.align_card(job)
-            except MissingCardError:
+            except MissingCardError as exc:
+                if exc.covers(job):
+                    raise
                 current = {}
             if card_match(current, rules) == match:
                 driver.card_exclusions[job_id] = {**job, **match}
@@ -577,9 +588,23 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
             return dict(kind="stopped", unidentified=unidentified)
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"} and queue:
             job = queue.pop(0)
+            event = dict(kind="incomplete", job=job, code=exc.code, detail=exc.detail, unidentified=unidentified)
+            if isinstance(exc, MissingCardError) and exc.covers(job) and saved_queue and not forced:
+                # A namesake with another ID cannot invalidate a verified approval
+                # of this ID from a different source.
+                event["code"] = "stale_job"
+                # Every other card collected at this position was checked by the same
+                # mounted-ID observation. Preserve cards from other scroll positions.
+                missing = [card for card in queue if exc.covers(card) and card["jobId"] not in exc.mounted_ids
+                           and card.get("source_url") == job.get("source_url")
+                           and card.get("source_tab_id") == job.get("source_tab_id")]
+                if missing:
+                    missing_ids = {card["jobId"] for card in missing}
+                    queue[:] = [card for card in queue if card["jobId"] not in missing_ids]
+                    event["missing_jobs"] = missing
             if job["jobId"] in forced:
                 forced.remove(job["jobId"])
-            return dict(kind="incomplete", job=job, code=exc.code, detail=exc.detail, unidentified=unidentified)
+            return event
         if exc.code in {"stale_page", "page_filter_unverified", "page_timeout"} and not lane.get("binding_retry"):
             lane["binding_retry"] = "requested"
             return dict(kind="window", unidentified=unidentified)

@@ -94,7 +94,7 @@ if ($package.TrimEnd('\') -eq $Destination.TrimEnd('\')) {
 $payload = @(
     'SKILL.md', 'INSTALL.md', 'references\round-plan.md', 'references\operations.md', 'references\dot-workers.md', 'README.md', 'README.en.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
     '.gitignore', 'install.ps1', 'installer-baseline.json', 'requirements.txt', 'user_profile.example.json',
-    'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'chat-receipt.js', 'browser.py', 'chat_receipts.py', 'receipt_check.py', 'ledger.py',
+    'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'browser.py', 'ledger.py',
     'job_review.py', 'legacy_history.py', 'reporting.py', 'storage.py', 'policy.py', 'workflow.py', 'full_jd.py', 'tiers.py', 'round_plan.py', 'round_revision.py', 'round_lifecycle.py',
     'parallel_lanes.py', 'parallel_coordinator.py', 'subagent_worker.py', 'subagent_coordinator.py', 'insights.py', 'source_lifecycle.py',
     'scripts\serial_loop.py', 'scripts\review_worker.py', 'scripts\run_lock.py', 'scripts\standalone.py', 'scripts\jd_reader.py',
@@ -125,7 +125,7 @@ if (Test-Path -LiteralPath $receiptPath) {
 }
 
 $retired = @()
-foreach ($file in @('scripts\job_filter.py', 'scripts\deliver_engine.py')) {
+foreach ($file in @('scripts\job_filter.py', 'scripts\deliver_engine.py', 'chat-receipt.js', 'chat_receipts.py', 'receipt_check.py')) {
     $target = Join-Path $destination $file
     if (-not $oldHashes.ContainsKey($file)) { continue }
     Assert-PlainPath (Split-Path -Parent $target)

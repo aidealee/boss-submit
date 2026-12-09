@@ -13,7 +13,6 @@ import round_revision
 import round_lifecycle
 import source_lifecycle
 
-import receipt_check
 from browser import Browser, BrowserError, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
@@ -337,9 +336,9 @@ class Workflow:
                 or job.get("source_tab_id") != tab_id or source.get("session") != visit.get("session")
                 or visit.get("session") != s.get("bridge_session") or visit.get("account") != s.get("account_name")):
             return None
-        pending = ((s.get("inflight") or {}).get("jobId") == job["jobId"]
-                   or bool(self.ledger.unresolved_attempts(job_id=job["jobId"])))
-        return dict(visit, pending_receipt=pending)
+        # Once recorded, a pending receipt is protected by its operation ID.
+        # Only an in-flight contact still needs exclusive use of this detail tab.
+        return dict(visit, pending_receipt=(s.get("inflight") or {}).get("jobId") == job["jobId"])
 
     def checkpoint_saved_visit(self, job, entering):
         s = self.s
@@ -369,7 +368,6 @@ class Workflow:
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
             driver = self.driver
-            driver.before_first_contact = self.mark_chat_start
             driver.saved_visit = self.saved_visit
             driver.checkpoint_saved_visit = self.checkpoint_saved_visit
             binding = self.s.get("source_tabs", {}).get(str(driver.tab_id)) or {}
@@ -394,12 +392,6 @@ class Workflow:
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
                 self.driver.borrowed_tab = self.driver.tab_id
         return self.driver
-
-    def mark_chat_start(self):
-        intent = self.s.get("inflight")
-        if intent and not intent.get("chat_started_at"):
-            intent["chat_started_at"] = now().isoformat()
-            self.cp.save(refresh_views=False)
 
     def check_parallel_contact_context(self, driver):
         import parallel_lanes
@@ -1574,7 +1566,7 @@ class Workflow:
         pending = self.round_wait()
         if pending:
             return {"status": "awaiting_receipts", "next": "reconcile", "pending": pending,
-                    "detail": "余下名额已有待核发送。先执行 reconcile，自动核对对应会话。", **self.target_progress()}
+                    "detail": "余下名额已有待核发送。有本次送达依据时可按原操作号补录。", **self.target_progress()}
         if self.target_state() == "makeup":
             completed, successes = self.coverage()
             group = (s["page"]["keyword_runs"][-1].get("direction") if s["page"]["keyword_runs"] else "")
@@ -1598,19 +1590,11 @@ class Workflow:
                 raise ValueError("本轮即时审批缺少匹配类别，请复核原岗位。")
             jd = dict(jd, immediate_fields=expected_fields)
         check_stop_requested()
-        try:
-            baseline = receipt_check.before_delivery(self, job, jd, op)
-        except BrowserError as exc:
-            if exc.code in {"stale_job", "incomplete_jd", "job_identity_unverified"}:
-                return full_jd.incomplete(self, job, exc.code, exc)
-            return self.halt(exc.code, str(exc), incident_tab=getattr(exc, "incident_tab", None))
         # Commit the intent before a click can reach the other side of the bridge.
         s.update(phase="sending", decision=decision, inflight=dict(operation_id=op, jobId=job["jobId"],
                  index=s["next_index"], started_at=now().isoformat()))
         if s.get("round_id"):
             s["inflight"]["round_id"] = s["round_id"]
-        if baseline:
-            s["inflight"]["chat_baseline"] = baseline
         self.save()
         self.log("contact_intent", **s["inflight"])
         try:
@@ -1621,9 +1605,6 @@ class Workflow:
                 self.save()
             raise
         except BrowserError as exc:
-            if getattr(exc, "attempted", True):
-                s["inflight"]["chat_finished_at"] = now().isoformat()
-                self.cp.save(refresh_views=False)
             if exc.code == "stream_busy" and not getattr(exc, "attempted", True):
                 s.update(inflight=None, phase="parallel_discovery", jd_batch_stage=None, next_index=0,
                          current_index=0, queue=[], current_jd=None, decision=None)
@@ -1656,11 +1637,6 @@ class Workflow:
         if status == "success" and not is_confirmed_delivery({"status": status, "receipt": result}):
             status = "unknown"
             detail = "缺少当前岗位的送达确认，待核账。" + detail
-        if status == "unknown":
-            # Bound the check to the original operation even when reconcile runs on another day.
-            intent = s["inflight"]
-            intent["chat_finished_at"] = now().isoformat()
-            self.cp.save(refresh_views=False)
         restoration = result.get("source_restore_error")
         extra = {}
         if restoration:
@@ -1668,15 +1644,7 @@ class Workflow:
             # the return to the list still needs the regular resume verification.
             extra["halt_after"] = restoration["code"]
             detail += "；返回原列表时需要复核：" + restoration["detail"]
-        if status == "unknown":
-            extra["chat_window"] = dict(started_at=intent.get("chat_started_at") or intent["started_at"], finished_at=intent["chat_finished_at"],
-                                        baseline=intent.get("chat_baseline"))
         row = self.commit(job, decision, status, detail, op, receipt=result, **extra)
-        if status == "unknown" and not restoration:
-            try:
-                receipt_check.inspect_record(self, row, live=True)
-            except BrowserError as exc:
-                return self.complete(dict(row, halt_after=exc.code, detail=str(exc), incident_tab=getattr(exc, "incident_tab", None)))
         return self.complete(row)
 
     def reset_failed(self):
@@ -1745,30 +1713,6 @@ class Workflow:
         return {"status": reviewed["status"], "next": self.next_step(), "report": self.report(),
                 **self.target_progress()}
 
-    def _inspect_pending_chats(self):
-        if not receipt_check.allowed(self):
-            return None
-        last, confirmed = None, []
-        for row in self.ledger.unresolved_attempts(session_id=None if self.s.get("round_id") else self.s.get("session_id"),
-                                                   round_id=self.s.get("round_id"), job_id=self.args.job_id):
-            if self.args.operation_id and row["operation_id"] != self.args.operation_id:
-                continue
-            try:
-                reviewed = receipt_check.inspect_record(self, row)
-            except BrowserError as exc:
-                # The chat reader commits evidence before it tries to restore the
-                # tab. Reflect that commit even when restoration exposes a safety stop.
-                self._restore_reviewed_outcomes()
-                self.sync_receipt_streak()
-                return self.halt(exc.code, str(exc), incident_tab=getattr(exc, "incident_tab", None))
-            if reviewed:
-                last = self._after_receipt_review(row, reviewed)
-                confirmed.append(row["operation_id"])
-        if confirmed:
-            return {**last, "confirmed_operations": confirmed,
-                    "pending": self.ledger.pending_round_contacts(self.s.get("round_id"))}
-        return None
-
     def reconcile(self):
         s = self.s
         intent = s.get("inflight")
@@ -1780,9 +1724,6 @@ class Workflow:
                     self.cp.save(refresh_views=False)
                     return {"status": reviewed["status"], "already_reconciled": True,
                             "next": self.next_step(), "report": self.report(), **self.target_progress()}
-            scanned = self._inspect_pending_chats()
-            if scanned:
-                return scanned
         if not intent and tiers.enabled(s) and not s.get("drain_approved"):
             reviewed = tiers.reconcile(self)
             if reviewed is not None:
@@ -1793,7 +1734,7 @@ class Workflow:
                 pending = blocking or self.ledger.pending_round_contacts(s.get("round_id"))
                 if pending and not self.args.outcome:
                     return {"status":"pending", "needs_user":bool(blocking), "pending":pending, "next":self.next_step(),
-                            **self.target_progress(), "instructions":"尚无可归属的会话证据，原操作保留待核。"
+                            **self.target_progress(), "instructions":"当前岗位页未确认送达，原操作保留待核。"
                             + ("核实后可按原操作号补录。" if blocking else "可从当前断点继续其他岗位。")}
                 raise ValueError("当前没有中断的发送。核对已记账的未知结果时请提供 --job-id。")
             outstanding = self.ledger.unresolved_attempts(job_id=self.args.job_id)
@@ -1806,8 +1747,11 @@ class Workflow:
             prior = outstanding[0] if outstanding else None
             if not prior:
                 raise ValueError("此岗位没有待人工核对的结果。")
+            if not self.args.outcome:
+                return {"status":"pending", "needs_user":bool(self.round_wait()), "job":prior, "next":self.next_step(),
+                        **self.target_progress(), "instructions":"原操作保留待核。取得本人核实的依据后可按原操作号补录。"}
             if self.args.outcome not in {"success", "failed"} or not self.args.reason.strip():
-                return {"needs_user":True, "job":prior, "instructions":"本人核实该岗位本次消息是否已发送后，传入 --outcome success 或 failed 并附 --reason。不能确认时保留待核。"}
+                return {"needs_user":True, "job":prior, "instructions":"请传入 --outcome success 或 failed，并用 --reason 说明已核实的依据。"}
             reviewed = self.ledger.review_attempt(prior["operation_id"], self.args.outcome, self.args.reason)
             return self._after_receipt_review(prior, reviewed)
         op, key, index = intent["operation_id"], intent.get("jobId"), intent.get("index")
@@ -1818,7 +1762,7 @@ class Workflow:
         found = self.ledger.get_operation(op)
         if not found and not self.args.outcome and not intent.get("chat_finished_at"):
             return {"needs_user":True, "inflight":intent, "job":job,
-                    "instructions":"原发送缺少可归属的消息或结束时间，保留断点。请核实原会话后登记结果。"}
+                    "instructions":"原发送中断且没有可归属的回执。请按原操作号登记核实结果；仍无法确认可登记 unknown 后继续。"}
         if (not key or index != s["next_index"] or not job or job.get("jobId") != key
                 or (s.get("decision") or {}).get("jobId") != key
                 or (s.get("current_jd") or {}).get("jobId") != key):
@@ -1828,11 +1772,6 @@ class Workflow:
                                 chat_window=dict(started_at=intent.get("chat_started_at") or intent["started_at"], finished_at=intent["chat_finished_at"],
                                                  baseline=intent.get("chat_baseline")))
         if found:
-            if found["status"] == "unknown" and not self.args.outcome:
-                try:
-                    receipt_check.inspect_record(self, found)
-                except BrowserError as exc:
-                    return self.complete(dict(found, halt_after=exc.code, detail=str(exc), incident_tab=getattr(exc, "incident_tab", None)))
             return self.complete(found)
         if not self.args.outcome or not self.args.reason.strip():
             return {"needs_user":True, "inflight":intent, "job":job,
@@ -2252,11 +2191,6 @@ class Workflow:
         revision_action = round_revision.route(self)
         if revision_action is not None:
             return revision_action
-        if (a.step == "resume" and not s.get("inflight") and s.get("stop_reason") in {
-                "consecutive_unknown", "receipt_streak_resolved"} and receipt_check.allowed(self)):
-            result = self._inspect_pending_chats()
-            if result and (result.get("code") or self.target_state() in {"daily_limit","target_reached"}):
-                return result
         if s.get("round_plan", {}).get("subagent_count"):
             import subagent_coordinator
             held = subagent_coordinator.guard(self)
@@ -2289,15 +2223,6 @@ class Workflow:
                 else:
                     return {"code": code, "detail": batch_stop.get("detail", "独立批次已暂停，请先查看原页。"),
                             "next": "次日重新初始化" if code == "daily_limit" and same_day else "人工处理后 init --ack-risk"}
-        recovering_chat = (a.step == "init" and a.ack_risk or a.step == "resume" and
-                           (s.get("stop_reason") in RECHECKABLE_PAGE_STOPS
-                            or (s.get("serial_safety_incident") or {}).get("acknowledged")))
-        if (s.get("chat_receipt_visit") and a.step in browser_steps and (receipt_check.allowed(self) or recovering_chat)
-                and not (s.get("stop_reason") == "daily_limit" and str(s.get("stop_at"))[:10] == now().date().isoformat())):
-            try:
-                self.browser().restore_chat_visit(s, lambda: self.cp.save(refresh_views=False), acknowledged=bool(recovering_chat))
-            except BrowserError as exc:
-                return self.halt(exc.code, exc.detail, incident_tab=getattr(exc, "incident_tab", None))
         if a.step == "import-history":
             if not a.source_dir:
                 raise ValueError("请用 --source-dir 指定旧台账目录。")
@@ -2400,6 +2325,12 @@ class Workflow:
                 hold = self.recheck_serial_incident(acknowledged_marker)
                 if hold:
                     return hold
+                if (s.get("chat_receipt_visit") and "safety_source" not in s.get("parallel", {})
+                        and not s.get("inflight") and not s.get("ended_explicitly")):
+                    try:
+                        source_lifecycle.retire_legacy_inbox(self)
+                    except BrowserError as exc:
+                        return self.halt(exc.code, str(exc), incident_tab=getattr(exc, "incident_tab", None))
             if a.step == "subagent-dispatch" and job_review.displaced_retry(s):
                 return self.resume_planned()
             if s.get("pending_page") and a.step not in {"init", "resume"} and not (

@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.5** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally. When the job page has no delivery notice, Dot checks the matching BOSS conversation for the outgoing message. Inconclusive attempts stay pending and cannot be resent.
+**boss-submit 2.4.6** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally. Dot records an explicit delivery notice on the current job page. An inconclusive attempt stays pending under its original operation ID while other eligible jobs can proceed. Receipt checks never switch or reload pages, and pending contacts cannot be resent.
 
 ## Install and get started
 
@@ -21,7 +21,7 @@ Point Dot to `SKILL.md` in the installation directory. Run `py -3 scripts/serial
 
 For a first run, ask “Use boss-submit to set up my profile and read one full job description without contacting anyone.” When ready to apply, give the agent the scope and the number of additional confirmed contacts you want. To check or continue an existing run, ask for its status or ask it to resume from the checkpoint. [Profile template](user_profile.example.json)
 
-You can change requirements mid-task. Tell Dot what changed. Earlier instructions still apply wherever they agree with the update. Confirmed contacts stay in the ledger. Dot reconciles uncertain deliveries and applies the latest criteria to pending jobs.
+You can change requirements mid-task. Tell Dot what changed. Earlier instructions still apply wherever they agree with the update. Confirmed contacts stay in the ledger. Dot retains pending receipts by their original operation ID and applies the latest criteria to pending jobs.
 
 ## Choose how to review jobs
 

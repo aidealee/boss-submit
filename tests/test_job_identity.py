@@ -44,6 +44,11 @@ class JobIdentity(unittest.TestCase):
             resumed = Workflow(root, args)
             self.assertEqual(job["jobId"], resumed.saved_visit(5)["job"]["jobId"])
             self.assertFalse(resumed.saved_visit(5)["pending_receipt"])
+            # A committed unknown prevents another send without reserving this list tab.
+            resumed.ledger.record("session", job, "unknown", decision="APPROVE", operation_id="original", round_id="round")
+            self.assertTrue(resumed.ledger.seen(job["jobId"]))
+            self.assertFalse(resumed.saved_visit(5)["pending_receipt"])
+            self.assertEqual(["original"], [r["operation_id"] for r in resumed.ledger.unresolved_attempts(job_id=job["jobId"])])
             resumed.s["inflight"] = {"jobId": job["jobId"]}
             self.assertTrue(resumed.saved_visit(5)["pending_receipt"])
             for update in ({"retained_tab_ids": [5]}, {"account_name": "Other"}, {"bridge_session": "new"},
@@ -394,6 +399,9 @@ document.children.set(s.cards, [unrelated, card, namesake]);
 const focus = run(plan, "cards", {focusId:job.jobId, focusTitle:job.title}, "chrome", false);
 if (focus.total_rows !== 3 || JSON.stringify(focus.jobs.map(x=>x.jobId)) !== JSON.stringify([job.jobId, "namesake"])
     || focus.jobs[1].page_order !== 2 || focus.jobs[1].company !== "Other employer") throw Error("Lost competing card");
+const departed = run(plan, "cards", {focusId:"departed", focusTitle:job.title}, "chrome", false);
+if (focus.mounted_ids || JSON.stringify(departed.mounted_ids)!==JSON.stringify(["different",job.jobId,"namesake"]))
+  throw Error("Missing or unscoped current-window ID evidence");
 console.log(JSON.stringify([good, wrongId, wrongCompany, wrongTitle, wrongCard,
   approved.industry, staleBegin, validBegin, staleSend, validSend, clicks, confirmed, ambiguous,
   joinedTitle, differentCase, wrongAccount]));

@@ -1,4 +1,6 @@
 """Dispose of saved, task-owned list tabs when their last live dependency is gone."""
+from urllib.parse import urlsplit
+
 import parallel_lanes
 from browser import BrowserError
 from storage import read_json
@@ -9,11 +11,60 @@ def after_step(flow, result):
     if (not s.get("account_name") or not (s.get("source_tabs") or s.get("superseded_source_tabs"))
             or (result.get("code") and result["code"] != "target_reached")
             or step in {"status", "probe-read", "doctor", "setup", "rules", "rule-stats", "plan-status",
-                        "cache", "subagent-inbox", "import-history"}):
+                        "cache", "subagent-inbox", "import-history", "reconcile"}):
         return False
     if step == "subagent-pump" and not any(result.get(k) for k in ("results", "renewed_slots", "drained")):
         return False
     return True
+
+
+def retire_legacy_inbox(flow):
+    """Release only the temporary inbox left by an interrupted 2.4.4/2.4.5 visit."""
+    state = flow.s
+    marker = state["chat_receipt_visit"]
+    driver = flow.browser()
+    if (marker.get("round") != (state.get("round_id") or state.get("session_id"))
+            or marker.get("session") != state.get("bridge_session") or driver.session != marker.get("session")
+            or (marker.get("attempt") or {}).get("account_name") != state.get("account_name")
+            or not state.get("account_name")):
+        raise BrowserError("account_mismatch", "旧核账页归属与原轮或账号不符")
+    owned = driver._command("list_tabs")["tabs"]
+    visible = driver._command("list_browser_tabs")["tabs"]
+    boss_tabs = [t for t in visible if (urlsplit(t.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]]
+    driver._check_challenge_urls(owned + boss_tabs)
+    tid = marker.get("tab_id")
+    if tid is None:
+        new = [t for t in owned if t["tabId"] not in marker["before"] and t.get("borrowed") is False]
+        if len(new) > 1:
+            raise BrowserError("stale_page", "旧核账操作中断后，无法唯一识别当时的新标签")
+        tid = new[0]["tabId"] if new else None
+    tab = next((r for r in owned if r["tabId"] == tid), None)
+    if tab and tab.get("borrowed") is False and not tab.get("keep") and tid not in state.get("retained_tab_ids", ()):
+        url = urlsplit(tab.get("url") or "")
+        if url.scheme == "https" and url.netloc == driver.plan["urls"]["host"] and url.path.rstrip("/") == "/web/geek/chat":
+            prior = driver.tab_id
+            try:
+                attached = driver._command("attach_tab", {"tabId": tid})
+                if (attached.get("tabId") != tid or attached.get("borrowed") is not False
+                        or attached.get("keep") or attached.get("url") != tab["url"]):
+                    raise BrowserError("stale_page", "旧核账标签归属已变更，保留现场")
+                driver.tab_id = tid
+                guard = driver._op("inspect", {"retireLegacyInbox": True})
+                if guard.get("url") != tab["url"]:
+                    raise BrowserError("wrong_landing", "旧核账标签的地址已变化")
+                driver._check_bound_account(guard.get("user"))
+                result = driver._command("close_tab", {"tabId": tid})
+                if result.get("closed") is not True or any(t["tabId"] == tid for t in driver._command("list_browser_tabs")["tabs"]):
+                    raise BrowserError("stale_page", "未确认旧核账页已关闭")
+            except BrowserError as exc:
+                exc.incident_tab = tid
+                raise
+            finally:
+                driver.tab_id = prior
+    # A user-kept, unrelated or already restored tab is left untouched. Any
+    # displaced job source is recovered by its ordinary list binding when needed.
+    del state["chat_receipt_visit"]
+    flow.cp.save(refresh_views=False)
 
 
 def retain(flow):

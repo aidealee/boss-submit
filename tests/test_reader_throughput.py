@@ -6,11 +6,43 @@ from unittest.mock import Mock, patch
 
 import parallel_coordinator as pages
 import parallel_lanes as readers
-from browser import BrowserError
-from test_full_jd_browser import ReviewTab, card
+from browser import BrowserError, MissingCardError
+from test_full_jd_browser import URL, ReviewTab, card
 
 
 class ReaderThroughput(unittest.TestCase):
+    def test_resumed_reader_releases_only_proven_absences_and_reads_current_window(self):
+        def saved(key, position=0):
+            return dict(card(key), source_tab_id=42, source_position=position)
+
+        originals = [saved("gone"), saved("other-gone"), saved("mounted"), saved("next-window", 1)]
+        lane = dict(keyword="", target=dict(url=URL, tab_id=42), pending=deepcopy(originals),
+                    seen_ids=[j["jobId"] for j in originals])
+        # The focused DOM query returns full card fields only for matching IDs or titles.
+        tab = ReviewTab([{"jobs":[card("mounted")], "mounted_ids":["mounted"], "total_rows":1}])
+        self.enter_reader(tab)
+        params = dict(profile={}, plan={"cross_page_priority":{"recommendation_only":True}},
+                      filters=[], account="fixture", session="s", round_id="r")
+        result = readers.advance_lane(lane, **params)
+        self.assertEqual(("incomplete", "stale_job"), (result["kind"], result["code"]))
+        self.assertEqual([originals[1]], result["missing_jobs"])
+        self.assertEqual(originals[2:], lane["pending"])
+        self.assertEqual(["cards"], tab.actions)
+        self.assertEqual("mounted", readers.advance_lane(lane, **params)["jd"]["jobId"])
+        self.assertNotIn("restore_list", tab.actions)
+        # Only a real later sighting on this page reactivates the incomplete review.
+        lane["pending"].clear()
+        reviews = {j["jobId"]: dict(status="incomplete", reason=MissingCardError.absent) for j in originals[:2]}
+        tab.windows = [{"jobs":[card("gone"), card("fresh")]}]
+        self.assertEqual("window", readers.advance_lane(lane, reviews=reviews, **params)["kind"])
+        self.assertEqual(["gone", "fresh"], [j["jobId"] for j in lane["pending"]])
+        self.assertEqual(1, lane["seen_ids"].count("gone"))
+
+    def enter_reader(self, tab):
+        for stub in (patch.object(readers, "_driver", return_value=tab), patch.object(readers, "_snapshot_tabs")):
+            stub.start()
+            self.addCleanup(stub.stop)
+
     def test_claimed_identical_head_stays_pending_while_second_card_can_be_read(self):
         original = {"pending": [card("same"), card("other")]}
         claimed = readers.claim_card(original)
