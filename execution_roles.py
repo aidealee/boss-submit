@@ -384,6 +384,36 @@ def _audit_progress(state, case, expected_tier):
     return "approved"
 
 
+def is_recorded_noncontact(state, key, review, candidate):
+    """Recognize an existing terminal independent hold. Never create or authorize a send."""
+    job, jd = candidate.get("job") or {}, candidate.get("jd") or {}
+    decision = candidate.get("decision") or {}
+    case = (state.get("execution_audits") or {}).get(key) or {}
+    if (review.get("status") != "incomplete" or review.get("code") != "independent_audit_hold"
+            or candidate.get("status") != "incomplete"
+            or not review.get("reason") or review["reason"] != candidate.get("reason")
+            or job.get("jobId") != key or jd.get("jobId") != key
+            or jd.get("ready") is not True or not jd.get("identity_basis")
+            or not jd.get("jd_text") or jd.get("jd_clipped") is not False or jd.get("has_more") is not False
+            or jd.get("account_name") != state.get("account_name")
+            or jd.get("source_tab_id") != candidate.get("source_tab_id")
+            or jd.get("source_url") != candidate.get("source_url")
+            or decision.get("jobId") != key or decision.get("decision") != "APPROVE"
+            or case.get("verdict") not in {"HOLD", "REJECT"}
+            or not case.get("request") or not case.get("fingerprint")
+            or not isinstance(case.get("reason"), str) or not case["reason"]
+            or review["reason"] != "独审未确认同档可投：" + case["reason"]):
+        return False
+    try:
+        # In old checkpoints the terminal commit replaced the reader-summary
+        # fields. The canonical no-send record and witnessed signed audit are
+        # still both present; neither alone can make an observation skippable.
+        return (operational(state) and case.get("digest") == _public_audit_digest(case)
+                and _audit_progress(state, case, decision.get("tier")) == "close_without_contact")
+    except (ExecutionDenied, KeyError, TypeError):
+        return False
+
+
 def clearance(flow, *, contact=False):
     if not enabled(flow.s):
         return None

@@ -218,6 +218,9 @@ def read_result(handle):
     elif kind == "complete":
         if event["kind"] == "jd":
             result["decision"] = _decision(result.get("decision"), request, event["jd"])
+        elif event["kind"] == "terminal_echo":
+            if result.get("decision") is not None:
+                raise ValueError("原记录跳过回执不能附带新审核结论。")
         elif event["kind"] not in {"review_reused", "card_excluded", "incomplete", "parked", "window", "exhausted", "stopped"}:
             raise ValueError("分身返回了未知的来源状态。")
     else:
@@ -235,7 +238,7 @@ def _validate_observation(row, handle, request):
             or lane.get("number") != request["lane"].get("number")):
         raise ValueError("工单回传的页面归属或筛选绑定发生变化。")
     job = event.get("job")
-    if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete"}:
+    if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete", "terminal_echo"}:
         if (not job or not job.get("jobId") or job.get("source_tab_id") != handle["tab_id"]
                 or job.get("source_url") != lane["target"]["url"]):
             raise ValueError("工单上的岗位与分身原标签、原来源不符。")
@@ -246,6 +249,28 @@ def _validate_observation(row, handle, request):
         for field in ("recheck_detail_url", "archived_origin"):
             if job.get(field) != assigned.get(field):
                 raise ValueError("分身回传的归档原岗或详情链接与已签工单不符。")
+    if "echoed_jobs" in event or event.get("kind") == "terminal_echo":
+        extra = event.get("echoed_jobs")
+        original = request["lane"].get("pending") or []
+        if (event.get("kind") != "terminal_echo" or request["handle"].get("recheck_job_id")
+                or request["lane"].get("force_full_ids") or not original or original[0] != job
+                or not isinstance(extra, list)
+                or any(not isinstance(card, dict) or not card.get("jobId") or card not in original
+                       or card.get("source_tab_id") != handle["tab_id"] or card.get("source_url") != lane["target"]["url"]
+                       for card in extra)
+                or len({job["jobId"], *(card["jobId"] for card in extra)}) != len(extra) + 1
+                or lane.get("pending") != [card for card in original if card not in [job, *extra]]):
+            raise ValueError("跳过的原记录与这份只读工单绑定的岗位不一致。")
+    if "detail_load_failure" in event:
+        proof = event["detail_load_failure"]
+        if (event.get("kind") != "incomplete" or event.get("code") != "incomplete_jd"
+                or request["handle"].get("recheck_job_id") or job.get("recheck_detail_url")
+                or not request["plan"].get("cross_page_priority", {}).get("recommendation_only")
+                or lane["target"].get("borrowed") is not False
+                or not isinstance(proof, dict) or set(proof) != {"work", "at"}
+                or not isinstance(proof["work"], str) or not proof["work"]
+                or type(proof["at"]) not in (float, int)):
+            raise ValueError("详情空壳见证不属于本次推荐页工单。")
     if "reused_jobs" in event:
         extra = event["reused_jobs"]
         if (event.get("kind") != "review_reused" or not isinstance(extra, list)
@@ -540,10 +565,13 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                         raise BrowserError("profile_changed", str(exc)) from exc
                     if _digest(profile) != request["profile_hash"]:
                         raise BrowserError("profile_changed", "本轮画像在分身工作期间发生变化。")
-                    event = advance_lane(lane, profile=profile, plan=request["plan"], filters=lane["target"]["applied_filters"],
-                                         account=request["account"], session=request["session"], round_id=handle["round_id"],
-                                         daemon_url=request.get("daemon_url"), stop_event=signal, worker_tab=handle["tab_id"],
-                                         reviews=state.get("jd_reviews", {}))
+                    from parallel_lanes import terminal_observation
+                    event = terminal_observation(lane, state)
+                    if event is None:
+                        event = advance_lane(lane, profile=profile, plan=request["plan"], filters=lane["target"]["applied_filters"],
+                                             account=request["account"], session=request["session"], round_id=handle["round_id"],
+                                             daemon_url=request.get("daemon_url"), stop_event=signal, worker_tab=handle["tab_id"],
+                                             reviews=state.get("jd_reviews", {}))
                 if signal.external:
                     raise BrowserError(signal.external["code"], signal.external.get("detail") or "本轮已有平台停机记录。")
             except BrowserError as exc:

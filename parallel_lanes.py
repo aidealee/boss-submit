@@ -410,6 +410,81 @@ def reviewed_card(review, job):
     return _same_surface((review.get("review_source") or {}).get("job") or {}, job)
 
 
+_ATTEMPTED_JD_ERRORS = {
+    "未能在已核验的岗位面板中读取完整展开的 JD",
+    "已核实来源，但职位详情区仍未加载正文",
+    "未读到已展开、可定位至岗位描述区的完整 JD 正文",
+}
+
+
+def recorded_recommendation(state, job):
+    """An unchanged, settled observation is not an approval or a job rejection."""
+    key = job.get("jobId")
+    plan = state.get("cross_page") or {}
+    if (not key or not plan.get("recommendation_only") or not state.get("round_id")
+            or not state.get("bridge_session") or not state.get("account_name")
+            or key in plan.get("conflicts", {}) or state.get("pending_revision")
+            or key in state.get("parallel", {}).get("pending_reviews", {})
+            or (plan.get("retry") or {}).get("job", {}).get("jobId") == key):
+        return None
+    requirement = state.get("job_requirements", {}).get(key) or {}
+    row = state.get("jd_reviews", {}).get(key) or {}
+    if (row.get("status") != "incomplete" or row.get("jobId") != key
+            or row.get("recheck_pay_on_sighting") or row.get("card_identity_conflict")
+            or requirement and not requirement.get("completed")):
+        return None
+    code = row.get("code")
+    if code == "incomplete_jd":
+        source = row.get("review_source") or {}
+        unread = plan.get("unread", {}).get(key) or {}
+        if row.get("reason") not in _ATTEMPTED_JD_ERRORS or unread != {**source, "reason":row["reason"]}:
+            return None  # An empty list, ambiguous ID and other interruptions are not settled reads.
+    elif code == "independent_audit_hold":
+        from execution_roles import is_recorded_noncontact
+        source = plan.get("candidates", {}).get(key) or {}
+        if not is_recorded_noncontact(state, key, row, source):
+            return None
+    else:
+        return None
+    old = source.get("job") or {}
+    tab = source.get("source_tab_id")
+    registered = state.get("source_tabs", {}).get(str(tab)) or {}
+    # The provenance must be from this round/browser/account, even if the old
+    # task tab was safely released. Matching a URL alone never establishes identity.
+    if (type(tab) is not int or tab <= 0 or source.get("account_name") != state["account_name"]
+            or source.get("bridge_session") != state["bridge_session"]
+            or source.get("page_type") != "recommend" or source.get("borrowed_tab") is not None
+            or row.get("source_tab_id") != tab or old.get("source_tab_id") != tab
+            or not source.get("source_url") or row.get("source_url") != source["source_url"]
+            or old.get("source_url") != source["source_url"]
+            or registered.get("created_in_round") != state["round_id"]
+            or registered.get("session") != state["bridge_session"] or registered.get("borrowed") is not False
+            or registered.get("tab_id") != tab or registered.get("url") != source["source_url"]
+            or not _same_surface(old, job) or old.get("contact_state") != job.get("contact_state")):
+        return None
+    if (old.get("href") or job.get("href")) and (
+            not (link := Browser.saved_detail_url(old)) or link != Browser.saved_detail_url(job)):
+        return None
+    return code
+
+
+def terminal_observation(lane, state):
+    """Settle an already signed old head without page I/O; don't read a different job on its lease."""
+    pending = lane.get("pending") or []
+    if (not pending or lane.get("force_full_ids") or lane.get("scan_ahead")
+            or lane.get("refresh_stale_window") or lane.get("archived_job_detail")):
+        return None
+    first = pending[0]
+    if not _window_card(lane, first) or not recorded_recommendation(state, first):
+        return None
+    echoes = {}
+    for job in pending:
+        if _window_card(lane, job) and recorded_recommendation(state, job):
+            echoes.setdefault(job["jobId"], job)
+    lane["pending"] = [j for j in pending if echoes.get(j["jobId"]) != j]
+    return {"kind":"terminal_echo", "job":first, "echoed_jobs":list(echoes.values())[1:]}
+
+
 def _window_card(lane, card):
     target = lane.get("target") or {}
     return card.get("source_tab_id") == target.get("tab_id") and card.get("source_url") == target.get("url")
@@ -478,9 +553,12 @@ def prepare_reader_work(cursor, state, claimed):
                 earlier.setdefault(card["jobId"], []).append(card)
     choices = []
     reusable = []
+    terminal = []
     for i, job in enumerate(pending):
         jid = job["jobId"]
-        if reviewed_card(reviews.get(jid), job):
+        if _window_card(cursor, job) and recorded_recommendation(state, job):
+            terminal.append(i)
+        elif reviewed_card(reviews.get(jid), job):
             reusable.append(i)
         elif not _same_surface(claimed.get(jid, {}), job):
             covered = any(_same_surface(copy, job) for copy in earlier.get(jid, ()))
@@ -488,6 +566,11 @@ def prepare_reader_work(cursor, state, claimed):
     best = min(choices) if choices else None
     if best and not best[0]:
         pending.insert(0, pending.pop(best[1]))
+        return True
+    if terminal:
+        # Clear an unchanged echo locally only when no fresh unclaimed card
+        # can use this lease. Held/failed reads aren't counted as full reviews.
+        pending.insert(0, pending.pop(terminal[0]))
         return True
     if (not cursor.get("batch", {}).get("exhausted") and not reusable
             and cursor.get("last_overlap_frontier") != len(cursor.get("seen_ids", ()))):
@@ -700,6 +783,10 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"} and queue:
             job = queue.pop(0)
             event = dict(kind="incomplete", job=job, code=exc.code, detail=exc.detail, unidentified=unidentified)
+            if (scope.get("recommendation_only") and recommendation_pool and not forced
+                    and exc.code == "incomplete_jd" and (work := getattr(exc, "detail_load_evidence", None))
+                    and work == driver.work_id and lane.get("target", {}).get("borrowed") is False):
+                event["detail_load_failure"] = {"work": work, "at": time()}
             if recommendation_pool and saved_queue and not forced:
                 if isinstance(exc, MissingCardError) and exc.code == "stale_job":
                     _repeated_missing(lane, job)

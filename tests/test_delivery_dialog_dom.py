@@ -89,6 +89,19 @@ const popup=({title=proof,peer=recruiter,stay=true,extra="",hidden=false}={})=>{
 };
 start.click=()=>{clicks.push("begin"); popup();};
 assert.equal(call("detail").ready,true);
+const fullChildren=panel.children;
+const titleOnly=panel.registry.get(s.panel_title);
+const storedRegistry=panel.registry;
+panel.children=[]; panel.registry=new Map();
+assert.equal(call("detail").unfilled_detail,true,"the visible detail shell has no rendered text");
+panel.children=titleOnly; panel.registry=new Map([[s.panel_title,titleOnly]]);
+assert.equal(call("detail").unfilled_detail,true,"correct title arrived but the body did not");
+const differentTitle=titleOnly[0].label;
+titleOnly[0].label="Different role";
+assert.equal(call("detail").unfilled_detail,false,"wrong title is not a known empty shell");
+titleOnly[0].label=differentTitle;
+panel.children=fullChildren; panel.registry=storedRegistry;
+assert.equal(call("detail").ready,true);
 assert.equal(Boolean(call("inspect_delivery").delivery_notice),false);
 // Plain-text fallback JD must not change when the site's exact visible alias changes.
 const heading=panel.add("h2","","职位描述");

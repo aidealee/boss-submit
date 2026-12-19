@@ -35,7 +35,7 @@ class SlotRotation(unittest.TestCase):
                     owned_ids={8:{"borrowed":False}},single_close_blocked=False)
             closer.assert_called_once()
 
-    def stuck(self, *, stall_successors=False):
+    def native_lifecycle(self):
         # Emulate only documented extension behavior. No page operation is allowed
         # during release. The fake finisher also protects a handoff created AFTER
         # the last inventory and leaves a same-URL borrowed page alone.
@@ -115,6 +115,8 @@ class SlotRotation(unittest.TestCase):
         for ctx in (patch.object(self.bridge, "request", side_effect=respond),
                     patch.object(Browser,"_native_witness",return_value=True)):
             ctx.start(); self.addCleanup(ctx.stop)
+    def stuck(self, *, stall_successors=False):
+        self.native_lifecycle()
         ts = self.start([["a"],["b"],["c"]], replacements=[["new-a"],["new-b"],["new-c"]],
                         stalled=list(range(6)) if stall_successors else [0,1,2], goal=10)
         done = self.drain(ts)

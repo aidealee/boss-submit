@@ -1586,14 +1586,25 @@ class Browser:
 
     def _wait_detail(self, job, *, expanded=False):
         deadline = time.monotonic()+self.timing["panel_wait_seconds"]
+        empty_streak = 0
         while True:
             detail = self._op("detail",job)
             if detail.get("ready") and not (expanded and (detail.get("has_more") or detail.get("jd_clipped"))):
                 return detail
+            if (not expanded and detail.get("ready") is False and detail.get("unfilled_detail") is True
+                    and detail.get("jd_section_found") is False and detail.get("identity_unverified") is False
+                    and type(detail.get("dialog")) is int and detail["dialog"] == 0):
+                empty_streak += 1
+            else:
+                empty_streak = 0
             if time.monotonic()>=deadline:
                 if detail.get("identity_unverified"):
                     raise BrowserError("job_identity_unverified","现有面板证据无法在同名或相互冲突的卡片之间确认当前岗位")
-                raise BrowserError("incomplete_jd", "未能在已核验的岗位面板中读取完整展开的 JD")
+                error = BrowserError("incomplete_jd", "未能在已核验的岗位面板中读取完整展开的 JD")
+                if empty_streak >= 2 and self.work_id:
+                    error = BrowserError("incomplete_jd", "已核实来源，但职位详情区仍未加载正文")
+                    error.detail_load_evidence = self.work_id
+                raise error
             time.sleep(self.timing["panel_poll_seconds"])
 
     def _open_detail(self, job):

@@ -742,8 +742,12 @@
     }
     return ids.size === 1 ? [...ids][0] : "";
   }
+  // Evidence that the recognized detail surface did not load, not a job or contact verdict.
+  // A conflicting/sibling panel or visible descriptions must not support tab rotation.
+  const unfilledDetail = (!titled.length && panels.length > 0 && panels.every(el=>!text(el))) ||
+    (candidate && sameTitle && !identityUnverified && !jd && !descriptionNodes.some(text));
   return operateDetail({detailContact,cardState,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-    receiptRecipient,verifiedFields,availabilityText:text(panel),
+    receiptRecipient,verifiedFields,availabilityText:text(panel),unfilledDetail,
     metadata:{jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),boss_name:bossName || "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""}});
 
@@ -804,7 +808,7 @@
   }
 
   function operateDetail({detailContact,cardState,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-      receiptRecipient,verifiedFields,availabilityText,metadata}) {
+      receiptRecipient,verifiedFields,availabilityText,metadata,unfilledDetail = false}) {
     const {button,label,state:detailState} = detailContact;
     // Bound evidence only. A card cannot authorize a click on a missing or
     // disputed detail control, and stale disagreeing card/detail never sends.
@@ -907,7 +911,10 @@
       return {clicked:Boolean(el), dialog:dialogs.length};
     }
     if (!verified) {
-      if (op === "detail") reply.jd_section_found = Boolean(jd);
+      if (op === "detail") {
+        reply.jd_section_found = Boolean(jd);
+        reply.unfilled_detail = Boolean(unfilledDetail && !dialogs.length && !notices.length && !unavailable);
+      }
       return Object.assign(reply,{ready:false});
     }
     if (op==="expand") {

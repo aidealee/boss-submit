@@ -18,6 +18,10 @@ from storage import check_stop_requested, read_json
 
 
 LOCAL_STOPS = parallel_lanes.LOCAL_STOPS | {"incomplete_jd", "stale_job", "job_identity_unverified", "page_timeout"}
+DETAIL_STALL = "detail_load_stalled"
+DETAIL_STALL_LIMIT = "detail_replacement_exhausted"
+REPLACEABLE_STALLS = {"coverage_unverified", "empty_list", DETAIL_STALL}
+DETAIL_FAILURES_PER_SOURCE = 3
 
 
 def enabled(state):
@@ -47,6 +51,13 @@ def next_step(state, *, flow=None):
         if _rotation_parents(state, flow=flow):
             return "recheck-source-slots"
         if state["cross_page"].get("recommendation_only"):
+            stalled = [lane for lane in state["parallel"]["lanes"].values()
+                       if lane.get("status") == "parked" and not (lane.get("target") or {}).get("released")]
+            if stalled and all(lane.get("code") in {DETAIL_STALL, DETAIL_STALL_LIMIT, "page_limit_reached"}
+                               for lane in stalled) and any(lane.get("code") in {DETAIL_STALL, DETAIL_STALL_LIMIT}
+                                                           for lane in stalled):
+                # No loop on an unchanged, repeatedly unfilled detail surface.
+                return None
             return "revisit-source"
         if state["cross_page"].get("deferred_keywords"):
             return "revisit-source / set-keywords" if tiers.adaptive(state) else "revisit-source"
@@ -322,7 +333,7 @@ def _rotation_parents(s, *, flow=None):
         target = lane.get("target") or {}
         tid = target.get("tab_id")
         registered = s.get("source_tabs", {}).get(str(tid)) or {}
-        if (lane.get("status") != "parked" or lane.get("code") not in {"coverage_unverified", "empty_list"}
+        if (lane.get("status") != "parked" or lane.get("code") not in REPLACEABLE_STALLS
                 or new.get("status") != "parked" or new.get("code") != "page_limit_reached"
                 or type(tid) is not int or tid <= 0 or tid in protected or target.get("released")
                 or key in live_keys or successor in live_keys
@@ -722,19 +733,19 @@ def _replacement_parents(state):
     initial = keys[:plan.get("recommendation_pages", 1)]
     # Preserve the first replacement for initial feeds which are still working or can rotate.
     # An early, productive chain can use any surplus as soon as its own slot is idle.
-    stalls = {"coverage_unverified", "empty_list"}
     reserved = {key for key in initial if key not in successors and (key in active or
-                (lanes.get(key, {}).get("status") == "parked" and lanes[key].get("code") in stalls))}
+                (lanes.get(key, {}).get("status") == "parked" and lanes[key].get("code") in REPLACEABLE_STALLS))}
     parents = []
     for key in keys:
         lane = lanes.get(key, {})
         slot = lane.get("agent_slot")
-        if (lane.get("status") != "parked" or lane.get("code") not in stalls
+        if (lane.get("status") != "parked" or lane.get("code") not in REPLACEABLE_STALLS
                 or not lane.get("target") or lane.get("opening") or lane.get("pending_filter")
                 or key in successors or key in active or slot in busy_slots):
             continue
-        if (key in replaced_feeds and "recommendation_replacement_limit" not in plan and
-                (not lane.get("global_new_count") or remaining <= len(reserved))):
+        if (key in replaced_feeds and "recommendation_replacement_limit" not in plan
+                and (remaining <= len(reserved) or
+                     (lane.get("code") != DETAIL_STALL and not lane.get("global_new_count")))):
             continue
         parents.append(key)
         reserved.discard(key)
@@ -760,6 +771,8 @@ def discovery_work(flow):
         successor = {"keyword": new, "status": "active", "number": s["page"]["pages_processed"]}
         if lane.get("agent_slot"):
             successor["agent_slot"] = lane["agent_slot"]
+        if lane.get("code") == DETAIL_STALL or lane.get("detail_replacement"):
+            successor["detail_replacement"] = True
         scope.setdefault("recommendation_successors", {})[key] = new
         lanes[new] = successor
         flow.cp.save(refresh_views=False)
@@ -885,6 +898,13 @@ def _merge(flow, lane, event, *, recheck=False):
         return
     if kind in {"window", "stopped"}:
         return
+    if kind == "terminal_echo":
+        jobs = [event["job"], *event.get("echoed_jobs", ())]
+        pending = lane.setdefault("pending", [])
+        settled = [job for job in jobs if parallel_lanes.recorded_recommendation(s, job)]
+        pending[:0] = [job for job in jobs if job not in settled and job not in pending]
+        flow.log("recorded_recommendations_skipped", keyword=kw, skipped=[job["jobId"] for job in settled])
+        return  # This result cannot stage, change, or count any approval.
     job = event["job"]
     if not recheck:
         lane.pop("recheck", None)
@@ -1166,6 +1186,63 @@ def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False, hos
     return ready
 
 
+def _park_detail_stall(flow, old, lane, observation, *, recheck):
+    """Only distinct, guarded empty-detail timeouts may retire this discovery source."""
+    s = flow.s
+    plan = s.get("cross_page") or {}
+    if recheck or not plan.get("recommendation_only") or lane.get("status") != "active":
+        return
+    history = old.get("detail_failure_streak") or []
+    kind = observation["kind"]
+    if kind == "jd":
+        lane.pop("detail_failure_streak", None)
+        lane.pop("detail_replacement", None)
+        return
+    if kind != "incomplete":
+        return
+    proof = observation.get("detail_load_failure") or {}
+    target = lane.get("target") or {}
+    tab = target.get("tab_id")
+    registered = s.get("source_tabs", {}).get(str(tab)) or {}
+    job = observation.get("job") or {}
+    work, at = proof.get("work"), proof.get("at")
+    if (observation.get("code") != "incomplete_jd" or not work or work != s.get("work_id")
+            or type(at) not in (int, float) or not 0 <= time() - at <= 180
+            or type(tab) is not int or tab <= 0 or target.get("borrowed") is not False
+            or target.get("released") or target.get("created_in_round") != s.get("round_id")
+            or target.get("session") != s.get("bridge_session")
+            or old.get("target") != target or registered != target
+            or lane.get("account_name") != s.get("account_name")
+            or job.get("source_tab_id") != tab or job.get("source_url") != target.get("url")
+            or not job.get("jobId") or lane.get("opening") or lane.get("pending_filter")):
+        lane.pop("detail_failure_streak", None)
+        return
+    if history and (history[-1]["work"] != work or not 0 <= at - history[-1]["at"] <= 180):
+        history = []
+    if job["jobId"] in {item["job_id"] for item in history}:
+        return
+    evidence = {"job_id":job["jobId"], "work":work, "at":at}
+    history = lane["detail_failure_streak"] = [*history[-DETAIL_FAILURES_PER_SOURCE+1:], evidence]
+    if (len(history) < DETAIL_FAILURES_PER_SOURCE or s.get("inflight") or s.get("pending_revision")
+            or s.get("pending_page") or s.get("serial_safety_incident")
+            or plan.get("retry") or plan.get("early_delivery") or s.get("drain_approved")
+            or _incidents(s["parallel"]) or read_json(flow.root / "batch_delivery_stop.json")):
+        return
+    from subagent_coordinator import wave_incident
+    if wave_incident(s):
+        return
+    check_stop_requested()
+    # Existing rotation considers a queue empty only when no active candidate
+    # can be scheduled on the old page. Keep each unread card and cursor as-is
+    # for audit/resighting, but never carry its old tab proof into a new page.
+    lane["detail_parked_pending"] = lane.pop("pending", [])
+    lane["guarded_park_time"], lane["guarded_park_work"] = at, work
+    exhausted = bool(lane.get("detail_replacement"))
+    _park(flow, lane, DETAIL_STALL_LIMIT if exhausted else DETAIL_STALL,
+          "替补页仍连续未加载职位详情，已停止自动换页。"
+          if exhausted else "同一推荐页连续未加载不同岗位的详情，保存未读名片并等待安全补位。")
+
+
 def accept_observation(flow, keyword, cursor, observation, *, recheck=False):
     s = flow.s
     lanes = s["parallel"]["lanes"]
@@ -1198,6 +1275,7 @@ def accept_observation(flow, keyword, cursor, observation, *, recheck=False):
         _merge(flow, cursor, {"kind": "review_reused", "job": job})
     for job in observation.get("missing_jobs", ()):
         _merge(flow, cursor, dict(kind="incomplete", job=job, code="stale_job", detail=parallel_lanes.MissingCardError.absent))
+    _park_detail_stall(flow, old, cursor, observation, recheck=recheck)
     return staged
 
 
@@ -1368,6 +1446,8 @@ def dispatch(flow):
         lane = s["parallel"]["lanes"].get(kw)
         if not lane or lane["status"] != "parked" or not args.reason.strip():
             raise ValueError("需指明尚未查完的来源及值得续查的新依据。")
+        if lane.get("code") in {DETAIL_STALL, DETAIL_STALL_LIMIT}:
+            raise ValueError("已保存详情未加载的来源；不会在同一故障页反复读岗。")
         retry_tab = None
         if lane.get("pending_filter") and lane.get("opening") and lane.get("code") in {"page_filter_unverified", "account_unverified", "stale_page"}:
             retry_tab = parallel_lanes.pending_owned_filter_tab(lane, session=s.get("bridge_session"),
