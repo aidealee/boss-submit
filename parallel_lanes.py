@@ -417,8 +417,7 @@ _ATTEMPTED_JD_ERRORS = {
 }
 
 
-def recorded_recommendation(state, job):
-    """An unchanged, settled observation is not an approval or a job rejection."""
+def _unresolved_recommendation(state, job):
     key = job.get("jobId")
     plan = state.get("cross_page") or {}
     if (not key or not plan.get("recommendation_only") or not state.get("round_id")
@@ -426,13 +425,21 @@ def recorded_recommendation(state, job):
             or key in plan.get("conflicts", {}) or state.get("pending_revision")
             or key in state.get("parallel", {}).get("pending_reviews", {})
             or (plan.get("retry") or {}).get("job", {}).get("jobId") == key):
-        return None
+        return {}
     requirement = state.get("job_requirements", {}).get(key) or {}
     row = state.get("jd_reviews", {}).get(key) or {}
     if (row.get("status") != "incomplete" or row.get("jobId") != key
             or row.get("recheck_pay_on_sighting") or row.get("card_identity_conflict")
             or requirement and not requirement.get("completed")):
-        return None
+        return {}
+    return row
+
+
+def recorded_recommendation(state, job):
+    """An unchanged, settled observation is not an approval or a job rejection."""
+    key = job.get("jobId")
+    plan = state.get("cross_page") or {}
+    row = _unresolved_recommendation(state, job)
     code = row.get("code")
     if code == "incomplete_jd":
         source = row.get("review_source") or {}
@@ -446,6 +453,19 @@ def recorded_recommendation(state, job):
             return None
     else:
         return None
+    return code if _same_bound_observation(state, row, source, job) else None
+
+
+def _same_observed_card(old, job):
+    if not _same_surface(old, job) or old.get("contact_state") != job.get("contact_state"):
+        return False
+    if old.get("href") or job.get("href"):
+        original = Browser.saved_detail_url(old)
+        return bool(original and original == Browser.saved_detail_url(job))
+    return True
+
+
+def _same_bound_observation(state, row, source, job):
     old = source.get("job") or {}
     tab = source.get("source_tab_id")
     registered = state.get("source_tabs", {}).get(str(tab)) or {}
@@ -459,13 +479,40 @@ def recorded_recommendation(state, job):
             or old.get("source_url") != source["source_url"]
             or registered.get("created_in_round") != state["round_id"]
             or registered.get("session") != state["bridge_session"] or registered.get("borrowed") is not False
-            or registered.get("tab_id") != tab or registered.get("url") != source["source_url"]
-            or not _same_surface(old, job) or old.get("contact_state") != job.get("contact_state")):
+            or registered.get("tab_id") != tab or registered.get("url") != source["source_url"]):
+        return False
+    return _same_observed_card(old, job)
+
+
+def waiting_for_identity(state, job):
+    """A same-round matching card can wait without resolving its original ID uncertainty."""
+    row = _unresolved_recommendation(state, job)
+    if (row.get("code") != "job_identity_unverified"
+            or row.get("reason") != "现有面板证据无法在同名或相互冲突的卡片之间确认当前岗位"):
+        return False
+    plan = state["cross_page"]
+    source = row.get("review_source") or {}
+    prior = plan.get("unread", {}).get(job["jobId"])
+    return (prior == {**source, "reason":row["reason"]} and
+            _same_bound_observation(state, row, source, job))
+
+
+def identity_wait_observation(lane, state):
+    """Move the signed, unchanged ambiguous cards out of the active cursor, not out of records."""
+    pending = lane.get("pending") or []
+    if (not pending or lane.get("force_full_ids") or lane.get("scan_ahead")
+            or lane.get("refresh_stale_window") or lane.get("archived_job_detail")):
         return None
-    if (old.get("href") or job.get("href")) and (
-            not (link := Browser.saved_detail_url(old)) or link != Browser.saved_detail_url(job)):
+    first = pending[0]
+    if not _window_card(lane, first) or not waiting_for_identity(state, first):
         return None
-    return code
+    held = {}
+    for job in pending:
+        if _window_card(lane, job) and waiting_for_identity(state, job):
+            held.setdefault(job["jobId"], job)
+    lane["pending"] = [job for job in pending if held.get(job["jobId"]) != job]
+    lane.setdefault("identity_wait_cards", {}).update(held)
+    return {"kind":"identity_wait", "job":first, "waiting_jobs":list(held.values())[1:]}
 
 
 def terminal_observation(lane, state):
@@ -554,10 +601,13 @@ def prepare_reader_work(cursor, state, claimed):
     choices = []
     reusable = []
     terminal = []
+    identity_wait = []
     for i, job in enumerate(pending):
         jid = job["jobId"]
         if _window_card(cursor, job) and recorded_recommendation(state, job):
             terminal.append(i)
+        elif _window_card(cursor, job) and waiting_for_identity(state, job):
+            identity_wait.append(i)
         elif reviewed_card(reviews.get(jid), job):
             reusable.append(i)
         elif not _same_surface(claimed.get(jid, {}), job):
@@ -571,6 +621,12 @@ def prepare_reader_work(cursor, state, claimed):
         # Clear an unchanged echo locally only when no fresh unclaimed card
         # can use this lease. Held/failed reads aren't counted as full reviews.
         pending.insert(0, pending.pop(terminal[0]))
+        return True
+    if identity_wait:
+        # A verified unresolved copy never outranks freely available new work.
+        # When there is no new free card, move the unchanged copy to its
+        # waiting cursor once; do not cycle through the same failed head.
+        pending.insert(0, pending.pop(identity_wait[0]))
         return True
     if (not cursor.get("batch", {}).get("exhausted") and not reusable
             and cursor.get("last_overlap_frontier") != len(cursor.get("seen_ids", ()))):
@@ -628,6 +684,12 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     scope = plan.get("cross_page_priority", {})
     multiple_feeds = scope.get("recommendation_only") or len(recommendation_keys(plan)) > 1
     recommendation_pool = multiple_feeds and source_query(lane["keyword"], plan) is None
+    identity_wait = lane.get("identity_wait_cards") or {}
+    if recommendation_pool and identity_wait:
+        def changed_waiting(job):
+            old = identity_wait.get(job["jobId"])
+            return bool(old and not _same_observed_card(old, job))
+        driver.changed_waiting_card = changed_waiting
     scan_ahead = lane.pop("scan_ahead", False)
     lane.pop("refresh_stale_window", None)
     stale_position = _stale_position(lane) if recommendation_pool else None
@@ -681,6 +743,11 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                 raise
             new = result["new_jobs"]
             jobs = [*new, *result.get("changed_cards", [])]
+            if identity_wait:
+                jobs = [job for job in jobs if job.get("jobId") not in identity_wait
+                        or not _same_observed_card(identity_wait[job["jobId"]], job)]
+                for job in jobs:
+                    identity_wait.pop(job.get("jobId"), None)
             for job in jobs:
                 if not job.get("jobId"):
                     raise BrowserError("selector_broken", "来源窗口含未能确定岗位 ID 的卡片")

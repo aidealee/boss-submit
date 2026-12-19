@@ -218,9 +218,9 @@ def read_result(handle):
     elif kind == "complete":
         if event["kind"] == "jd":
             result["decision"] = _decision(result.get("decision"), request, event["jd"])
-        elif event["kind"] == "terminal_echo":
+        elif event["kind"] in {"terminal_echo", "identity_wait"}:
             if result.get("decision") is not None:
-                raise ValueError("原记录跳过回执不能附带新审核结论。")
+                raise ValueError("等待或原记录跳过回执不能附带新审核结论。")
         elif event["kind"] not in {"review_reused", "card_excluded", "incomplete", "parked", "window", "exhausted", "stopped"}:
             raise ValueError("分身返回了未知的来源状态。")
     else:
@@ -238,7 +238,7 @@ def _validate_observation(row, handle, request):
             or lane.get("number") != request["lane"].get("number")):
         raise ValueError("工单回传的页面归属或筛选绑定发生变化。")
     job = event.get("job")
-    if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete", "terminal_echo"}:
+    if event.get("kind") in {"jd", "review_reused", "card_excluded", "incomplete", "terminal_echo", "identity_wait"}:
         if (not job or not job.get("jobId") or job.get("source_tab_id") != handle["tab_id"]
                 or job.get("source_url") != lane["target"]["url"]):
             raise ValueError("工单上的岗位与分身原标签、原来源不符。")
@@ -249,10 +249,13 @@ def _validate_observation(row, handle, request):
         for field in ("recheck_detail_url", "archived_origin"):
             if job.get(field) != assigned.get(field):
                 raise ValueError("分身回传的归档原岗或详情链接与已签工单不符。")
-    if "echoed_jobs" in event or event.get("kind") == "terminal_echo":
-        extra = event.get("echoed_jobs")
+    kind = event.get("kind")
+    if kind in {"terminal_echo", "identity_wait"} or "echoed_jobs" in event or "waiting_jobs" in event:
+        field = "waiting_jobs" if kind == "identity_wait" else "echoed_jobs"
+        extra = event.get(field)
         original = request["lane"].get("pending") or []
-        if (event.get("kind") != "terminal_echo" or request["handle"].get("recheck_job_id")
+        if (kind not in {"terminal_echo", "identity_wait"} or len({"echoed_jobs","waiting_jobs"} & event.keys()) != 1
+                or request["handle"].get("recheck_job_id")
                 or request["lane"].get("force_full_ids") or not original or original[0] != job
                 or not isinstance(extra, list)
                 or any(not isinstance(card, dict) or not card.get("jobId") or card not in original
@@ -260,7 +263,12 @@ def _validate_observation(row, handle, request):
                        for card in extra)
                 or len({job["jobId"], *(card["jobId"] for card in extra)}) != len(extra) + 1
                 or lane.get("pending") != [card for card in original if card not in [job, *extra]]):
-            raise ValueError("跳过的原记录与这份只读工单绑定的岗位不一致。")
+            raise ValueError("等待或跳过的岗位与这份只读工单的原始来源不一致。")
+        waiting = dict(request["lane"].get("identity_wait_cards") or {})
+        if kind == "identity_wait":
+            waiting.update({card["jobId"]:card for card in [job, *extra]})
+        if (lane.get("identity_wait_cards") or {}) != waiting:
+            raise ValueError("待核身份名片没有按原工单完整保留。")
     if "detail_load_failure" in event:
         proof = event["detail_load_failure"]
         if (event.get("kind") != "incomplete" or event.get("code") != "incomplete_jd"
@@ -565,8 +573,8 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                         raise BrowserError("profile_changed", str(exc)) from exc
                     if _digest(profile) != request["profile_hash"]:
                         raise BrowserError("profile_changed", "本轮画像在分身工作期间发生变化。")
-                    from parallel_lanes import terminal_observation
-                    event = terminal_observation(lane, state)
+                    from parallel_lanes import identity_wait_observation, terminal_observation
+                    event = terminal_observation(lane, state) or identity_wait_observation(lane, state)
                     if event is None:
                         event = advance_lane(lane, profile=profile, plan=request["plan"], filters=lane["target"]["applied_filters"],
                                              account=request["account"], session=request["session"], round_id=handle["round_id"],

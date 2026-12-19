@@ -1523,10 +1523,12 @@ class Browser:
                     pending[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
                 elif key in seen:
                     prior = getattr(self, "card_exclusions", {}).get(key)
-                    if prior and ("degree" in prior["evidence"] or "experience" in prior["evidence"]
-                                  or card.get("card_evidence", {}).get("company") != prior["company"]
-                                  or any(display_name_key(card.get(k)) != display_name_key(prior[k]) for k in ("title", "company"))
-                                  or any(card.get("card_evidence", {}).get(k) != v for k, v in prior["evidence"].items())):
+                    watching = getattr(self, "changed_waiting_card", None)
+                    if ((watching and watching(card)) or
+                        (prior and ("degree" in prior["evidence"] or "experience" in prior["evidence"]
+                                   or card.get("card_evidence", {}).get("company") != prior["company"]
+                                   or any(display_name_key(card.get(k)) != display_name_key(prior[k]) for k in ("title", "company"))
+                                   or any(card.get("card_evidence", {}).get(k) != v for k, v in prior["evidence"].items())))):
                         changed[key] = dict(card, source_tab_id=self.tab_id, source_position=obs["position"])
             # These keys identify repeated observations only; they are never used to select or contact jobs.
             occurrences = {}

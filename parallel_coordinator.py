@@ -898,6 +898,24 @@ def _merge(flow, lane, event, *, recheck=False):
         return
     if kind in {"window", "stopped"}:
         return
+    if kind == "identity_wait":
+        jobs = [event["job"], *event.get("waiting_jobs", ())]
+        pending = lane.setdefault("pending", [])
+        archived = lane.setdefault("identity_wait_cards", {})
+        waiting = []
+        restored = []
+        for job in jobs:
+            key = job["jobId"]
+            if parallel_lanes.waiting_for_identity(s, job):
+                waiting.append(key)
+                continue
+            if archived.get(key) == job:
+                del archived[key]
+            if job not in pending:
+                restored.append(job)
+        pending[:0] = restored
+        flow.log("identity_wait_cursor", keyword=kw, waiting=waiting)
+        return  # No approval, denial, delivery, or change to a prior identity record.
     if kind == "terminal_echo":
         jobs = [event["job"], *event.get("echoed_jobs", ())]
         pending = lane.setdefault("pending", [])
