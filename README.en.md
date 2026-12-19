@@ -5,7 +5,7 @@
 [![MIT License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/aidealee/boss-submit/pulls)
 
-**boss-submit 2.4.7** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally. Dot records an explicit delivery notice on the current job page. An inconclusive attempt stays pending under its original operation ID while other eligible jobs can proceed. Receipt checks never switch or reload pages, and pending contacts cannot be resent.
+**boss-submit 2.5.0** is a personal job-search skill for BOSS Zhipin (BOSS 直聘) in Dot. You choose the criteria. The agent reads job descriptions, records evidence for its decisions and contacts recruiters within the scope you authorize. It uses the standard Kimi WebBridge interface in your signed-in Google Chrome profile. The skill is free, ships with its own rules and page instructions, and stores your profile, history, cache, checkpoints and HTML reports locally. Dot records an explicit delivery notice on the current job page. An inconclusive attempt stays pending under its original operation ID while other eligible jobs can proceed. Do not proactively chase an inconclusive attempt or resend it. A previously captured acknowledgement can be recovered locally; a separate receipt investigation must stay bound to the original operation.
 
 ## Install and get started
 
@@ -41,6 +41,8 @@ If a search stays blank after bounded retries and the page has no verified end m
 A target of N additional deliveries counts distinct jobs with a BOSS message-sent acknowledgement or a manually verified outgoing message. A job already marked as contacted before sending is skipped. If the button changes to “Continue chat” after contact was initiated, the attempt stays pending. Uncertain receipts stay pending for reconciliation. Login challenges, CAPTCHAs and platform limits pause the run. The default data directory is `%USERPROFILE%\.boss-submit`; open `投递汇总.html` there to read the Chinese-language report. [Round plans and usage guide (Chinese)](references/round-plan.md)
 
 The offline benchmark times startup through the first simulated receipt for both coordinators, using identical jobs and review decisions. It also supports uncertain receipts. [Run the benchmark](https://github.com/aidealee/boss-submit/blob/main/benchmarks/native_pipeline.py)
+
+In the optional separated workflow, one executor drives `executor-next` and alone may contact a recruiter after an independent audit. The role rules, exact account and job identity, fixed quotas, no-duplicate protections, and platform limits still apply. Offline fixtures and benchmarks are not live contact validation.
 
 ## Core files
 

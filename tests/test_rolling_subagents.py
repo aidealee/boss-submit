@@ -23,8 +23,8 @@ class RollingSubagents(unittest.TestCase):
     review = fixture.DotInbox.review
     register = fixture.DotInbox.register
 
-    def start(self, immediate=None, *, goal=1, **policy):
-        plan = {"subagent_count": 2, "review_criteria": "Read the example duties.",
+    def start(self, immediate=None, *, goal=1, slots=2, **policy):
+        plan = {"subagent_count": slots, "review_criteria": "Read the example duties.",
                 "cross_page_priority": {"tiers": [FIRST, LATER], "keywords": list(self.bridge.pages),
                                         "include_recommendation": False, "source_strategy": "adaptive", **policy}}
         if immediate:
@@ -35,7 +35,7 @@ class RollingSubagents(unittest.TestCase):
         self.step("confirm")
         group = self.step("subagent-dispatch")
         self.wave = group["wave_id"]
-        self.register(group, ["fixture-child-1", "fixture-child-2"])
+        self.register(group, [f"fixture-child-{i}" for i in range(1, slots + 1)])
         return group["tickets"]
 
     def pump(self, *args):
@@ -271,6 +271,85 @@ class RollingSubagents(unittest.TestCase):
         self.assertIn(fast["keyword"], self.state["cross_page"]["deferred_keywords"])
         self.assertEqual({"high", "low"}, set(self.state["jd_reviews"]))
         self.assertNotIn(fast["keyword"], self.state["cross_page"]["finished_pages"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_drain_platform_stop_without_silent_peer_receipt(self):
+        reporter, silent = self.start()
+        self.bridge.failures["low"] = "risk_control"
+        self.assertEqual("risk_control", self.worker(reporter, "read")["code"])
+        before = self.state["parallel"]["lanes"][silent["keyword"]]
+        self.assertNotIn("tickets", self.step("subagent-dispatch"))
+        stopped = self.pump("--drain")
+        self.assertEqual("risk_control", stopped.get("code"))
+        self.assertNotIn("subagent_wave", self.state)
+        self.assertFalse(self.state["parallel"].get("registered_agents"))
+        self.assertEqual(before, self.state["parallel"]["lanes"][silent["keyword"]])
+        self.assertEqual("halted", mailbox(silent["ticket"], silent["lease"], "identity")["status"])
+        with patch.object(Browser, "_request", side_effect=AssertionError("offline status")):
+            self.assertEqual("not_checked", self.step("status")["platform_pause"]["current_page_state"])
+            self.assertEqual("not_checked", self.step("resume")["platform_pause"]["current_page_state"])
+        self.assertFalse(self.bridge.contacts)
+
+    def test_cancel_with_signed_incident_keeps_attested_peer_and_unknown_operation(self):
+        from ledger import Ledger
+        self.bridge.pages["gamma"] = ["silent-job"]
+        reporter, approved, silent = self.start(goal=9, slots=3)
+        self.review(approved)
+        self.bridge.failures["low"] = "risk_control"
+        self.worker(reporter, "read")
+        state = self.state
+        ledger = Ledger(self.root)
+        ledger.record(state["session_id"], {"jobId": "unknown-job"}, "unknown", "APPROVE",
+                      operation_id="unknown-op", round_id=state["round_id"])
+        pending = ledger.pending_round_contacts(state["round_id"])
+        self.assertEqual(["unknown-op"], [row["operation_id"] for row in pending])
+        halted = self.step("subagent-cancel", "--reason", "Withdraw the three fixture tickets")
+        self.assertEqual(("risk_control", 0), (halted["code"], halted["round_confirmed"]))
+        self.assertEqual("approved", self.state["jd_reviews"]["high"]["status"])
+        self.assertEqual(pending, ledger.pending_round_contacts(state["round_id"]))
+        self.assertNotIn("subagent_wave", self.state)
+        self.assertFalse(self.state["parallel"].get("registered_agents"))
+        self.assertFalse(self.bridge.contacts)
+
+    def test_busy_incident_drain_resumes_same_fence_after_restart(self):
+        reporter, busy = self.start()
+        self.bridge.failures["low"] = "risk_control"
+        self.worker(reporter, "read")
+        with exclusive(Path(busy["ticket"]).parent, step="read"):
+            pending = self.pump("--drain")
+            self.assertTrue(pending.get("waiting_for_reader_exit"))
+            self.assertEqual("subagent-pump", self.step("resume")["next"])
+            self.assertNotIn("tickets", self.step("subagent-dispatch"))
+            self.assertEqual("halted", mailbox(busy["ticket"], busy["lease"], "identity")["status"])
+        self.assertEqual("risk_control", self.pump().get("code"))
+        self.assertNotIn("subagent_wave", self.state)
+        self.assertFalse(self.bridge.contacts)
+
+    def test_recovery_marks_only_verified_absent_owned_binding_without_losing_pending(self):
+        reporter, peer = self.start()
+        # Another tab can be closed by its owner outside the coordinator during a pause.
+        self.bridge.failures["low"] = "risk_control"
+        self.worker(reporter, "read")
+        self.step("subagent-cancel", "--reason", "Stop the fixture pool")
+        tid, kw = peer["tab_id"], peer["keyword"]
+        cp = Checkpoint(self.root)
+        lane = cp.state["parallel"]["lanes"][kw]
+        # 2.4.7 cancellation could leave a pre-registered but dead roster.
+        cp.state["parallel"]["registered_agents"] = {"1": "old-dead-1", "2": "old-dead-2"}
+        self.assertEqual(cp.state["round_id"], lane["target"]["created_in_round"])
+        lane["pending"] = [{"jobId": "preserve-me"}]
+        cp.save()
+        self.bridge.tabs.pop(tid)
+        self.bridge.owner.pop(tid, None)
+        self.bridge.failures.clear()
+        self.assertEqual("risk_control", self.step("resume")["code"])
+        self.assertFalse(self.state["parallel"]["lanes"][kw]["target"].get("released"))
+        self.step("init", "--ack-risk")
+        saved = self.state
+        self.assertFalse(saved["parallel"].get("registered_agents"))
+        self.assertTrue(saved["parallel"]["lanes"][kw]["target"].get("released"))
+        self.assertTrue(saved["source_tabs"][str(tid)].get("released"))
+        self.assertEqual([{"jobId": "preserve-me"}], saved["parallel"]["lanes"][kw]["pending"])
         self.assertFalse(self.bridge.contacts)
 
     def test_group_incident_fences_other_generation(self):

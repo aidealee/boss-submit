@@ -137,6 +137,25 @@ console.log(JSON.stringify([company, wrong, cards, captcha, home, unknown]));
             with self.subTest(url=url):
                 self.assertFalse(Browser.saved_detail_url(dict(job, href=url)))
 
+    def test_native_opaque_suffix_requires_the_exact_official_card_link(self):
+        key = "fixture_123-A~"
+        url = "https://www.zhipin.com/job_detail/"+key+".html"
+        job = dict(jobId=key,href=url+"?tracking=discarded")
+        self.assertEqual(url,Browser.saved_detail_url(job))
+        self.assertTrue(Browser.can_route_job_id(job))
+        for href in ("", None, url.replace("zhipin.com","zhipin.com.invalid"),
+                     url.replace(key,key[:-1]),url.replace("~","%7E"),
+                     url.replace("https:","http:"),url.replace("/job_detail/","/other/")):
+            with self.subTest(href=href):
+                self.assertFalse(Browser.saved_detail_url(dict(job,href=href)))
+                self.assertFalse(Browser.can_route_job_id(dict(job,href=href)))
+        for malformed in ("a~~","a~b","a/b","../a","a%7E","a?x","a#x","a;run","-a~","a~\n","~","a～"):
+            with self.subTest(malformed=malformed):
+                row = dict(jobId=malformed,href=f"/job_detail/{malformed}.html")
+                self.assertFalse(Browser.saved_detail_url(row))
+                self.assertFalse(Browser.can_route_job_id(row))
+        self.assertTrue(Browser.can_route_job_id({"jobId":"legacy-plain_1"}))
+
     def test_saved_detail_visit_never_navigates_a_borrowed_or_unowned_tab(self):
         browser = Browser(tab_id=5)
         path = "/job_detail/fixture.html"

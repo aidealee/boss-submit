@@ -2,10 +2,10 @@
 import hashlib
 from copy import deepcopy
 import json
-import re
 from pathlib import Path
 from uuid import uuid4
 import full_jd
+import execution_roles
 import job_review
 import parallel_coordinator as parallel
 import tiers
@@ -108,12 +108,13 @@ class Workflow:
         self.requested_plan = configure_round(args)
         self.cp = Checkpoint(directory)
         self.s = self.cp.state
+        self.execution_grant = execution_roles.preflight(self.s, self.requested_plan, args)
         if (args.step == "init" and not getattr(args, "new_round", False) and self.s.get("phase") == "halted"
                 and self.s.get("stop_reason") in {"consecutive_unknown", "receipt_streak_resolved"}):
             args.step = "resume"
         upgrade_account_stop(self.s)
-        self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read"})
-        fresh_task = (args.step == "end-round" or args.step == "init" and
+        self.ledger = Ledger(directory, readonly=args.step in {"status", "probe-read", "acknowledge-quota", "executor-next", "seal-previous-day", "audit-read", "delivery-preflight", "audit-submit", "audit-witness", "audit-request", "executor-revoke"})
+        fresh_task = (args.step in {"end-round","seal-previous-day"} or args.step == "init" and
                       (getattr(args, "new_round", False) or self.s.get("phase") == "finished"))
         self.binding = profile_source(directory, args.profile, state=self.s, use_checkpoint=args.step not in {"init","setup"},
                                       location_mode=getattr(args, "location_mode", None), fresh_task=fresh_task)
@@ -126,10 +127,10 @@ class Workflow:
         if not fresh_task:
             round_lifecycle.upgrade_button_receipts(self)
             tiers.restore_precontact_skips(self)
-            if args.step in {"status","resume","init","reconcile"}:
+            if args.step in {"status","resume","init","reconcile","executor-next"}:
                 self._restore_reviewed_outcomes()
             if (self.s.get("stop_reason") == "consecutive_unknown" or
-                    self.s.get("unknown_streak") and args.step in {"status", "init", "resume", "reconcile"}):
+                    self.s.get("unknown_streak") and args.step in {"status", "init", "resume", "reconcile", "executor-next"}):
                 self.sync_receipt_streak()
 
     def log(self, event, **data):
@@ -148,7 +149,8 @@ class Workflow:
                         for mode in ("card_first", "full_jd_first")):
                     self.s["profile_hash"] = digest(self.profile)
             finally:
-                if self.args.step not in {"status", "probe-read"}:
+                if (self.args.step not in {"status","probe-read"} and
+                        not execution_roles.independent_previous_day(self.s,self.requested_plan,self.args)):
                     self.log("profile_load", step=self.args.step, config=dict(self.binding))
         return self.profile
 
@@ -318,7 +320,7 @@ class Workflow:
         if not address:
             raise BrowserError("wrong_landing", "无法核实待打开的岗位列表地址")
         return parallel_lanes.new_source_tab(driver, address, s, field=field, round_id=s.get("round_id") or s["session_id"],
-            checkpoint=save_opening, before_open=lambda visible, owned_ids: source_lifecycle.before_open(
+            checkpoint=save_opening, before_open=lambda visible, owned_ids, single_close_blocked=False: source_lifecycle.before_open(
                 self, exclude_tab=missing, visible_ids=visible, owned_ids=owned_ids,
                 allow_suspend=missing is not None, opening=s.get(field)))
 
@@ -357,6 +359,7 @@ class Workflow:
         self.cp.save(refresh_views=False)
 
     def browser(self):
+        execution_roles.reject_rehearsal_browser(self.s)
         if self.driver is None:
             if self.has_legacy_tab():
                 # Tab and work IDs are allocated by the browser. Reuse the job queue,
@@ -367,6 +370,8 @@ class Workflow:
                 self.driver = Browser(tab_id=self.s.get("tab_id"), session=self.s.get("bridge_session", "boss-submit"),
                                       daemon_url=self.args.daemon_url, expected_url=self.expected_url())
             self.driver.expected_user = self.s.get("account_name", "")
+            if (held := self.s.get("archived_receipt_hold")):
+                self.driver.never_probe_tabs = {held["tab_id"]}
             driver = self.driver
             driver.saved_visit = self.saved_visit
             driver.checkpoint_saved_visit = self.checkpoint_saved_visit
@@ -380,6 +385,8 @@ class Workflow:
             driver.pending_list_allocation = bool(self.s.get("opening_source_tab"))
             if self.s.get("parallel"):
                 driver.before_contact = lambda: self.check_parallel_contact_context(driver)
+            if execution_roles.enabled(self.s):
+                driver.before_contact_mutation = lambda: execution_roles.before_mutation(self)
             self.driver.retain_source_tabs = True
             self.driver.allow_unloaded_search = self.args.step in {
                 "init", "resume", "evolve", "revisit-source", "next-batch", "confirm", "navigate-search"}
@@ -585,7 +592,7 @@ class Workflow:
                 return "recheck-job"
             return "revise-round"
         if parallel.enabled(self.s):
-            step = parallel.next_step(self.s)
+            step = parallel.next_step(self.s, flow=self)
             if step:
                 return step
         if self.s.get("pending_page") and phase != "halted":
@@ -630,8 +637,10 @@ class Workflow:
                 if self.round_wait():
                     return "reconcile"
                 job = self.s["queue"][self.s["next_index"] - 1]
-                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", job["jobId"]):
+                if Browser.can_route_job_id(job):
                     return f'deliver-reviewed --job-id {job["jobId"]}'
+                if execution_roles.enabled(self.s):
+                    return None  # An executor cannot use the legacy index-based route.
             step = {"queue": "read", "judgment": "write-decision", "decide": "decide"}[phase]
             return f"{step} --index {self.s['next_index']}"
         return {None: "init", "opening": "init", "confirm": "confirm", "batch": "next-batch",
@@ -639,6 +648,13 @@ class Workflow:
                 "sending": "reconcile", "halted": ("reconcile" if self.s.get("inflight") else
                 ("finish" if self.s.get("target_met") else "人工处理后 init --ack-risk")),
                 "finished": "init"}.get(phase, "status")
+
+    def saved_platform_pause(self):
+        s = self.s
+        if s.get("phase") != "halted" or s.get("stop_reason") not in round_lifecycle.PLATFORM:
+            return {}
+        return {"platform_pause": {"recorded_code": s["stop_reason"], "recorded_at": s.get("stop_at"),
+                                   "current_page_state": "not_checked"}}
 
     def status(self, *, stats=None):
         s = self.s
@@ -653,6 +669,8 @@ class Workflow:
                        data_dir=str(self.root), plan_version=self.plan["plan_version"],
                        target_page=s.get("target_page"), lock=lock_info(self.root))
         summary.update(round_revision.status(self))
+        summary.update(self.saved_platform_pause())
+        summary.update(execution_roles.state_summary(s))
         if s.get("source_tabs"):
             summary["source_tab_retention"] = {
                 "user_retained": list(s.get("retained_tab_ids", [])),
@@ -675,9 +693,10 @@ class Workflow:
                     key for key, c in plan["candidates"].items()
                     if c["status"] == "ready" and key not in plan["conflicts"]
                     and not tiers.quota_allows(self, c["tier"], share)]
-                summary["cross_page_priority"]["confirmed_share_progress"] = share
+                quota_key = "static_quota_progress" if plan.get("static_quota") else "confirmed_share_progress"
+                summary["cross_page_priority"][quota_key] = share
         if parallel.enabled(s):
-            summary["parallel"] = parallel.summary(s)
+            summary["parallel"] = parallel.summary(s, flow=self)
         summary["session_config"] = s.get("profile_binding")
         summary["stop_config"] = s.get("stop_config")
         summary["batch_stop"] = read_json(self.root / "batch_delivery_stop.json")
@@ -721,8 +740,16 @@ class Workflow:
             target["source_kind"] = source_kind or "recommend"
         sources = self.s.setdefault("source_tabs", {})
         previous = sources.get(str(info["tabId"]), {})
+        same = previous.get("tab_id") == info["tabId"] and all(
+            previous.get(k) == target[k] for k in ("url", "session", "keyword"))
+        if self.s["borrowed_tab"] == info["tabId"]:
+            target["borrowed"] = True
+        elif info.get("borrowed") is False:
+            target["borrowed"] = False
+        elif same and type(previous.get("borrowed")) is bool:
+            target["borrowed"] = previous["borrowed"]
         owner = self.s.get("round_id") or self.s["session_id"]
-        if (not self.s["borrowed_tab"] and
+        if (not self.s["borrowed_tab"] and target.get("borrowed") is not True and
                 (getattr(self.driver, "created_tab_id", None) == info["tabId"] or
                  (previous.get("created_in_round") == owner and
                   all(previous.get(k) == target[k] for k in ("url", "session", "keyword"))))):
@@ -843,8 +870,9 @@ class Workflow:
             lane = pending.setdefault("lane", {"keyword": keyword or ""})
             target = parallel_lanes.prepare_lane(lane, profile=self.profile, plan=planned, filters=filters,
                     account=self.s["account_name"], session=self.s["bridge_session"], round_id=self.s["round_id"],
+                    protected_tabs=driver.never_probe_tabs if hasattr(driver,"never_probe_tabs") else (),
                     daemon_url=self.args.daemon_url, checkpoint=lambda _: self.cp.save(refresh_views=False),
-                    before_open=lambda visible, owned_ids: source_lifecycle.before_open(
+                    before_open=lambda visible, owned_ids, single_close_blocked=False: source_lifecycle.before_open(
                         self, visible_ids=visible, owned_ids=owned_ids, opening=lane.get("opening")))
             driver.tab_id = target["tab_id"]
             driver.borrowed_tab = driver.tab_id if target.get("borrowed") else None
@@ -953,26 +981,27 @@ class Workflow:
         self.save()
         return {"phase": "tier_discovery", "cross_page_priority": tiers.summary(self.s), "next": self.next_step()}
 
-    def init(self, *, fresh_page=False, verified_user=None):
+    def init(self, *, fresh_page=False, verified_user=None, independent_day=False):
         verified_user = verified_user or getattr(self, "verified_start_user", None)
         s = self.s
         today = now().date().isoformat()
         additional = getattr(self.args, "additional", None)
         if s.get("inflight"):
             raise ValueError("有一次已经登记的投递待核对。请先执行 reconcile。")
-        if (s.get("requirement_revision") or s.get("round_plan") or s.get("drain_approved")) and s.get("phase") != "finished" and not s.get("target_met"):
+        if (not independent_day and (s.get("requirement_revision") or s.get("round_plan") or s.get("drain_approved"))
+                and s.get("phase") != "finished" and not s.get("target_met")):
             if ((getattr(self.args, "round_plan", None) and self.requested_plan != s.get("round_plan", {}))
                     or (additional is not None and additional != s.get("round_target"))):
                 raise ValueError("同一任务的要求变动请使用 revise-round --revision-file。")
             return self.resume_planned()
         # An unfinished round spans new browser sessions after a pause or a date change.
-        keep_round = bool(s.get("round_id") and s.get("phase") != "finished" and not s.get("target_met") and
+        keep_round = bool(not independent_day and s.get("round_id") and s.get("phase") != "finished" and not s.get("target_met") and
                           (additional is None or additional == s["round_target"]))
         # A paused full-JD batch may already contain approvals or a partially read window.
         # The day's platform counters are separate from the saved jobs and approvals.
         keep_jd_batch = (not fresh_page and self._same_jd_batch()
                          and (additional is None or additional == s.get("round_target")))
-        if s.get("phase") == "halted":
+        if not independent_day and s.get("phase") == "halted":
             code = s["stop_reason"]
             if ((code == "daily_limit" and s["date"] == today) or
                     (code == "target_reached" and additional is None and
@@ -1018,6 +1047,24 @@ class Workflow:
         if self.requested_plan:
             state["round_plan"] = self.requested_plan
             scope = self.requested_plan.get("cross_page_priority")
+            if scope and scope.get("static_quota"):
+                state["static_quota_carried"] = tiers.validate_static_opening(self)
+                partial_close = s.get("partial_risk_close") or s.get("prior_partial_risk_close")
+                if partial_close and not independent_day and partial_close["date"] == today:
+                    if (partial_close["account"] != (verified_user or s.get("account_name"))
+                            or scope["static_quota"].get("carry_from_round")):
+                        raise BrowserError("awaiting_receipts", "旧轮未达标记录只能结转为同账号新轮的可能活动。")
+                    state["prior_partial_risk_close"] = deepcopy(partial_close)
+                # A verified separate day has no live predecessor page to hold.
+                # Old operations remain in the same ledger and original snapshot.
+                held = None if independent_day else s.get("receipt_rollover") or s.get("archived_receipt_hold")
+                if held:
+                    if (not held.get("released_work") or held["account"] != (verified_user or s.get("account_name"))
+                            or scope["static_quota"].get("carry_from_round")):
+                        raise BrowserError("awaiting_receipts", "上轮原待核保留和空位尚未核实。")
+                    state["archived_receipt_hold"] = dict(held)
+                    if held is s.get("archived_receipt_hold") and source_lifecycle.archived_page_released(s):
+                        state["archived_receipt_page_release"] = deepcopy(s["archived_receipt_page_release"])
             if scope:
                 state["cross_page"] = tiers.from_scope(scope)
                 if "recommendation_pages" in scope:
@@ -1026,6 +1073,8 @@ class Workflow:
             state.update(round_id=s["round_id"], round_target=s["round_target"])
         elif additional is not None:
             state.update(round_id=uuid4().hex, round_target=additional)
+        if execution_roles.enabled(state):
+            execution_roles.bind(state, self.execution_grant)
         if not state.get("round_id") and state["daily_target"] is None:
             raise ValueError("请按本轮要求传 --additional N，或在本轮画像中填写明确的累计目标 daily_target。")
         if not s and not getattr(self.args, "new_round", False):
@@ -1040,7 +1089,7 @@ class Workflow:
         target_hit = self.target_progress(state)["remaining"] == 0
         state.update(old_browser)
         self.cp.state = self.s = state
-        if not s or s.get("phase") == "finished":
+        if independent_day or not s or s.get("phase") == "finished":
             self.save()
         if limit_hit or target_hit:
             return self.halt("daily_limit" if limit_hit else "target_reached",
@@ -1057,7 +1106,7 @@ class Workflow:
                 self.s.update(tab_id=None, work_id=None, target_page=None, bridge_session="boss-submit-" + uuid4().hex[:18])
                 return self.open_first_source()
         except BrowserError as exc:
-            if not s or state.get("round_plan") or s.get("phase") == "finished":
+            if independent_day or not s or state.get("round_plan") or s.get("phase") == "finished":
                 raise
             failed_driver = self.driver
             self.cp.state = self.s = s
@@ -1332,6 +1381,82 @@ class Workflow:
             "mode": gate["mode"], "evidence_ok": gate["evidence_ok"], "errors": gate["errors"],
             "warnings": gate["warnings"], "sub_report": gate["sub_report"]})
 
+    def record_delivery_event(self, driver, stage, details, *, receipt=None):
+        s = self.s
+        intent = s.get("inflight")
+        if not intent or not intent.get("round_id") or s.get("phase") != "sending":
+            return
+        binding = s.get("source_tabs",{}).get(str(getattr(driver,"tab_id",None))) or {}
+        if (binding.get("borrowed") is not False or binding.get("released")
+                or binding.get("tab_id") != driver.tab_id or not binding.get("url")
+                or binding.get("created_in_round") != intent["round_id"]
+                or binding.get("session") != s.get("bridge_session")
+                or not s.get("account_name") or s["account_name"] != driver.expected_user):
+            return
+        signals = {"surface":{"portaled_greeting","dialog","feedback","none"},
+                   "signal":{"bound_confirmation","unbound_confirmation","unhandled_portaled_confirmation",
+                             "failure_notice","delivery_notice","explicit_confirmation","generic_confirmation",
+                             "ambiguous_delivery_notice","unidentified_dialog","none"},
+                   "label":{"好","知道了"}}
+        event = {"stage":stage}
+        for k,v in details.items():
+            if k in signals and isinstance(v,str) and v in signals[k]:
+                event[k] = v
+            elif k == "dialogs" and type(v) is int and 0 <= v <= 8:
+                event[k] = v
+            elif k in {"recipient_bound","click_acknowledged","explicit_control","panel_verified"} and type(v) is bool:
+                event[k] = v
+        trace = intent.setdefault("delivery_observations",[])
+        if not trace or {k:v for k,v in trace[-1].items() if k != "at"} != event:
+            if len(trace) < 16:
+                trace.append(dict(event,at=now().isoformat()))
+                self.cp.save(refresh_views=False)
+            elif stage == "bound_delivery_observed":
+                trace[-1] = dict(event,at=now().isoformat())
+                self.cp.save(refresh_views=False)
+        if receipt is not None and stage == "bound_delivery_observed" and not intent.get("guarded_delivery_receipt"):
+            expected = {"已向BOSS发送消息","招呼已发送","招呼发送成功"}
+            if (not any(e.get("stage") == "begin_acknowledged" and e.get("recipient_bound") is True for e in trace)
+                    or receipt.get("evidence") not in expected or receipt.get("evidence") != receipt.get("detail")
+                    or not is_confirmed_delivery({"status":receipt.get("status"),"receipt":receipt})):
+                return
+            intent["guarded_delivery_receipt"] = {
+                "operation_id":intent["operation_id"],"jobId":intent["jobId"],"round_id":intent["round_id"],
+                "session_id":s["session_id"],"bridge_session":s["bridge_session"],"account_name":s["account_name"],
+                "source_tab_id":driver.tab_id,"source_url":binding["url"],"proof":receipt["evidence"]
+            }
+            self.cp.save(refresh_views=False)
+
+    def acknowledge_quota(self):
+        s, a = self.s, self.args
+        tid = a.tab_id
+        source = s.get("source_tabs",{}).get(str(tid)) or {}
+        kept = s.get("archived_receipt_hold") or {}
+        if (not execution_roles.operational(s) or not s.get("round_id") or not s.get("account_name")
+                or not s.get("bridge_session") or s.get("inflight") or s.get("subagent_wave")
+                or s.get("pending_revision") or not source.get("url") or source.get("released")
+                or source.get("tab_id") != tid or source.get("created_in_round") != s["round_id"]
+                or source.get("session") != s["bridge_session"] or source.get("borrowed") is not False
+                or tid == kept.get("tab_id") or tid in s.get("retained_tab_ids",())):
+            raise ValueError("仅可在当前执行者同账号且已登记的原任务页确认这条真实软提醒。")
+        driver = Browser(tab_id=tid,session=s["bridge_session"],daemon_url=a.daemon_url,expected_url=source["url"])
+        driver.expected_user = s["account_name"]
+        driver.host_identity_only = True
+        try:
+            result = driver.acknowledge_quota_advisory(a.advisory_button)
+        except BrowserError as exc:
+            # This standalone aid cannot rewrite an existing consecutive-unknown
+            # pause, even when an additional genuine platform stop is found.
+            marker = self.root/"batch_delivery_stop.json"
+            if exc.code in round_lifecycle.PLATFORM and not read_json(marker):
+                write_json(marker,{"code":exc.code,"detail":str(exc),"tab_id":tid,"at":now().isoformat()})
+                self.log("quota_advisory_observation_stop",code=exc.code,tab_id=tid)
+            return {"quota_acknowledged":False,"code":exc.code,"detail":str(exc),
+                    "phase":s["phase"],"next":self.next_step()}
+        if result.get("quota_acknowledged"):
+            self.log("verified_soft_quota_dismissed",tab_id=tid,label=result["label"])
+        return {**result,"phase":s["phase"],"next":self.next_step()}
+
     def commit(self, job, decision, status, detail, operation_id, **extra):
         s = self.s
         for field in ("tier", "priority"):
@@ -1472,7 +1597,7 @@ class Workflow:
         if code:
             return self.halt(code, stop_detail, incident_tab=row.get("incident_tab"))
         if s["unknown_streak"] >= UNCONFIRMED_PAUSE_LIMIT:
-            return self.halt("consecutive_unknown", "连续三次缺少可验证的投递回执，请人工核对。")
+            return self.halt("consecutive_unknown", "连续三次缺少可验证的投递回执；仅按原操作核对可归属的新证据，不重发。")
         if s["selector_streak"] >= 3:
             return self.halt("selector_broken", "连续三次未能定位沟通控件。")
         limit = self.target_state()
@@ -1488,7 +1613,47 @@ class Workflow:
         if row["decision"] == "APPROVE" and (self.args.step != "deliver-reviewed" or row["status"] != "success"
                                             or row.get("receipt_review")):
             self.report()
-        return {"status": row["status"], "detail":row["detail"], "next":self.next_step(), **self.target_progress()}
+        next_step = self.next_step()
+        result = {"status": row["status"], "detail":row["detail"], "next":next_step, **self.target_progress()}
+        if row["status"] == "unknown":
+            # This attempt has already been durably recorded; an isolated
+            # timeout is not a request to revisit the job or contact the user.
+            # Keep the existing capacity/drain guard if it limits further work.
+            held = next_step == "reconcile" or bool(self.round_wait())
+            result["receipt_follow_up"] = "hold_for_original_proof" if held else "retain_and_continue"
+        return result
+
+    def predelivery_quota_allowed(self, driver, job_id, advisory):
+        """Only the operational executor re-reading this approved native page may acknowledge it."""
+        s = self.s
+        candidate = (s.get("cross_page") or {}).get("candidates", {}).get(job_id) or {}
+        tid = candidate.get("source_tab_id")
+        source = (s.get("source_tabs") or {}).get(str(tid)) or {}
+        wave = s.get("subagent_wave") or {}
+        if ((advisory.get("used"), advisory.get("remaining"), advisory.get("label")) != (120,30,"好")
+                or not execution_roles.operational(s) or self.args.step != "deliver-reviewed"
+                or s.get("phase") not in {"queue","decide"} or s.get("inflight")
+                or s.get("pending_revision") or s.get("serial_safety_incident")
+                or "safety_source" in (s.get("parallel") or {}) or read_json(self.root/"batch_delivery_stop.json")
+                or wave.get("draining") or any(t.get("tab_id") == tid for t in wave.get("tickets",()))
+                or candidate.get("status") != "ready" or type(tid) is not int
+                or tid == (s.get("archived_receipt_hold") or {}).get("tab_id")
+                or tid in s.get("retained_tab_ids",()) or source.get("released")
+                or source.get("borrowed") is not False or source.get("tab_id") != tid
+                or not s.get("round_id") or source.get("created_in_round") != s["round_id"]
+                or not s.get("bridge_session") or candidate.get("bridge_session") != s["bridge_session"]
+                or source.get("session") != driver.session or driver.session != s["bridge_session"]
+                or not s.get("account_name") or candidate.get("account_name") != s["account_name"]
+                or driver.expected_user != s["account_name"] or driver.tab_id != tid
+                or not source.get("url") or candidate.get("source_url") != source["url"]
+                or driver.expected_url != source["url"] or driver._page_key(advisory.get("url")) != source["url"]
+                or getattr(driver,"review_tab",None) is not None or getattr(driver,"_active_saved_url",None)):
+            return False
+        if wave:
+            from subagent_coordinator import wave_incident
+            if wave_incident(s):
+                return False
+        return True
 
     def deliver_reviewed(self):
         """Consume one coordinator-selected approval. Replaying a command cannot send the next job."""
@@ -1500,17 +1665,34 @@ class Workflow:
         key = job["jobId"]
         if self.args.job_id != key:
             raise ValueError("指定的岗位 ID 与当前排定的发送岗位不符。")
+        if execution_roles.enabled(s) and not Browser.can_route_job_id(job):
+            raise execution_roles.ExecutionDenied("job_identity_unverified", "无法核实当前排定岗位的原始编号。")
         previous = self.ledger.get_operation(self.operation_id())
         if previous:
             return self.complete(previous)
-        if self.ledger.seen(key):
-            return full_jd.skip(self, job, "duplicate", "already_recorded", "台账已有该岗位的沟通或待核记录。")
+        if self.ledger.delivery_blocks(s, (key,)):
+            return full_jd.skip(self, job, "duplicate", "already_recorded", "本轮已处理，或该岗位已有尚待核对的发送。")
         pending = self.round_wait()
         if pending:
             return {"status": "awaiting_receipts", "next": "reconcile", "pending": pending,
                     **self.target_progress()}
-        # Even after a process restart, restore this source and compare a fresh, fully expanded JD.
-        observed = full_jd.read(self, prepare_delivery=True)
+        if execution_roles.enabled(s):
+            discrepancy = execution_roles.clearance(self)
+            if discrepancy:
+                return full_jd.incomplete(self, job, "independent_audit_hold",
+                                          "独审未确认同档可投：" + discrepancy["reason"])
+        # Restore this source and compare a fresh, fully expanded JD. The exact
+        # soft notice may arrive during that read, before Browser.deliver starts.
+        driver = self.browser() if execution_roles.operational(s) else None
+        if driver is not None:
+            driver.predelivery_quota_guard = lambda advisory: self.predelivery_quota_allowed(driver, key, advisory)
+            driver.after_predelivery_quota = lambda advisory: self.log(
+                "verified_soft_quota_dismissed",tab_id=driver.tab_id,label=advisory["label"],stage="predelivery_recheck")
+        try:
+            observed = full_jd.read(self, prepare_delivery=True)
+        finally:
+            if driver is not None:
+                driver.predelivery_quota_guard = driver.after_predelivery_quota = None
         if not observed.get("ready_to_contact"):
             return observed
         # The old two-command route checked the current profile and day again between read and decide.
@@ -1552,8 +1734,8 @@ class Workflow:
         invalid = full_jd.pending_approval(s, job)
         if invalid:
             return full_jd.incomplete(self, job, "job_identity_unverified", invalid)
-        if self.ledger.seen(job["jobId"]):
-            return full_jd.skip(self, job, "duplicate", "already_recorded", "本批核查后，台账已有该岗位的沟通或待核对记录。")
+        if self.ledger.delivery_blocks(s, (job["jobId"],)):
+            return full_jd.skip(self, job, "duplicate", "already_recorded", "本轮已处理，或该岗位已有尚待核对的发送。")
         profile = job_review.effective_profile(self.profile, job_review.current(s, job["jobId"]))
         effective, gate = apply_review_policy(job, profile, jd, decision, state=s)
         self.audit(decision, gate)
@@ -1590,6 +1772,7 @@ class Workflow:
                 raise ValueError("本轮即时审批缺少匹配类别，请复核原岗位。")
             jd = dict(jd, immediate_fields=expected_fields)
         check_stop_requested()
+        execution_roles.clearance(self)
         # Commit the intent before a click can reach the other side of the bridge.
         s.update(phase="sending", decision=decision, inflight=dict(operation_id=op, jobId=job["jobId"],
                  index=s["next_index"], started_at=now().isoformat()))
@@ -1598,7 +1781,10 @@ class Workflow:
         self.save()
         self.log("contact_intent", **s["inflight"])
         try:
-            result = self.browser().deliver(job, jd)
+            driver = self.browser()
+            driver.record_delivery_event = lambda stage, details, *, receipt=None: self.record_delivery_event(
+                driver, stage, details, receipt=receipt)
+            result = driver.deliver(job, jd)
         except StopRequested:
             if self.driver is None or not getattr(self.driver, "attempted", False):
                 s.update(inflight=None, phase="decide")
@@ -1610,6 +1796,10 @@ class Workflow:
                          current_index=0, queue=[], current_jd=None, decision=None)
                 self.save()
                 return {"status": "awaiting_review", "next": self.next_step()}
+            if not getattr(exc, "attempted", True) and exc.code == "contact_state_unverified":
+                row = self.commit(job, decision, "skipped", str(exc), op, outcome_code=exc.code,
+                                  receipt={"status":"skip", "evidence_kind":exc.code, "detail":str(exc)})
+                return self.complete(row)
             if (not getattr(exc, "attempted", True)
                     and exc.code in {"incomplete_jd", "stale_job", "job_identity_unverified"}):
                 return full_jd.incomplete(self, job, exc.code, exc)
@@ -1621,7 +1811,9 @@ class Workflow:
                 if not getattr(exc, "attempted", True):
                     s.update(inflight=None, phase="decide")
                     return self.halt(exc.code, str(exc))
-                row = self.commit(job, decision, "unknown", str(exc), op, halt_after=exc.code, outcome_code=exc.code)
+                observations = s["inflight"].get("delivery_observations")
+                extras = {"receipt":{"status":"unknown","delivery_observations":observations}} if observations else {}
+                row = self.commit(job, decision, "unknown", str(exc), op, halt_after=exc.code, outcome_code=exc.code, **extras)
                 return self.complete(row)
             if not getattr(exc, "attempted", True):
                 if exc.code == "selector_broken":
@@ -1640,10 +1832,14 @@ class Workflow:
         popup_error = result.get("popup_cleanup_error")
         cleanup_error = popup_error or result.get("source_restore_error")
         extra = {}
+        if status in {"skipped","failed"} and getattr(driver,"attempted",None) is False:
+            extra["contact_attempted"] = False
         if cleanup_error:
             # Commit the original receipt before applying the subsequent page stop.
             extra["halt_after"] = cleanup_error["code"]
             detail += ("；关闭回执弹窗时需要复核：" if popup_error else "；返回原列表时需要复核：") + cleanup_error["detail"]
+        if s["inflight"].get("delivery_observations"):
+            result["delivery_observations"] = list(s["inflight"]["delivery_observations"])
         row = self.commit(job, decision, status, detail, op, receipt=result, **extra)
         return self.complete(row)
 
@@ -1664,7 +1860,7 @@ class Workflow:
                     removed_jobs.add(row["jobId"])
             if removed:
                 s["results"] = [r for r in s["results"] if r.get("operation_id") not in removed]
-                eligible = {jid for jid in removed_jobs if not self.ledger.seen(jid)}
+                eligible = removed_jobs - self.ledger.delivery_blocks(s, removed_jobs)
                 s["page_done_ids"] = [jid for jid in s["page_done_ids"] if jid not in eligible]
                 prefix = f'{s["session_id"]}/{full_jd.page_number(s)}/{s["batch"]["batch_num"]}/'
                 released = {i for i, job in enumerate(s["queue"], 1)
@@ -1716,9 +1912,40 @@ class Workflow:
     def reconcile(self):
         s = self.s
         intent = s.get("inflight")
+        isolated = s.get("archived_receipt_hold") or {}
+        if not intent and isolated and self.args.job_id == isolated["job_id"]:
+            op = isolated["operation_id"]
+            if self.args.operation_id != op:
+                return {"needs_user":True,"pending":{"jobId":isolated["job_id"],"operation_id":op},
+                        "detail":"请以旧轮原操作号核账，不在新轮发送。"}
+            old = self.ledger.get_operation(op) or {}
+            review = self.ledger.get_operation(op+"/review") or {}
+            if ((old.get("jobId"),old.get("session_id"),old.get("round_id"),old.get("account_name")) !=
+                    (isolated["job_id"],isolated["session_id"],isolated["round_id"],isolated["account"])):
+                raise ValueError("封存的操作与原轮台账不一致，未登记结果。")
+            if (review.get("reviewed_operation") == op and review.get("round_id") == old["round_id"]
+                    and review.get("jobId") == old["jobId"] and review.get("session_id") == old["session_id"]
+                    and review.get("manual_review")):
+                return {"status":review["status"],"already_reconciled":True,"archived_round_id":old["round_id"],
+                        "next":self.next_step(), **self.target_progress()}
+            if not self.args.outcome:
+                return {"status":"pending","needs_user":False,"archived_round_id":old["round_id"],
+                        "pending":{"jobId":old["jobId"],"operation_id":op},"next":self.next_step(),
+                        **self.target_progress()}
+            if self.args.outcome not in {"success","failed"} or not self.args.reason.strip():
+                raise ValueError("封存回执只按已经核实的送达或未送达及相应依据补录。")
+            checked = self.ledger.review_attempt(op,self.args.outcome,self.args.reason,existing_job_id=old["jobId"])
+            return {**self._after_receipt_review(old,checked),"archived_round_id":old["round_id"]}
         if not intent and not self.args.outcome:
             if self.args.operation_id and self.args.job_id:
                 op, key = self.args.operation_id, self.args.job_id
+                native = self.ledger.get_operation(op) or {}
+                if (native.get("jobId") == key and native.get("round_id") == s.get("round_id")
+                        and native.get("session_id") == s.get("session_id")
+                        and native.get("account_name") == s.get("account_name")
+                        and (native.get("receipt") or {}).get("recovered_original_observation") is True
+                        and is_confirmed_delivery(native)):
+                    return {"status":"success","already_reconciled":True,"next":self.next_step(),**self.target_progress()}
                 reviewed = self._reviewed_result(dict(operation_id=op, jobId=key, status="unknown"))
                 if reviewed["status"] != "unknown":
                     self.cp.save(refresh_views=False)
@@ -1760,13 +1987,33 @@ class Workflow:
             raise ValueError("指定的岗位或操作编号与正在核账的发送意图不符。")
         job = s["queue"][index-1] if type(index) is int and 1 <= index <= len(s["queue"]) else None
         found = self.ledger.get_operation(op)
-        if not found and not self.args.outcome and not intent.get("chat_finished_at"):
+        guarded = intent.get("guarded_delivery_receipt") or {}
+        if not found and not self.args.outcome and not intent.get("chat_finished_at") and not guarded:
             return {"needs_user":True, "inflight":intent, "job":job,
                     "instructions":"原发送中断且没有可归属的回执。请按原操作号登记核实结果；仍无法确认可登记 unknown 后继续。"}
         if (not key or index != s["next_index"] or not job or job.get("jobId") != key
                 or (s.get("decision") or {}).get("jobId") != key
                 or (s.get("current_jd") or {}).get("jobId") != key):
             raise ValueError("发送意图、待处理岗位与原审批无法对应，保留断点等待核对。")
+        if not self.args.outcome and not found and guarded:
+            source = s.get("source_tabs",{}).get(str(guarded.get("source_tab_id"))) or {}
+            proof = guarded.get("proof")
+            if (self.args.operation_id != op or self.args.job_id != key
+                    or proof not in {"已向BOSS发送消息","招呼已发送","招呼发送成功"}
+                    or (guarded.get("operation_id"),guarded.get("jobId"),guarded.get("round_id")) != (op,key,s.get("round_id"))
+                    or (guarded.get("account_name"),guarded.get("session_id"),guarded.get("bridge_session")) !=
+                       (s.get("account_name"),s.get("session_id"),s.get("bridge_session"))
+                    or guarded.get("source_tab_id") != job.get("source_tab_id")
+                    or source.get("borrowed") is not False or source.get("released")
+                    or source.get("url") != guarded.get("source_url") or source.get("session") != s.get("bridge_session")
+                    or not any(e.get("stage") == "begin_acknowledged" and e.get("recipient_bound") is True
+                               for e in intent.get("delivery_observations",()))
+                    or not any(e.get("stage") == "bound_delivery_observed" for e in intent.get("delivery_observations",()))):
+                return {"needs_user":False,"inflight":intent,"detail":"当次保留证据与精确操作或原页未核实，未计为送达。"}
+            found = self.commit(job,s["decision"],"success",proof,op,
+                                receipt={"status":"success","evidence_kind":"delivery_notice","evidence":proof,
+                                         "recovered_original_observation":True,
+                                         "delivery_observations":intent["delivery_observations"]})
         if not self.args.outcome and not found and intent.get("chat_finished_at"):
             found = self.commit(job, s["decision"], "unknown", "原发送已有结束时间，尚待核验。", op,
                                 chat_window=dict(started_at=intent.get("chat_started_at") or intent["started_at"], finished_at=intent["chat_finished_at"],
@@ -1932,7 +2179,8 @@ class Workflow:
             hard_limit = code == "daily_limit" and s["date"] == today
             needs_ack = s["stop_manual"] and not self.args.ack_risk and code not in RECHECKABLE_PAGE_STOPS
             if hard_limit or needs_ack:
-                return {"phase": phase, "code": code, "detail": s.get("stop_detail"), "next": self.next_step()}
+                return {"phase": phase, "code": code, "detail": s.get("stop_detail"), "next": self.next_step(),
+                        **self.saved_platform_pause()}
             phase = s["halted_from"]
         if digest(self.profile) != s["profile_hash"]:
             return self.halt("profile_changed", "本轮画像已变更，原计划审批无法沿用。请恢复原配置继续；调整本轮要求请使用 revise-round。")
@@ -2124,24 +2372,46 @@ class Workflow:
                 **self.target_progress()}
 
     def run(self):
+        if execution_roles.rehearsal(self.s):
+            from browser import noncontact_rehearsal
+            with noncontact_rehearsal():
+                return self._run_with_rehearsal_boundaries()
+        return self._run_with_rehearsal_boundaries()
+
+    def _run_with_rehearsal_boundaries(self):
+        if self.args.step in execution_roles.ACTIONS:
+            check_stop_requested()
+            if self.args.step == "seal-previous-day":
+                return round_lifecycle.seal_previous_day(self)
+            if self.args.step == "executor-next":
+                return execution_roles.executor_next(self)
+            if self.args.step == "executor-revoke":
+                return execution_roles.revoke(self)
+            if self.args.step == "delivery-preflight":
+                return execution_roles.delivery_preflight(self)
+            return execution_roles.audit_step(self)
         if self.args.step == "retain-tab":
             result = source_lifecycle.retain(self)
             if not self.args.clear_retention:
                 return result
         else:
             result = self._run_step()
-        if source_lifecycle.after_step(self, result):
+        if not execution_roles.rehearsal(self.s) and source_lifecycle.after_step(self, result):
             try:
                 cleanup = source_lifecycle.cleanup(self)
             except BrowserError as exc:
                 return self.halt(exc.code, exc.detail)
             if cleanup:
                 result["cleanup"] = cleanup
-        return result
+        return execution_roles.present_next(self, result)
 
     def _run_step(self):
         check_stop_requested()
         a, s = self.args, self.s
+        if execution_roles.independent_previous_day(s,self.requested_plan,a):
+            # The new-day credential may not enter an old drain, revision or
+            # browser path. Start first validates that the old run is idle.
+            return round_lifecycle.start(self)
         if (s.get("cross_page", {}).get("recommendation_only")
                 and a.step in {"set-keywords", "add-keyword", "navigate-search"}):
             raise ValueError("本轮只刷推荐页。修改来源范围请先修订本轮计划。")
@@ -2188,6 +2458,16 @@ class Workflow:
         if a.step == "resume" and s.get("phase") == "halted" and s.get("stop_reason") == "consecutive_unknown":
             return {"phase": "halted", "code": s["stop_reason"], "detail": s.get("stop_detail"),
                     "pending": self.round_wait(), "next": "reconcile"}
+        if a.step == "acknowledge-quota":
+            marker = read_json(self.root/"batch_delivery_stop.json") or s.get("serial_safety_incident")
+            if marker or "safety_source" in (s.get("parallel") or {}):
+                denied = marker or s["parallel"].get("safety_error") or {}
+                return {"quota_acknowledged":False,"code":denied.get("code","platform_state_changed"),
+                        "detail":denied.get("detail","原平台暂停未解除。"),"next":self.next_step()}
+            self.load_config()
+            if s.get("date") != now().date().isoformat() or digest(self.profile) != s.get("profile_hash"):
+                return {"quota_acknowledged":False,"code":"receipt_context_unverified","next":self.next_step()}
+            return self.acknowledge_quota()
         revision_action = round_revision.route(self)
         if revision_action is not None:
             return revision_action
@@ -2205,7 +2485,7 @@ class Workflow:
                 a.step not in {"status", "rules", "rule-stats", "plan-status", "cache", "reconcile"}):
             incident = pool["safety_error"]
             return self.halt(incident["code"], incident["detail"])
-        browser_steps = {"recheck-job", "init", "parallel-discover", "subagent-dispatch", "subagent-pump", "confirm", "resume", "next-batch", "read", "decide", "deliver-reviewed", "navigate-search", "probe-read"}
+        browser_steps = {"recheck-job", "recheck-source-slots", "recheck-receipt-slot", "subagent-expand-receipt-slot", "init", "parallel-discover", "subagent-dispatch", "subagent-pump", "confirm", "resume", "next-batch", "read", "decide", "deliver-reviewed", "navigate-search", "probe-read"}
         if tiers.enabled(s):
             browser_steps.update(("evolve", "revisit-source"))
         if a.step in browser_steps and not (s.get("inflight") and a.step == "resume"):
@@ -2298,6 +2578,8 @@ class Workflow:
         if a.step == "reconcile":
             return self.reconcile()
         self.load_config()
+        if a.step in {"deliver-reviewed","decide"} and (reserved := round_lifecycle.archived_budget_hold(self)):
+            return {**reserved, **self.target_progress()}
         if a.step not in {"init", "resume"} and s.get("phase") in {"halted", "finished"}:
             raise ValueError(f"任务已停止：{s.get('stop_reason') or s['phase']}。请查看 status。")
         city_code = search_city_code(self.profile)

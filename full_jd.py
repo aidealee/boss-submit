@@ -16,7 +16,7 @@ def refresh_pay_review_cache(state, ledger):
     keys = {key for key, row in reviews.items()
             if row.get("status") == "rejected" and str(row.get("reason") or "").startswith("非月薪（")}
     if keys:
-        keys -= ledger.seen_job_ids(keys)
+        keys -= ledger.delivery_blocks(state, keys)
         latest = {row["jobId"]: row for row in ledger.rejected_reviews(keys, state["session_id"])
                   if row.get("round_id") == state.get("round_id")}
         for record in latest.values():
@@ -407,9 +407,12 @@ def archive_review(flow, job, jd, decision):
     flow.audit(decision, gate)
     decision = effective
     reason = decision["reason"]
-    if flow.ledger.seen(job["jobId"]):
+    if jd.get("contact_state") == "contacted":
+        status = "previously_contacted"
+        reason = "当前平台岗位详情显示已沟通，未尝试发送。"
+    elif flow.ledger.delivery_blocks(state, (job["jobId"],)):
         status = "duplicate"
-        reason = "已读完整 JD，台账中已有该岗位的沟通、待核对或终止记录。"
+        reason = "本轮已处理，或该岗位已有尚待核对的发送，不重复操作。"
     else:
         status = "approved" if decision["decision"] == "APPROVE" else "rejected"
     if tiers.enabled(state):

@@ -10,17 +10,18 @@ sys.path.insert(0, str(SKILL_DIR))
 sys.dont_write_bytecode = True
 
 from browser import BrowserError
+import execution_roles
 from ledger import Ledger
 from policy import startup_selfcheck
 from reporting import write_report
-from storage import RunLocked, exclusive, file_stamp, work_dir
+from storage import Checkpoint, RunLocked, exclusive, file_stamp, work_dir
 from workflow import Workflow
 
-STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache", "retain-tab",
-         "init", "revise-round", "recheck-job", "confirm", "resume", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump",
+STEPS = ("setup", "doctor", "probe-read", "rules", "rule-stats", "plan-status", "cache", "acknowledge-quota", "retain-tab", "recheck-source-slots", "recheck-receipt-slot", "subagent-expand-receipt-slot",
+         "init", "revise-round", "recheck-job", "confirm", "resume", "executor-next", "executor-revoke", "audit-request", "audit-read", "audit-submit", "audit-witness", "delivery-preflight", "parallel-discover", "subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump",
          "next-batch", "build-queue", "read", "write-decision",
-         "decide", "deliver-reviewed", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
-         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "drain-approved", "import-history", "finish", "end-round", "status")
+         "decide", "deliver-reviewed", "defer-delivery", "evolve", "add-keyword", "navigate-search", "reconcile", "reset-failed",
+         "set-keywords", "seal-discovery", "revisit-source", "start-delivery", "drain-approved", "import-history", "finish", "end-round", "seal-previous-day", "status")
 
 
 def parser():
@@ -28,9 +29,12 @@ def parser():
                                 allow_abbrev=False)
     p.add_argument("--step", required=True, choices=STEPS)
     p.add_argument("--new-round", action="store_true", help="用户明确结束旧任务并要求重新开始。旧回执仍归原轮。")
+    p.add_argument("--old-round-id", help="指定应封存的现有批次，不能用作新批身份。")
+    p.add_argument("--archive-saturated-risk", action="store_true", help="只归档经验证的未达标轮；不核旧单，不发送。")
     p.add_argument("--additional", type=int, metavar="N",
                    help="init 时为本轮指定新增确认送达的岗位数；画像中的累计目标保留原值。")
-    p.add_argument("--tab-id", type=int, help="需保留的本轮来源标签编号。")
+    p.add_argument("--tab-id", type=int, help="需保留的本轮来源，或已归档待核页的精确标签编号。")
+    p.add_argument("--advisory-button", choices=("好","知道了"), help="本次明确允许确认的120软提醒按钮。")
     p.add_argument("--clear-retention", action="store_true", help="撤销本轮对该标签的额外保留要求。")
     p.add_argument("--work-dir", help="本地画像、工作状态及历史台账目录，默认 ~/.boss-submit。")
     p.add_argument("--profile", help="本轮使用的画像 JSON，可与历史台账目录分开指定。")
@@ -67,26 +71,35 @@ def parser():
     p.add_argument("--operation-id", help="同一岗位有多个待核对回执时，指定本次核对的操作号。")
     p.add_argument("--include-terminal", action="store_true", help="reset-failed 同时归档并清除终止类失败。")
     p.add_argument("--ack-risk", action="store_true", help="本人已处理页面提示，允许重新初始化。")
+    p.add_argument("--execution-grant-file", type=Path, help="新轮的宿主角色授权清单；只含真实 ID 和凭据摘要。")
+    p.add_argument("--role-stdin", action="store_true", help="从私有标准输入读取角色身份及一次授权凭据，不记命令行。")
+    p.add_argument("--audit-id", help="本岗位独审工单编号。")
+    p.add_argument("--audit-file", type=Path, help="独审判定 JSON。")
+    p.add_argument("--actor-id", help="流程分工角色标签；不是账户或宿主权限。")
+    p.add_argument("--audit-origin", help="执行者在真实原生消息上看到的独审发送者。")
+    p.add_argument("--audit-digest", help="独审者在原生消息上提供的本岗公开回执摘要。")
     return p
 
 
 # Options that change a decision or scope must never be silently ignored by a different step.
 OPTION_STEPS = {
-    "tab_id": ("retain-tab",), "clear_retention": ("retain-tab",),
-    "new_round": ("init",), "revision_file": ("revise-round", "recheck-job"), "round_plan": ("init",), "screening_mode": ("init",),
-    "additional": ("init",), "ack_risk": ("init",), "index": ("read", "write-decision", "decide"),
+    "tab_id": ("retain-tab", "recheck-receipt-slot", "acknowledge-quota"), "advisory_button": ("acknowledge-quota",), "clear_retention": ("retain-tab",),
+    "new_round": ("init",), "old_round_id": ("seal-previous-day","end-round"), "revision_file": ("revise-round", "recheck-job"), "round_plan": ("init",), "screening_mode": ("init",),
+    "additional": ("init",), "ack_risk": ("init",),
+    "execution_grant_file": ("init",), "audit_id": ("audit-read", "audit-submit", "audit-witness"), "audit_file": ("audit-submit",),
+    "audit_origin": ("audit-witness",), "audit_digest": ("audit-witness",), "index": ("read", "write-decision", "decide"),
     "priority": ("write-decision",), "decision": ("write-decision",), "decision_file": ("write-decision",),
     "evidence_json": ("write-decision",), "evidence_file": ("write-decision",),
     "sub_json": ("write-decision",), "sub_file": ("write-decision",),
-    "reason": ("recheck-job", "write-decision", "reconcile", "evolve", "revisit-source", "start-delivery", "drain-approved", "subagent-cancel", "finish", "end-round"),
-    "job_id": ("recheck-job", "reconcile", "resume", "deliver-reviewed"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
-    "wave_id": ("subagent-inbox", "subagent-pump"), "drain": ("subagent-pump",), "wait_seconds": ("subagent-pump",), "agents_file": ("subagent-register", "subagent-join"),
+    "reason": ("recheck-job", "write-decision", "reconcile", "defer-delivery", "evolve", "revisit-source", "start-delivery", "drain-approved", "subagent-cancel", "finish", "end-round", "seal-previous-day"),
+    "job_id": ("recheck-job", "reconcile", "resume", "deliver-reviewed", "defer-delivery", "audit-request", "audit-read", "audit-submit", "audit-witness", "delivery-preflight"), "operation_id": ("reconcile",), "outcome": ("reconcile",),
+    "wave_id": ("subagent-inbox", "subagent-pump"), "drain": ("subagent-pump",), "wait_seconds": ("subagent-pump",), "agents_file": ("subagent-register", "subagent-join", "subagent-expand-receipt-slot"),
     "keywords_file": ("set-keywords",), "groups_file": ("evolve", "confirm"),
     "keyword": ("probe-read", "navigate-search", "add-keyword", "revisit-source", "evolve"),
     "direction_makeup": ("confirm",), "direction": ("add-keyword",), "reread": ("read",),
     "include_terminal": ("reset-failed",), "source_dir": ("import-history",),
 }
-REQUIRED_INPUT = {"retain-tab": "tab_id", "recheck-job": "job_id", "deliver-reviewed": "job_id", "revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-pump": "wave_id", "subagent-register": "agents_file",
+REQUIRED_INPUT = {"seal-previous-day":"old_round_id", "retain-tab": "tab_id", "acknowledge-quota":"tab_id", "recheck-receipt-slot":"tab_id", "subagent-expand-receipt-slot":"agents_file", "recheck-job": "job_id", "deliver-reviewed": "job_id", "defer-delivery": "job_id", "revise-round": "revision_file", "subagent-inbox": "wave_id", "subagent-pump": "wave_id", "subagent-register": "agents_file",
                   "subagent-join": "agents_file", "set-keywords": "keywords_file", "import-history": "source_dir"}
 
 
@@ -99,10 +112,25 @@ def validate_options(args):
     required = REQUIRED_INPUT.get(args.step)
     if required and not getattr(args, required):
         raise ValueError(f"{args.step} 需要 --{required.replace('_', '-')}。")
+    if (args.archive_saturated_risk and (args.step != "end-round" or not args.old_round_id)
+            or args.step == "end-round" and args.old_round_id and not args.archive_saturated_risk):
+        raise ValueError("部分归档只允许 end-round --archive-saturated-risk --old-round-id 原轮。")
+    if args.step == "seal-previous-day" and not args.reason.strip():
+        raise ValueError("只在原宿主已收到明确收尾指令时封存，并填写依据。")
+    if args.step == "acknowledge-quota" and not args.advisory_button:
+        raise ValueError("acknowledge-quota 需明确本次允许点击的 --advisory-button。")
     for name in ("index", "priority", "additional"):
         value = getattr(args, name)
         if value is not None and value < 1:
             raise ValueError(f"--{name} 需要正整数。")
+    if args.step in {"audit-request", "audit-read", "audit-submit", "audit-witness", "delivery-preflight"} and not args.job_id:
+        raise ValueError("独审步骤须指定当前岗位 --job-id。")
+    if args.step in {"audit-read", "audit-submit", "audit-witness"} and not args.audit_id:
+        raise ValueError("独审须指定原工单 --audit-id。")
+    if args.step == "audit-witness" and not (args.audit_origin and args.audit_digest):
+        raise ValueError("audit-witness 须提供原生消息的 --audit-origin 和 --audit-digest。")
+    if args.step == "audit-submit" and not args.audit_file:
+        raise ValueError("audit-submit 须指定 --audit-file。")
     if args.wait_seconds is not None and not 0 <= args.wait_seconds <= 60:
         raise ValueError("--wait-seconds 须介于 0 和 60 之间。")
     if args.decision_file and (args.decision or args.reason):
@@ -113,10 +141,12 @@ def validate_options(args):
 
 
 def status_snapshot(directory, args):
-    if directory.is_dir():
+    if directory.is_dir() and not execution_roles.enabled(Checkpoint(directory).state):
         try:
             with exclusive(directory, step="status"):
                 flow = Workflow(directory, args)
+                if execution_roles.enabled(flow.s):
+                    return flow, flow.status()
                 stats = Ledger(directory).write_unified(flow.s.get("session_id", ""), state=flow.s)
                 write_report(directory, state=flow.s, stats=stats, plan_version=flow.plan["plan_version"])
             return flow, flow.status(stats=stats)
@@ -151,6 +181,11 @@ def serve_pump(directory, args):
             stamp = tuple(file_stamp(path) for path in watched)
         summaries.extend(result.get("results", []))
         result["results"] = summaries
+        if result.get("waiting_for_reader_exit") and time.monotonic() < deadline:
+            # A receipt already exists; polling has_result() would spin. Do
+            # not hold the coordinator lock while a bounded reader finishes.
+            time.sleep(max(0, min(0.2, deadline - time.monotonic())))
+            continue
         if (result.get("next") != "subagent-pump" or not result.get("tickets") or result.get("control_point")
                 or result.get("draining") == "platform_stop" or time.monotonic() >= deadline):
             return flow, result
@@ -171,15 +206,26 @@ def main():
     flow = None
     try:
         validate_options(args)
+        if args.role_stdin:
+            if getattr(sys.stdin, "isatty", lambda: False)() or args.decision_file == "-":
+                raise ValueError("请经私有管道提供角色凭据；不得将凭据写到参数或日志。")
+            try:
+                args.role_proof = json.loads(sys.stdin.buffer.read(4097).decode("utf-8-sig"))
+            except (UnicodeError, ValueError):
+                raise ValueError("无有效的私有角色凭据 JSON。") from None
         directory = work_dir(args.work_dir)
         if args.step == "subagent-pump":
             flow, result = serve_pump(directory, args)
         elif args.step == "status":
             flow, result = status_snapshot(directory, args)
+        elif args.step == "executor-next":
+            # Advisory only: no startup/cache write, lock acquisition or Kimi call.
+            flow = Workflow(directory, args)
+            result = flow.run()
         else:
             with exclusive(directory, step=args.step):
                 if args.step not in {"setup", "doctor", "probe-read", "rules", "rule-stats", "cache",
-                                     "plan-status", "subagent-inbox"}:
+                                     "plan-status", "subagent-inbox", "seal-previous-day"}:
                     check_startup(directory)
                 flow = Workflow(directory, args)
                 result = flow.run()

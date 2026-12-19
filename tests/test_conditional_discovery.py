@@ -144,11 +144,12 @@ class ConditionalDiscovery(unittest.TestCase):
         self.assertEqual(({}, 1), (event["counts"], event["incomplete_on_source"]))
         self.assertIn("missing", self.state["cross_page"]["unread"])
 
-    def test_numeric_rule_cannot_be_overridden_by_reason_or_historical_delivery(self):
+    def test_numeric_rule_cannot_be_overridden_by_reason_or_preexisting_contact(self):
         self.start({"start_delivery_when": {"top_ready_count": 2}, "switch_after_no_new_top": 3},
                    ["prior", "fresh", "tail"])
         Ledger(self.root).record("earlier", {"jobId":"prior"}, "success",
                                  receipt={"evidence_kind":"delivery_notice"})
+        self.site.previously_contacted.add("prior")
         self.review("prior", FIRST)
         self.review("fresh", FIRST)
         for cmd in ("start-delivery", "evolve"):

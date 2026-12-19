@@ -251,15 +251,10 @@ def _reviewable_contact(row):
 
 
 def _confirmed_round_receipts(successes, round_id):
-    earlier_contacts, confirmed = set(), {}
+    confirmed = {}
     for row in successes:
-        if _observed_receipt(row)["status"] != "success":
-            continue
-        job_id = row["jobId"]
-        if row.get("round_id") != round_id:
-            earlier_contacts.add(job_id)
-        elif job_id not in earlier_contacts and is_confirmed_delivery(row):
-            confirmed.setdefault(job_id, row)
+        if row.get("round_id") == round_id and is_confirmed_delivery(_observed_receipt(row)):
+            confirmed.setdefault(row["jobId"], row)
     return confirmed
 
 
@@ -451,6 +446,34 @@ class Ledger:
         return {row["jobId"] for row in _current_outcomes(rows) if row["status"] in {"success", "unknown"}
                 or include_retryable_failed and row["status"] == "failed" or terminal_failure(row)}
 
+    @staticmethod
+    def _in_delivery_scope(row, state):
+        if row.get("legacy_source"):
+            return False
+        rid = state.get("round_id")
+        return row.get("round_id") == rid if rid else (
+            not row.get("round_id") and row.get("session_id") == state.get("session_id"))
+
+    def delivery_blocks(self, state, job_ids):
+        """Local operation replay/receipt safety, not a historical eligibility lookup."""
+        wanted = set(job_ids)
+        rows = self._job_rows(wanted, ("success", "failed", "skipped", "unknown"))
+        isolated = state.get("archived_receipt_hold") or {}
+        blocked = {isolated["job_id"]} if isolated.get("job_id") in wanted else set()
+        for row in _current_outcomes(list(rows)):
+            if row.get("legacy_source"):
+                continue
+            if row["status"] == "unknown":
+                # A real unresolved send is a transactional hold, even after a
+                # restart/new batch. Never replay it based on a UI label alone.
+                account = state.get("account_name")
+                if not account or not row.get("account_name") or row["account_name"] == account:
+                    blocked.add(row["jobId"])
+            elif self._in_delivery_scope(row, state) and (
+                    row["status"] == "success" or terminal_failure(row)):
+                blocked.add(row["jobId"])
+        return blocked
+
     def rejected_reviews(self, job_ids, session_id):
         """Yield archived rejection snapshots in commit order for the requested IDs."""
         return (row for row in self._job_rows(job_ids, ("rejected",)) if row.get("session_id") == session_id)
@@ -458,13 +481,14 @@ class Ledger:
     def seen(self, job_id, include_retryable_failed=False):
         return bool(self.seen_job_ids((job_id,), include_retryable_failed))
 
-    def precontact_skips(self, job_ids):
+    def precontact_skips(self, job_ids, state=None):
         """An existing conversation clears the shortlist only when no actual send remains unresolved."""
-        skips = {r["jobId"] for r in self._job_rows(job_ids, ("skipped",)) if preexisting_contact(r)}
+        skips = {r["jobId"] for r in self._job_rows(job_ids, ("skipped",)) if preexisting_contact(r) and (state is None or self._in_delivery_scope(r, state))}
         if not skips:
             return set()
         other = _current_outcomes(list(self._job_rows(skips, ("unknown", "success", "failed"))))
-        return skips - {r["jobId"] for r in other if r["status"] == "unknown" or is_confirmed_delivery(r)}
+        return skips - {r["jobId"] for r in other if r["status"] == "unknown" or (
+            is_confirmed_delivery(r) and (state is None or self._in_delivery_scope(r, state)))}
 
     def reset_failed(self, include_terminal=False):
         """Archive selected failed attempts before removing them from the active ledger."""
@@ -618,10 +642,30 @@ class Ledger:
         rows = self._read(query + (" AND day=?" if day else ""), (day,) if day else ())
         return len({key for key, raw in rows if not raw or _observed_receipt(json.loads(raw))["status"] == "success"})
 
+    def _round_success_rows(self, round_id):
+        """Discard other rounds before copying full JD receipts out of SQLite.
+
+        Round identity is stored in the JSON, not the session: a resumed round
+        can span different browser/CLI sessions. Keep the Python receipt
+        predicate unchanged and use the old query on SQLite variants without
+        the JSON extension (no migration, index, or database writes).
+        """
+        base = "SELECT payload FROM records WHERE outcome='success'"
+        try:
+            # Include malformed rows in the old validation path so a damaged
+            # ledger is never silently treated as fewer confirmed deliveries.
+            return self._read(base + """ AND CASE WHEN json_valid(payload)
+                THEN json_extract(payload,'$.round_id')=? ELSE 1 END ORDER BY rowid""", (round_id,))
+        except sqlite3.OperationalError as exc:
+            if "no such function:" not in str(exc).lower() or not any(
+                    name in str(exc).lower() for name in ("json_valid","json_extract")):
+                raise
+            return self._read(base + " ORDER BY rowid")
+
     def confirmed_round_receipts(self, round_id):
         if not round_id:
             return {}
-        saved = self._read("SELECT payload FROM records WHERE outcome='success' ORDER BY rowid")
+        saved = self._round_success_rows(round_id)
         return _confirmed_round_receipts((json.loads(row[0]) for row in saved), round_id)
 
     def confirmed_round_success(self, round_id):
@@ -635,11 +679,14 @@ class Ledger:
                 if row.get("session_id") == session_id and not row.get("round_id") else row
                 for row in rows), session_id)
 
-    def confirmed_job_ids(self):
+    def confirmed_job_ids(self, state=None):
         """Jobs with a positive site receipt or a documented manual confirmation, across runs."""
+        if (state or {}).get("round_id"):
+            return set(self.confirmed_round_receipts(state["round_id"]))
         saved = self._read("SELECT payload FROM records WHERE outcome='success'")
         receipts = (json.loads(body) for (body,) in saved)
-        return {row["jobId"] for row in receipts if is_confirmed_delivery(row)}
+        return {row["jobId"] for row in receipts if is_confirmed_delivery(row)
+                and (state is None or self._in_delivery_scope(row, state))}
 
     def reviewable_contacts(self, job_id):
         raw = self._read("SELECT payload FROM records WHERE job_id=? ORDER BY rowid", (job_id,))
@@ -671,18 +718,24 @@ class Ledger:
                 if (row.get("legacy_source") or row.get("round_id") != round_id
                         or row.get("decision") != "APPROVE" or _review_target(row)):
                     continue
+                # A repeat already contacted earlier or a verified pre-click
+                # skip is not a new send and must not clear the receipt streak.
+                if (row["status"] in {"skipped","failed"} and
+                        (row.get("contact_attempted") is False or preexisting_contact(row)
+                         or row.get("outcome_code") in {"contact_state_unverified","selector_broken"})):
+                    continue
                 key = (row["operation_id"], row["jobId"], row["session_id"])
                 if row["status"] != "unknown" or (review and _review_target(json.loads(review)) == key):
                     return streak or 0
                 streak = (streak or 0) + 1
         return streak
 
-    def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None):
+    def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None, on_date=None):
         """Select the original unresolved operations and match reviews by operation, job and session."""
         where = ["""(attempt.outcome='unknown' OR
                     (attempt.outcome='success' AND instr(attempt.payload, '"contact_transition"') > 0))"""]
         params = []
-        for column, value in (("job_id", job_id), ("session_id", session_id)):
+        for column, value in (("job_id", job_id), ("session_id", session_id), ("day", on_date)):
             if value is not None:
                 where.append("attempt." + column + "=?")
                 params.append(value)

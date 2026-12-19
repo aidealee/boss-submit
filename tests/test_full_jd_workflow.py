@@ -84,7 +84,8 @@ class FullJDWorkflow(unittest.TestCase):
                 "salary_decrypted": self.salaries.get(key, "25-35K"), "ready": True, "has_more": False,
                 "jd_section_found": True, "jd_clipped": False,
                 "identity_basis": "direct_id", "source_url": self.url, "source_tab_id": 11,
-                "account_name": "示例用户", "jd_text": body}
+                "account_name": "示例用户", "jd_text": body,
+                "contact_state": "contacted" if key in getattr(self,"contacted", ()) else "open"}
 
     def build(self, keys, unidentified=(), *, exhausted=True, virtualized=False):
         self.pages[self.url] = ([card(key) for key in keys], list(unidentified), exhausted, virtualized)
@@ -136,10 +137,11 @@ class FullJDWorkflow(unittest.TestCase):
 
     def test_batch_barrier_sort_and_resume_across_recommendation_and_search(self):
         Ledger(self.root).record("earlier-run", card("old"), "success", "APPROVE", reason="历史记录")
+        self.contacted = {"old"}
         queue = self.build(["late", "first", "old", "late", "tie", "reject"])
         self.assertEqual(5, queue["total"])
         for key, priority, expected in (("late", 3, "approved"), ("first", 1, "approved"),
-                                        ("old", 1, "duplicate"), ("tie", 1, "approved"),
+                                        ("old", 1, "previously_contacted"), ("tie", 1, "approved"),
                                         ("reject", 1, "rejected")):
             with self.subTest(key=key):
                 self.assertEqual(expected, self.review(key, priority, reject=key == "reject"))
@@ -233,13 +235,13 @@ class FullJDWorkflow(unittest.TestCase):
         self.assertEqual(0, Ledger(self.root).stats()["cumulative"]["rejected"])
         self.driver.deliver.assert_not_called()
 
-    def test_new_ledger_entry_and_changed_salary_invalidate_staged_contacts(self):
+    def test_record_in_same_session_and_changed_salary_invalidate_staged_contacts(self):
         self.build(["already-contacted", "pay-changed"])
         for key in ("already-contacted", "pay-changed"):
             self.assertEqual("approved", self.review(key))
         self.step("read")
-        Ledger(self.root).record("concurrent-run", card("already-contacted"), "success", "APPROVE",
-                                 reason="另一轮已取得确认回执")
+        Ledger(self.root).record(self.state["session_id"], card("already-contacted"), "success", "APPROVE",
+                                 reason="本轮已取得确认回执")
         self.assertEqual("duplicate", self.step("decide")["status"])
         self.salaries["pay-changed"] = "9-12K"
         self.assertEqual("incomplete", self.step("read")["status"])

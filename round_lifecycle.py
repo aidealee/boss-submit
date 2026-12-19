@@ -1,13 +1,13 @@
 """Explicit task boundaries. Old evidence remains available to the shared ledger."""
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import re
 from uuid import uuid4
 
 from browser import Browser, BrowserError
 from policy import search_city_code
-from storage import CHINA, RunLocked, exclusive, now, read_json, recheckable_profile_stop, write_json
+from storage import CHINA, RunLocked, check_stop_requested, exclusive, now, read_json, recheckable_profile_stop, write_json
 
 PLATFORM = {"daily_limit", "risk_control", "auth_fail", "comm_limit", "account_mismatch"}
 
@@ -152,7 +152,7 @@ def advance_approved(flow):
     remaining = flow.target_progress()["remaining"]
     job_blocks = []
     if plan:
-        confirmed = flow.ledger.confirmed_job_ids()
+        confirmed = flow.ledger.confirmed_job_ids(s)
         quota = tiers.quota_snapshot(flow)
         ready = []
         for key, candidate in plan["candidates"].items():
@@ -160,7 +160,7 @@ def advance_approved(flow):
                 candidate.update(status="confirmed", reason="")
                 continue
             status = candidate["status"]
-            if status in {"confirmed", "previously_contacted"}:
+            if status in {"confirmed", "previously_contacted", "contact_unverified"} or key in plan.get("refill_deferred", {}):
                 continue
             if status == "ready" and key not in plan["conflicts"]:
                 if not tiers.quota_allows(flow, candidate["tier"], quota):
@@ -240,8 +240,24 @@ def drain(flow):
 
 def end(flow):
     s = flow.s
+    archive_partial = getattr(flow.args,"archive_saturated_risk",False)
+    if archive_partial and flow.args.old_round_id != s.get("round_id"):
+        return {"code":"prior_round_mismatch","detail":"指定归档的轮次不是原轮。","next":None}
     if not s or s.get("ended_explicitly"):
-        return {"phase": s.get("phase"), "next": "init"}
+        if archive_partial and not s.get("partial_risk_close"):
+            return {"code":"awaiting_receipts","detail":"已结束的轮次不能补作部分归档。","next":None}
+        return {"phase":s.get("phase"),"next":"init",**_partial_summary(s.get("partial_risk_close"))}
+    partial = None
+    if archive_partial:
+        flow.load_config()
+        from source_lifecycle import verify_partial_source
+        partial = partial_risk_boundary(flow, sealing=True)
+        if not partial:
+            return {"code":"awaiting_receipts","detail":"原安全验证未满足独立归档的确证条件。","next":None}
+        try:
+            verify_partial_source(flow, partial, sealing=True)
+        except BrowserError as exc:
+            return {"code":exc.code,"detail":str(exc),"next":None}
     try:
         incidents = _end_wave(flow)
     except RunLocked:
@@ -251,19 +267,117 @@ def end(flow):
     # Archive the full old cursor before detaching its approvals, work orders and revisions.
     token = sha256(s["session_id"].encode()).hexdigest()
     archive = flow.root / "ended_rounds" / (token + ".json")
-    write_json(archive, s)
+    if partial and archive.exists():
+        if read_json(archive) != s:
+            return {"code":"awaiting_receipts","detail":"已保存的原轮存档与当前断点不符；不覆盖。","next":None}
+    else:
+        write_json(archive, s)
     s.update(phase="finished", ended_explicitly=True, ended_at=now().isoformat(),
              finish_note=flow.args.reason or "用户明确结束本轮", inflight=None,
              ending_incidents=incidents)
+    if partial:
+        s["partial_risk_close"] = partial
+        s["finish_note"] = "本轮未达标：旧发送结果不明并保留，未重发、不计成功。"
     cleanup = s.pop("revision_cleanup_incident", None)
     if cleanup:
         incidents.append(cleanup)
     s.pop("subagent_wave", None)
     s.pop("pending_revision", None)
     flow.save()
-    flow.log("end_round", archive=str(archive))
-    return {"phase": "finished", "next": "init", "archive": str(archive),
-            "report": flow.report(), **flow.target_progress()}
+    flow.log("end_round", archive=str(archive), **_partial_summary(partial))
+    return {"phase":"finished","next":"init","archive":str(archive),
+            "report":flow.report(),**flow.target_progress(),**_partial_summary(partial)}
+
+
+def _partial_summary(partial):
+    return {"previous_round": {k:partial[k] for k in
+            ("outcome","confirmed","target","unknown","protected_confirmed","protected_min")}} if partial else {}
+
+
+def _prior_day_archive(flow):
+    # Same canonical location as normal termination. An existing archive may
+    # belong to a Windows retry after the archive write but before the checkpoint.
+    return flow.root/"ended_rounds"/(sha256(flow.s["session_id"].encode()).hexdigest()+".json")
+
+
+def _previous_day_idle(flow):
+    from parallel_coordinator import _rotation_audit_tabs
+    from source_lifecycle import _preparations
+    s = flow.s
+    if (read_json(flow.root/"batch_delivery_stop.json") is not None or
+            any(e.get("code") for e in _stops(s,None)[2:]) or
+            any(s.get(k) for k in ("inflight","subagent_wave","pending_revision","pending_page",
+                 "reopening_sources","saved_detail_visits","opening_source_tab","chat_receipt_visit",
+                 "revision_cleanup_incident","receipt_rollover")) or
+            s.get("parallel",{}).get("pending_reviews") or _rotation_audit_tabs(s,flow=flow) != set() or
+            any(_preparations(s)[0] + _preparations(s)[1])):
+        raise BrowserError("prior_round_not_settled","昨天仍有工单、发送或站方暂停记录；保留原状，不开启新批。")
+    if not s.get("account_name") or not s.get("session_id") or not s.get("round_id"):
+        raise BrowserError("prior_round_not_settled","上个批次的归属未核实，未更改原记录。")
+
+
+def _dated_seal_safe(flow):
+    _previous_day_idle(flow)
+    s = flow.s
+    if s.get("stop_reason") != "consecutive_unknown" or s.get("target_met"):
+        raise BrowserError("prior_round_not_settled","昨天的记录不符合这一收尾路径，未更改原批次。")
+
+
+def verify_previous_day_seal(flow):
+    from execution_roles import MODE, owner
+    s, marker = flow.s, flow.s.get("previous_day_seal") or {}
+    _dated_seal_safe(flow)
+    try:
+        prior_date = date.fromisoformat(s["date"])
+        archive = _prior_day_archive(flow)
+        raw = archive.read_bytes()
+        snapshot = read_json(archive)
+    except (KeyError,ValueError,TypeError,OSError) as exc:
+        raise BrowserError("prior_seal_unverified","昨天的原始封存未核实，未开新批。") from exc
+    changed = {"phase","ended_explicitly","ended_at","finish_note","updated_at","previous_day_seal"}
+    if (owner(s) != MODE or (s.get("phase"),s.get("ended_explicitly")) != ("finished",True)
+            or prior_date >= now().date()
+            or marker.get("round_id") != s["round_id"] or marker.get("session_id") != s["session_id"]
+            or marker.get("date") != s["date"] or marker.get("archive_sha256") != sha256(raw).hexdigest()
+            or not isinstance(snapshot,dict) or snapshot.get("phase") != "halted"
+            or {k:v for k,v in snapshot.items() if k not in changed} != {k:v for k,v in s.items() if k not in changed}):
+        raise BrowserError("prior_seal_unverified","昨天的原始封存未核实，未开新批。")
+    return marker
+
+
+def seal_previous_day(flow):
+    """Under the normal exclusive lock, stop an idle old strong-role round without sending."""
+    from execution_roles import MODE, owner, _date
+    s = flow.s
+    if s.get("previous_day_seal"):
+        verify_previous_day_seal(flow)
+        return {"phase":"finished","already_sealed":True,"next":None}
+    try:
+        old_date = date.fromisoformat(s["date"])
+    except (KeyError,ValueError,TypeError) as exc:
+        raise BrowserError("prior_date_unverified","昨天的批次日期未核实，未封存。") from exc
+    if (owner(s) != MODE or old_date >= now().date() or s.get("phase") != "halted"
+            or s.get("ended_explicitly") or _date(s["execution_grant"]["expires_at"]) > now()):
+        raise BrowserError("prior_date_unverified","仅封存已跨日并停止的旧批次；本日按原流程处理。")
+    _dated_seal_safe(flow)
+    reason = flow.args.reason.strip()
+    if not reason or len(reason)>256:
+        raise ValueError("请记录已有明确收尾指令的简短依据。")
+    archive = _prior_day_archive(flow)
+    prior = read_json(archive)
+    if prior is not None and prior != s:
+        raise BrowserError("prior_seal_unverified","已存在不同的昨天归档，不覆盖。")
+    if prior is None:
+        write_json(archive,s)
+    _dated_seal_safe(flow)
+    if read_json(archive) != s:
+        raise BrowserError("prior_seal_unverified","未确认归档写入，旧批次保持暂停。")
+    seal = {"round_id":s["round_id"], "session_id":s["session_id"], "date":s["date"],
+            "archive_sha256":sha256(archive.read_bytes()).hexdigest()}
+    s.update(phase="finished",ended_explicitly=True,ended_at=now().isoformat(),
+             finish_note=reason,previous_day_seal=seal)
+    flow.cp.save(refresh_views=False)
+    return {"phase":"finished","sealed_old_round":s["round_id"],"next":None}
 
 
 def _stops(state, marker):
@@ -272,6 +386,282 @@ def _stops(state, marker):
                            "detail": state.get("stop_detail"), "tab_id": state.get("tab_id")},
             state.get("serial_safety_incident") or {},
             *state.get("ending_incidents", []), *_incidents(state.get("parallel", {}))]
+
+
+def _receipt_index(flow, operation):
+    return flow.root/"archived_receipts"/(sha256(operation.encode()).hexdigest()+".json")
+
+
+def _valid_receipt_boundary(flow):
+    """Only the specific protected, capacity-consuming original operation may cross a round."""
+    import tiers
+    from parallel_coordinator import _rotation_audit_tabs
+    s, a = flow.s, flow.args
+    rule = s.get("cross_page", {}).get("static_quota") or {}
+    requested = flow.requested_plan.get("cross_page_priority", {})
+    hand = s.get("parallel", {}).get("slot_chat_handoff") or {}
+    sealed = s.get("receipt_rollover") or (read_json(_receipt_index(flow,hand["operation_id"])) if hand.get("operation_id") else None)
+    from workflow import digest
+    if (not getattr(a,"new_round",False) or s.get("date") != now().date().isoformat()
+            or digest(flow.profile) != s.get("profile_hash")
+            or s.get("archived_receipt_hold") or s.get("target_met")
+            or not s.get("round_plan", {}).get("subagent_count") or s["round_plan"]["parallel_pages"] < 2
+            or not requested.get("recommendation_only")
+            or not s.get("cross_page", {}).get("recommendation_only")
+            or not rule or rule.get("carry_from_round") or rule != requested.get("static_quota")
+            or s["cross_page"]["tiers"] != requested.get("tiers")
+            or a.additional != rule["target"] or s.get("round_target") != rule["target"]
+            or any(flow.requested_plan.get(k) != s["round_plan"].get(k) for k in ("parallel_pages","subagent_count"))
+            or s.get("phase") not in ("parallel_discovery","parallel_wait","tier_hold","finished")
+            or s.get("phase") == "finished" and not s.get("ended_explicitly")
+            or any(s.get(k) for k in ("inflight","subagent_wave","pending_revision","pending_page","reopening_sources",
+                                      "opening_source_tab","saved_detail_visits","drain_approved","chat_receipt_visit"))
+            or s.get("parallel", {}).get("pending_reviews") or _rotation_audit_tabs(s, flow=flow) != set()
+            or s["cross_page"].get("retry") or s["cross_page"].get("early_delivery")
+            or not s.get("account_name") or not s.get("round_id")
+            or any(item.get("code") or item.get("detail") for item in _stops(s, read_json(flow.root/"batch_delivery_stop.json")))):
+        return None
+    if s["phase"] == "finished":
+        snapshot = read_json(flow.root/"ended_rounds"/(sha256(s["session_id"].encode()).hexdigest()+".json"))
+        if not snapshot or any(snapshot.get(k) != s.get(k) for k in ("round_id","session_id","account_name","profile_hash")):
+            return None
+    pending = flow.ledger.unresolved_round_attempts(s["round_id"])
+    if sealed:
+        # A late resolution cannot undo a previously genuine, sealed boundary.
+        row = flow.ledger.get_operation(sealed["operation_id"]) or {}
+        if pending and (len(pending) != 1 or pending[0].get("operation_id") != sealed["operation_id"]):
+            return None
+    elif len(pending) == 1:
+        row, = pending
+    else:
+        return None
+    quota = tiers.static_quota_snapshot(flow, rule)
+    if (row.get("status") != "unknown" or row.get("decision") != "APPROVE"
+            or row.get("round_id") != s["round_id"] or row.get("session_id") != s.get("session_id")
+            or row.get("account_name") != s["account_name"] or not row.get("jobId")
+            or row.get("tier") not in requested["tiers"] or row.get("outcome_code") != "wrong_landing"
+            or row.get("detail") != "当前专用标签页已离开职位列表：/web/geek/chat"
+            or hand.get("marked") is not True or hand.get("operation_id") != row.get("operation_id")
+            or hand.get("tab_id") != row.get("source_tab_id") or hand.get("session") != s.get("bridge_session")
+            or hand.get("round_id") != s["round_id"] or not hand.get("work") or not hand.get("url")
+            or quota["evidence_unverified"] or quota["occupied"] > rule["target"]
+            or quota["protected_confirmed"] < rule["protected_min"]
+            or quota["reserved_other"] > rule["target"] - rule["protected_min"]
+            or any(quota["reserved_tiers"][k] > v for k,v in rule["tier_caps"].items())
+            or (not sealed and (quota["confirmed"] != rule["target"] - 1
+                               or quota["occupied"] != rule["target"] or quota["pending"] != 1))):
+        return None
+    held = dict(job_id=row["jobId"], operation_id=row["operation_id"], round_id=s["round_id"],
+                session_id=s["session_id"], account=s["account_name"], date=row["date"],
+                tab_id=hand["tab_id"], bridge_session=hand["session"], url=hand["url"], target=rule["target"],
+                confirmed_at_seal=(sealed or {}).get("confirmed_at_seal", quota["confirmed"]))
+    if sealed and any(sealed.get(k) != v for k,v in held.items()):
+        return None
+    return sealed or held
+
+
+def partial_risk_boundary(flow, *, sealing=False):
+    """A verified local shortfall is not either completion or retry of the interrupted contact."""
+    import execution_roles
+    import tiers
+    from ledger import is_confirmed_delivery
+    from parallel_coordinator import _rotation_audit_tabs
+    from source_lifecycle import _preparations
+    from workflow import digest
+
+    s, a = flow.s, flow.args
+    next_plan = (s.get("round_plan") or {}) if sealing else flow.requested_plan
+    requested = next_plan.get("cross_page_priority") or {}
+    current = s.get("cross_page") or {}
+    rule = current.get("static_quota") or {}
+    saved = s.get("partial_risk_close")
+    today = now().date().isoformat()
+    intent = (getattr(a,"archive_saturated_risk",False) and a.old_round_id == s.get("round_id") and not saved
+              if sealing else getattr(a,"new_round",False) and saved is not None)
+    if (not intent or not execution_roles.operational(s)
+            or execution_roles.rehearsal(s) or next_plan.get("execution_owner") != execution_roles.OPERATIONAL
+            or s.get("date") != today or not s.get("account_name") or not s.get("work_id")
+            or not s.get("bridge_session") or s.get("browser_kind") != "chrome"
+            or digest(flow.profile) != s.get("profile_hash")
+            or s.get("phase") not in {"parallel_discovery", "parallel_wait", "tier_hold", "finished"}
+            or s.get("phase") == "finished" and not s.get("ended_explicitly")
+            or not s.get("round_id") or not s.get("session_id") or s.get("target_met")
+            or any(s.get(k) for k in ("inflight","subagent_wave","pending_revision","pending_page","drain_approved",
+                    "archived_receipt_hold","prior_partial_risk_close","receipt_rollover","revision_cleanup_incident"))
+            or s.get("stop_manual") or s.get("consecutive_unknown") or s.get("unknown_streak")
+            or (flow.root/"batch_delivery_stop.json").exists()
+            or any(x.get("code") or x.get("detail") for x in _stops(s, None))
+            or s.get("parallel", {}).get("safety_source") is not None
+            or s.get("parallel", {}).get("slot_chat_handoff") or s.get("parallel", {}).get("pending_reviews")
+            or _rotation_audit_tabs(s, flow=flow) != set()
+            or any(any(rows) for rows in _preparations(s))
+            or not current.get("recommendation_only") or not requested.get("recommendation_only")
+            or current.get("retry") or current.get("early_delivery")
+            or not rule or rule.get("carry_from_round") or rule != requested.get("static_quota")
+            or (not sealing and a.additional != rule["target"]) or s.get("round_target") != rule["target"]
+            or current.get("tiers") != requested.get("tiers")
+            or any(s["round_plan"].get(k) != next_plan.get(k)
+                   for k in ("parallel_pages","subagent_count","page_filters"))):
+        return None
+
+    if s["phase"] == "finished":
+        archived = read_json(_prior_day_archive(flow)) or {}
+        if (any(archived.get(k) != s.get(k) for k in
+                ("round_id","session_id","account_name","date","profile_hash","round_target"))
+                or archived.get("target_met")):
+            return None
+    pending = flow.ledger.unresolved_round_attempts(s["round_id"])
+    if len(pending) != 1:
+        return None
+    row, = pending
+    tid = row.get("source_tab_id")
+    attempt = row.get("attempted_at")
+    sent = flow.ledger.confirmed_round_receipts(s["round_id"])
+    if (row.get("status") != "unknown" or row.get("decision") != "APPROVE"
+            or row.get("outcome_code") != "risk_control" or row.get("account_name") != s["account_name"]
+            or row.get("session_id") != s["session_id"] or row.get("date") != today
+            or not row.get("operation_id") or not row.get("jobId") or type(tid) is not int or tid <= 0
+            or row["jobId"] in sent or row.get("tier") not in rule["protected_tiers"]
+            or not isinstance(attempt, str) or not attempt.startswith(today+"T")
+            or row.get("source_url") is None
+            or any(r.get("account_name") != s["account_name"] or r.get("date") != today
+                   or r.get("session_id") != s["session_id"] for r in sent.values())):
+        return None
+    try:
+        instant = datetime.fromisoformat(attempt)
+        if instant.utcoffset() is None or instant.date().isoformat() != today or instant >= now():
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    # Fresh list verification is also mandatory. An expired marker or a report
+    # of solving a challenge is not proof: require two later native send receipts
+    # on this account, not manual/chat review or button-only transitions.
+    recovered = []
+    for r in sent.values():
+        receipt = r.get("receipt") or {}
+        stamp = r.get("attempted_at") or r.get("timestamp")
+        if (r.get("manual_review") or r.get("receipt_review") or r.get("reviewed_operation")
+                or receipt.get("manual") or receipt.get("status") != "success"
+                or receipt.get("evidence_kind") != "delivery_notice"
+                or not is_confirmed_delivery(r) or not r.get("operation_id")
+                or type(r.get("source_tab_id")) is not int or r["source_tab_id"] == tid
+                or not isinstance(stamp, str)):
+            continue
+        try:
+            if instant < datetime.fromisoformat(stamp) <= now():
+                recovered.append(r["operation_id"])
+        except (ValueError, TypeError):
+            pass
+    quota = tiers.static_quota_snapshot(flow, rule)
+    if (len(set(recovered)) < 2 or quota["evidence_unverified"] or quota["pending"] != 1
+            or quota["confirmed"] != rule["target"]-1 or quota["occupied"] != rule["target"]
+            or quota["protected_confirmed"] != rule["protected_min"]-1
+            or quota["reserved_other"] > rule["target"]-rule["protected_min"]
+            or any(quota["reserved_tiers"][k] > maximum for k,maximum in rule["tier_caps"].items())):
+        return None
+    result = dict(outcome="partial_unmet", round_id=s["round_id"], session_id=s["session_id"],
+                  account=s["account_name"], date=today, job_id=row["jobId"], operation_id=row["operation_id"],
+                  original_tab_id=tid, confirmed=quota["confirmed"], target=rule["target"], unknown=1,
+                  protected_confirmed=quota["protected_confirmed"], protected_min=rule["protected_min"],
+                  verified_later_operations=sorted(set(recovered)))
+    return result if saved is None or saved == result else None
+
+
+def partial_day_budget(flow):
+    """Only the new independent rounds gain a hold, not an allowance/reset."""
+    anchor = flow.s.get("prior_partial_risk_close") or flow.s.get("partial_risk_close") or {}
+    today = now().date().isoformat()
+    if not anchor or anchor.get("date") != today:
+        return None
+    pending = flow.ledger.unresolved_attempts(on_date=today)
+    held = {r.get("operation_id") for r in pending
+            if not r.get("legacy_source") and r.get("operation_id")
+            and r.get("account_name") in {None, "", anchor["account"]}}
+    # Check this even if the old contact subsequently acquires a real receipt:
+    # the ordinary daily success count then replaces its possible activity.
+    if held and flow.ledger.today_success() + len(held) >= flow.plan["limits"]["fatal"]:
+        return {"code":"receipt_budget_reserved","next":None,
+                "detail":"当日已确认送达加可能已发达到保守上限；不会把待核计成成功或重发。"}
+    return None
+
+
+def archived_budget_hold(flow):
+    """Reserve the old physical attempt conservatively; never label this a platform alert."""
+    if (partial := partial_day_budget(flow)):
+        return partial
+    hold = flow.s.get("archived_receipt_hold") or {}
+    if (not hold or hold["date"] != now().date().isoformat()
+            or flow.ledger.today_success() + 1 < flow.plan["limits"]["fatal"]):
+        return None
+    row = next((r for r in flow.ledger.unresolved_attempts(job_id=hold["job_id"], session_id=hold["session_id"])
+                if r.get("operation_id") == hold["operation_id"] and r.get("round_id") == hold["round_id"]), None)
+    if row:
+        return {"code":"receipt_budget_reserved","next":"reconcile",
+                "detail":"旧轮这笔待核仍占最多一次当日沟通名额；未证实送达，不再发送。",
+                "pending":{"jobId":hold["job_id"],"operation_id":hold["operation_id"]}}
+
+
+def _independent_day_idle(flow):
+    from execution_roles import independent_previous_day
+    from workflow import RECHECKABLE_PAGE_STOPS
+
+    _previous_day_idle(flow)
+    s, a = flow.s, flow.args
+    local_stops = RECHECKABLE_PAGE_STOPS | {
+        "day_changed","selector_broken","consecutive_unknown","receipt_streak_resolved","target_reached"}
+    if (not independent_previous_day(s,flow.requested_plan,a)
+            or s.get("stop_reason") not in local_stops
+            or (s.get("stop_reason") == "target_reached") != bool(s.get("target_met"))):
+        raise BrowserError("prior_day_still_active","不能确认上个批次已停止；原记录保留。")
+    rule = flow.requested_plan.get("cross_page_priority",{}).get("static_quota") or {}
+    if (not rule or rule.get("carry_from_round") or a.additional != rule.get("target")):
+        raise BrowserError("new_day_plan_required","新一日用独立目标与配额，不继承旧轮进度。")
+    if flow.ledger.today_success() >= flow.plan["limits"]["fatal"]:
+        raise BrowserError("daily_limit","今天共享台账的已确认沟通已达本机保护上限，未开新批。")
+    if flow.ledger.unresolved_attempts(on_date=now().date().isoformat()):
+        raise BrowserError("current_day_receipt_hold","今天已另有未决沟通，不能把它们当作昨天的记录。")
+
+
+def _copy_inactive_checkpoint(flow):
+    """Preserve the original without certifying that the old task finished."""
+    s = flow.s
+    source = read_json(flow.cp.path)
+    if source != s:
+        raise BrowserError("prior_round_changed","上个批次的断点有变化，未开新批。")
+    archive = flow.root/"inactive_rounds"/(sha256(s["round_id"].encode()).hexdigest()+".json")
+    prior = read_json(archive)
+    if prior is not None and prior != source:
+        raise BrowserError("prior_round_changed","已存在不同的原快照，不覆盖。")
+    if prior is None:
+        write_json(archive,source)
+    if read_json(archive) != source or read_json(flow.cp.path) != source:
+        raise BrowserError("prior_round_changed","未确认保留原断点，未开新批。")
+
+
+def _start_independent_day(flow):
+    from source_lifecycle import verify_inactive_predecessor_pages
+
+    s, a = flow.s, flow.args
+    try:
+        _independent_day_idle(flow)
+        verify_inactive_predecessor_pages(flow)
+        # New account evidence is separate from the old cursor and old role.
+        check = Browser(session="boss-submit-day-check-"+uuid4().hex[:12],daemon_url=a.daemon_url)
+        check.expected_user = s["account_name"]
+        current = check.verify_current_account().get("user")
+        if not current or current != s["account_name"]:
+            raise BrowserError("account_mismatch","本日账号与已记录账号不一致，未开新批。")
+        check_stop_requested()
+        _independent_day_idle(flow)
+        _copy_inactive_checkpoint(flow)
+        check_stop_requested()
+        return flow.init(fresh_page=True,verified_user=current,independent_day=True)
+    except BrowserError as exc:
+        if flow.s is not s:
+            return flow.halt(exc.code,str(exc),handoff_driver=flow.driver)
+        # Never route an unrelated new-day start back into an old pending job.
+        return {"code":exc.code,"detail":str(exc),"next":None}
 
 
 def start(flow):
@@ -286,13 +676,88 @@ def start(flow):
             a.additional = profile.get("daily_target")
         if not a.additional or a.additional < 1:
             raise ValueError("请传 --additional N 指定新轮新增确认送达目标。")
-    if s and s.get("phase") != "finished":
+    from execution_roles import independent_previous_day
+    if independent_previous_day(s,flow.requested_plan,a):
+        return _start_independent_day(flow)
+    import tiers
+    from source_lifecycle import check_completed_round, claims_completed_round
+    next_fixed = getattr(flow, "requested_plan", {}).get("cross_page_priority", {}).get("static_quota") or {}
+    fixed = bool(next_fixed)
+    previous_partial = s.get("prior_partial_risk_close") or s.get("partial_risk_close") or {}
+    if (previous_partial.get("date") == now().date().isoformat()
+            and (not fixed or next_fixed.get("carry_from_round"))):
+        return {"code":"awaiting_receipts","detail":"当日还有旧轮可能活动，须保持独立固定配额，不能补投原轮。","next":None}
+    dated_seal = bool(s.get("previous_day_seal"))
+    if dated_seal:
+        try:
+            if (not fixed or not getattr(a,"new_round",False) or
+                    flow.requested_plan["cross_page_priority"]["static_quota"].get("carry_from_round")):
+                raise BrowserError("prior_seal_unverified","昨天已封存，新批次须用新的明确计划和原强校验方式启动。")
+            verify_previous_day_seal(flow)
+        except BrowserError as exc:
+            return {"code":exc.code,"detail":str(exc),"next":None}
+    completed = fixed and claims_completed_round(s)
+    rollover = _valid_receipt_boundary(flow) if fixed and s and not dated_seal else None
+    partial = partial_risk_boundary(flow) if fixed and s and not dated_seal and not rollover else None
+    if s.get("partial_risk_close") and not partial:
+        return {"code":"awaiting_receipts","detail":"此前未达标收尾的原始状态变化；保留原轮，不重复收页。","next":None}
+    if partial:
+        old = s.get("execution_grant") or {}
+        new = flow.execution_grant or {}
+        if (not new.get("daemon_url") or new["daemon_url"] != old.get("daemon_url")
+                or not new.get("executor",{}).get("agent_id") or new.get("executor") != old.get("executor")
+                or new.get("authority_model") != old.get("authority_model")):
+            return {"code":"prior_scope_unverified","detail":"下一轮的原执行人或原浏览器连接不符；不收页、不开始新轮。","next":None}
+    if (fixed and not (rollover or partial or dated_seal) and s.get("date") == now().date().isoformat()
+            and getattr(a, "new_round", False)
+            and any(r.get("outcome_code") == "risk_control"
+                    for r in flow.ledger.unresolved_round_attempts(s.get("round_id")))):
+        marker = read_json(flow.root/"batch_delivery_stop.json") or {}
+        notice = next((x for x in _stops(s, marker) if x.get("code") in PLATFORM), None) or {}
+        return {"code":notice.get("code","awaiting_receipts"),
+                "detail":notice.get("detail") or "旧轮仍有未明确的安全验证期间发送，未满足独立新轮的确证条件。",
+                "next":None}
+    if s.get("receipt_rollover") and not rollover:
+        notice = next((n for n in _stops(s,read_json(flow.root/"batch_delivery_stop.json"))
+                       if n.get("code") in PLATFORM and not recheckable_profile_stop(n["code"],n.get("detail"))), None)
+        if notice:
+            tid = notice.get("incident_tab") or notice.get("tab_id")
+            return {"code":notice["code"],"detail":notice.get("detail") or "原平台状态仍未核复。",
+                    "next":"次日 init" if notice["code"]=="daily_limit" else "status",
+                    **({"incident_tab":tid} if type(tid) is int else {})}
+        return {"code":"awaiting_receipts","next":"reconcile","detail":"原封存条件或当前账号、日期、限制未核实；不续开。"}
+    if fixed and (s.get("archived_receipt_hold") or s.get("prior_partial_risk_close")
+                  or s.get("partial_risk_close")) and (hold := archived_budget_hold(flow)):
+        return hold
+    if rollover and not s.get("receipt_rollover"):
+        file = _receipt_index(flow,rollover["operation_id"])
+        indexed = read_json(file)
+        if indexed and indexed != rollover:
+            return {"code":"awaiting_receipts","detail":"旧回执索引冲突，不继续。","next":"reconcile"}
+        if not indexed:
+            write_json(file,rollover)
+        s["receipt_rollover"] = rollover
+        flow.cp.save(refresh_views=False)
+    if completed:
+        try:
+            check_completed_round(flow)
+        except BrowserError as exc:
+            next_step = {"awaiting_receipts":"reconcile", "worker_draining":"subagent-cancel",
+                         "daily_limit":"次日 init"}.get(exc.code, "status")
+            return {"code":exc.code, "detail":str(exc), "next":next_step,
+                    **({"incident_tab":exc.incident_tab} if getattr(exc, "incident_tab", None) else {}),
+                    **flow.target_progress()}
+    if s and (s.get("phase") != "finished" or completed and not s.get("ended_explicitly")):
+        # Keep the old reviewed and unread buffers in the archive even when
+        # this naturally completed predecessor was already marked finished.
         result = end(flow)
         if result.get("code"):
             return result
+    if fixed:
+        tiers.validate_static_opening(flow)
     # start may end and replace the old checkpoint inside a single CLI step.
     # Release its idle tabs while its ownership and receipt evidence are still available.
-    if s.get("phase") == "finished" and s.get("account_name") and s.get("source_tabs"):
+    if not fixed and s.get("phase") == "finished" and s.get("account_name") and s.get("source_tabs"):
         from source_lifecycle import cleanup
         try:
             cleanup(flow)
@@ -318,15 +783,36 @@ def start(flow):
             ids = [e.get("incident_tab") or e.get("tab_id") for e in relevant]
             observed = check.verify_current_account(incident_tab_ids=[i for i in ids if type(i) is int])
             observed_user = observed["user"]
+        if fixed and s:
+            from source_lifecycle import close_verified_predecessor
+            close_verified_predecessor(flow, current_verified_account=observed_user, original_marker=marker,
+                                       receipt_rollover=rollover, partial_close=partial)
+        if dated_seal:
+            # Only after the old task pages are independently absent, verify
+            # a fresh, same-account official witness before any new allocation.
+            check = Browser(session="boss-submit-start-check-"+uuid4().hex[:12], daemon_url=a.daemon_url)
+            check.expected_user = s["account_name"]
+            observed_user = check.verify_current_account()["user"]
+            if observed_user != s["account_name"]:
+                raise BrowserError("account_mismatch","本日账号与旧批次不一致，保留封存。")
+            verify_previous_day_seal(flow)
+        if completed:
+            check_completed_round(flow)
         if marker and (relevant or recheckable_profile_stop(marker.get("code"), marker.get("detail"))):
             if read_json(marker_path) == marker:
                 marker_path.unlink()
             else:
                 return {"code": "platform_state_changed", "detail": "平台记录在核验期间发生变化，请重新检查。", "next": "init"}
         result = flow.init(fresh_page=True, verified_user=observed_user)
+        result.update(_partial_summary(partial))
     except BrowserError as exc:
         if flow.s is s:
             flow.log("new_round_check", code=exc.code)
-            return {"code": exc.code, "detail": str(exc), "next": "处理当前页面后，以同一新轮画像、计划和目标重新执行 init"}
+            next_step = ("reconcile" if fixed and exc.code == "awaiting_receipts" else
+                         "处理当前页面后，以同一新轮画像、计划和目标重新执行 init")
+            result = {"code": exc.code, "detail": str(exc), "next": next_step}
+            if fixed and getattr(exc, "incident_tab", None):
+                result["incident_tab"] = exc.incident_tab
+            return result
         return flow.halt(exc.code, str(exc), handoff_driver=flow.driver)
     return result

@@ -101,10 +101,11 @@ class ImmediateDelivery(unittest.TestCase):
                 self.proposal("checked", category=category, evidence=evidence, verdict=verdict)
         self.assertEqual([], self.contacts())
 
-    def test_history_and_incomplete_identity_never_enter_early_send(self):
+    def test_platform_contact_state_and_incomplete_identity_never_enter_early_send(self):
         self.begin(["prior", "unread"])
         Ledger(self.root).record("prior-session", {"jobId": "prior"}, "success", "APPROVE",
                                  receipt={"evidence_kind": "delivery_notice"})
+        self.site.previously_contacted.add("prior")
         self.assess("prior", category=CATEGORY)
         self.site.errors["unread"] = "job_identity_unverified"
         self.assertEqual("incomplete", self.step("read")["status"])

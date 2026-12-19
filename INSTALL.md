@@ -1,8 +1,10 @@
 # Dot 安装与使用（Windows）
 
-适用于 boss-submit 2.4.7。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
+适用于 boss-submit 2.5.0。执行 AI 负责阅读岗位和调度。Python 维护本地台账，通过 Chrome 的 Kimi WebBridge 与 BOSS 直聘交互。以下命令从 Dot 在已连接电脑上使用的技能目录运行。使用系统 Python 3.9 或以上版本，可将 `py -3` 换成对应解释器。
 
 ## 安装
+
+升级前等当前写操作、工单和发送结束；保留原任务目录和配置。升级本身不恢复投递、不改回执，也不证明站方限制已解除。
 
 1. 将 Windows 11 电脑连接到 Dot，确认 Dot 能调用同一台电脑上的 Python 3.9 或以上版本。技能运行只需要标准库。
 2. 下载并解压完整仓库。在含 `SKILL.md` 和 `install.ps1` 的目录打开 PowerShell，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`。该执行策略仅适用于本次子进程。

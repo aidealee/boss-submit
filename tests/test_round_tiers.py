@@ -137,19 +137,20 @@ class RoundTiers(unittest.TestCase):
         tiers.resume(self.flow)
         self.assertEqual("unverified row", self.plan["blockers"][0]["reason"])
 
-    def test_weak_and_legacy_history_do_not_certify_a_duplicate(self):
+    def test_old_completed_history_does_not_select_or_exclude_jobs(self):
         for key, fields in [("weak", {"receipt": {"evidence_kind": "send_click"}}),
                             ("legacy", {"legacy_source": "serial", "receipt": {"evidence_kind": "delivery_notice"}}),
                             ("proven", {"receipt": {"evidence_kind": "delivery_notice"}})]:
-            job = self.stage(key, "先序", "duplicate")
+            job = self.stage(key, "先序")
             self.ledger.record("prior", job, "success", **fields)
         self.stage("unopened", "后序")
         self.end()
         self.search()
         self.end()
         self.assertEqual({"proven"}, self.ledger.confirmed_job_ids())
-        self.assertEqual("tier_hold", self.s["phase"])
-        self.assertEqual({"weak", "legacy"}, {row["jobId"] for row in self.plan["blockers"]})
+        self.assertEqual("queue", self.s["phase"])
+        self.assertIn(self.s["queue"][0]["jobId"], {"legacy","proven","weak"})
+        self.assertTrue(all(self.plan["candidates"][k]["status"] == "ready" for k in ("weak","legacy","proven")))
 
     def test_tier_order_and_decision_require_explicit_labels(self):
         for order, keys in [([], []), (["same", "same"], []), (["valid"], ["  "]), ("invalid", [])]:
@@ -181,6 +182,7 @@ class RoundTiers(unittest.TestCase):
         self.assertFalse(self.plan["unread"])
 
     def test_contact_reported_before_send_skips_to_next_candidate_without_using_a_slot(self):
+        self.s["round_id"] = "active"
         job = self.stage("previous", "先序")
         self.stage("other", "后序")
         self.end()
@@ -198,6 +200,7 @@ class RoundTiers(unittest.TestCase):
         self.assertEqual("other", self.s["queue"][0]["jobId"])
 
     def test_old_checkpoint_separates_preclick_skips_from_original_pending_sends(self):
+        self.s["round_id"] = "active"
         for key in ("existing", "uncertain"):
             job = self.stage(key, "先序")
             self.ledger.record("s", job, "skipped", detail="该岗位已沟通过", round_id="active",

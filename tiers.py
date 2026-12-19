@@ -25,7 +25,7 @@ def from_scope(scope):
     plan = new(scope["tiers"], scope["keywords"], include_recommendation=scope.get("include_recommendation", True),
                adaptive=scope.get("source_strategy", "adaptive" if adaptive_default else "fixed") == "adaptive")
     for field in ("recommendation_pages", "recommendation_only", "recommendation_replacement_limit",
-                  "immediate_tiers", "confirmed_share"):
+                  "immediate_tiers", "confirmed_share", "static_quota"):
         if field in scope:
             plan[field] = scope[field]
     policy = {key: scope[key] for key in ("switch_after_no_new_top", "switch_count_basis",
@@ -190,14 +190,105 @@ def _ready_counts(state):
     plan = state["cross_page"]
     counts = dict.fromkeys(plan["tiers"], 0)
     for key, candidate in plan["candidates"].items():
-        if candidate["status"] == "ready" and key not in plan["conflicts"]:
+        if (candidate["status"] == "ready" and key not in plan["conflicts"]
+                and key not in plan.get("refill_deferred", {})):
             counts[candidate["tier"]] += 1
     return counts
+
+
+def validate_static_opening(flow):
+    """Only a finished immediate predecessor can supply genuine receipts to a logical continuation."""
+    requested = flow.requested_plan.get("cross_page_priority", {})
+    rule = requested.get("static_quota")
+    if not rule:
+        return {}
+    prior = rule.get("carry_from_round")
+    extra = flow.args.additional
+    if not prior:
+        if extra != rule["target"]:
+            raise ValueError("新逻辑轮的新增数与固定配额基数不符。")
+        return {}
+    state = flow.s
+    if (state.get("round_id") != prior or state.get("round_target") != rule["target"]
+            or state.get("phase") != "finished" or not state.get("ended_explicitly")
+            or not state.get("account_name") or state.get("inflight") or state.get("subagent_wave")
+            or state.get("static_quota_carried")):
+        raise ValueError("续轮只能结转同账号、无活动操作、已明确归档的直接原轮。")
+    if flow.ledger.unresolved_round_attempts(prior):
+        raise ValueError("原轮仍有未决发送，先按原操作号核账；不建新轮或重复发送。")
+    receipt_rows = flow.ledger.confirmed_round_receipts(prior)
+    normalized_account = display_name_key(state["account_name"])
+    carry = {}
+    for key, row in receipt_rows.items():
+        tier = row.get("tier")
+        operation = row.get("operation_id")
+        if (not operation or tier not in requested["tiers"] or not normalized_account
+                or display_name_key(row.get("account_name")) != normalized_account):
+            raise ValueError("原轮确证记录缺少同账号、原操作或有效档位证据。")
+        carry[key] = dict(tier=tier, operation_id=operation)
+    if len(carry) != rule["target"] - extra:
+        raise ValueError("固定配额续轮余量与确证旧回执不一致。")
+    low = sum(row["tier"] not in rule["protected_tiers"] for row in carry.values())
+    if (low > rule["target"] - rule["protected_min"] or
+            any(sum(row["tier"] == tier for row in carry.values()) > maximum
+                for tier, maximum in rule["tier_caps"].items())):
+        raise ValueError("此前已确认的配额超限，不能以新轮补救或改记。")
+    return carry
+
+
+def static_quota_snapshot(flow, rule, *, exclude_inflight=False):
+    """Project distinct committed and reserved contacts. A receipt-less high is not confirmation."""
+    s = flow.s
+    scope = s["cross_page"]
+    tiers = scope["tiers"]
+    carried = s.get("static_quota_carried", {})
+    prior = rule.get("carry_from_round")
+    issues = False
+    if prior:
+        live = flow.ledger.confirmed_round_receipts(prior)
+        actual = {key: dict(tier=row.get("tier"), operation_id=row.get("operation_id"))
+                  for key, row in live.items()}
+        account = display_name_key(s.get("account_name"))
+        issues = (actual != carried or bool(flow.ledger.unresolved_round_attempts(prior))
+                  or not account or any(display_name_key(row.get("account_name")) != account for row in live.values()))
+    elif carried:
+        issues = True
+    confirmed = {key: val["tier"] for key, val in carried.items()}
+    rows = flow.ledger.confirmed_round_receipts(s["round_id"])
+    issues = issues or any(key in confirmed or row.get("tier") not in tiers for key, row in rows.items())
+    confirmed.update({key: row.get("tier") for key, row in rows.items()})
+    pending = {}
+
+    def reserve(key, tier):
+        if key not in confirmed:
+            pending[key] = tier if (key not in pending or pending[key] == tier) and tier in tiers else None
+
+    for row in flow.ledger.unresolved_round_attempts(s["round_id"]):
+        reserve(row["jobId"], row.get("tier"))
+    intent = s.get("inflight") or {}
+    if intent and not exclude_inflight:
+        if intent.get("jobId"):
+            reserve(intent["jobId"], (s.get("decision") or {}).get("tier"))
+        else:
+            issues = True
+    occupied = list(confirmed.values()) + list(pending.values())
+    high = set(rule["protected_tiers"])
+    return {
+        "target": rule["target"], "protected_min": rule["protected_min"],
+        "protected_confirmed": sum(t in high for t in confirmed.values()),
+        "confirmed": len(confirmed), "carried_confirmed": len(carried), "pending": len(pending),
+        "occupied": len(occupied), "reserved_other": sum(t not in high for t in occupied),
+        "reserved_tiers": {t: sum(x in (t, None) for x in occupied) for t in rule["tier_caps"]},
+        "evidence_unverified": bool(issues),
+    }
 
 
 def quota_snapshot(flow):
     """Use the receipt's tier at send time, including manually reconciled attempts."""
     s = flow.s
+    fixed = s.get("cross_page", {}).get("static_quota")
+    if fixed:
+        return static_quota_snapshot(flow, fixed)
     rule = s.get("cross_page", {}).get("confirmed_share")
     if not rule:
         return None
@@ -211,7 +302,15 @@ def quota_snapshot(flow):
 
 
 def quota_allows(flow, tier, snapshot=None):
-    rule = flow.s.get("cross_page", {}).get("confirmed_share")
+    scope = flow.s.get("cross_page", {})
+    fixed = scope.get("static_quota")
+    if fixed:
+        counts = snapshot if snapshot is not None else static_quota_snapshot(flow, fixed)
+        cap = fixed["tier_caps"].get(tier)
+        return (tier in scope["tiers"] and not counts["evidence_unverified"] and counts["occupied"] < fixed["target"]
+                and (tier in fixed["protected_tiers"] or counts["reserved_other"] < fixed["target"] - fixed["protected_min"])
+                and (cap is None or counts["reserved_tiers"][tier] < cap))
+    rule = scope.get("confirmed_share")
     if not rule or tier in rule["tiers"]:
         return True
     counts = snapshot if snapshot is not None else quota_snapshot(flow)
@@ -231,12 +330,17 @@ def offer_stream(flow):
             or s.get("inflight") or plan.get("retry")):
         return False
     options = [c for key, c in plan["candidates"].items()
-               if c["status"] == "ready" and key not in plan["conflicts"]
+               if c["status"] == "ready" and key not in plan["conflicts"] and key not in plan.get("refill_deferred", {})
                and (c["tier"] in immediate or (c["decision"].get("immediate_match") or {}).get("category") in categories)]
     if not options or not flow.target_progress()["remaining"] or flow.round_wait():
         return False
     quota = quota_snapshot(flow)
-    blocked = flow.ledger.seen_job_ids(c["job"]["jobId"] for c in options)
+    if plan.get("static_quota"):
+        # Keep the valid JD review intact; it is simply not pending delivery
+        # while this quota is full. It may be reconsidered if a receipt fails.
+        plan["static_quota_deferred"] = sorted(c["job"]["jobId"] for c in options
+                                               if not quota_allows(flow, c["tier"], quota))
+    blocked = flow.ledger.delivery_blocks(s, (c["job"]["jobId"] for c in options))
     if s.get("subagent_wave"):
         from subagent_coordinator import occupied_jobs
         blocked.update(occupied_jobs(s, options))
@@ -310,7 +414,7 @@ def trigger(flow, kind, reason=None, *, check_only=False):
         # Excluding an intermediate tier from an early wave does not authorize
         # passing outstanding candidates in that tier to get to lower ones.
         for level, tier in enumerate(plan["tiers"]):
-            if tier not in allowed and any(c["tier"] == tier and c["status"] not in {"confirmed", "previously_contacted"}
+            if tier not in allowed and any(c["tier"] == tier and c["status"] not in {"confirmed", "previously_contacted", "contact_unverified"}
                                            for c in plan["candidates"].values()):
                 allowed = [t for t in allowed if t in plan["tiers"][:level]]
                 break
@@ -334,8 +438,8 @@ def trigger(flow, kind, reason=None, *, check_only=False):
         if not enough():
             return False
         jobs = plan["candidates"]
-        previously_contacted = flow.ledger.seen_job_ids(
-            key for key, job in jobs.items() if job["status"] == "ready" and key not in plan["conflicts"])
+        previously_contacted = flow.ledger.delivery_blocks(state, (
+            key for key, job in jobs.items() if job["status"] == "ready" and key not in plan["conflicts"]))
         for key in previously_contacted:
             ready[jobs[key]["tier"]] -= 1
         if not enough():
@@ -421,11 +525,19 @@ def stage(flow, job, jd, decision, status):
         return
     candidate = {**review_source(flow.s, job), "jd": deepcopy(jd), "decision": deepcopy(decision),
                  "status": "ready", "reason": "", "tier": decision["tier"], "priority": decision["priority"]}
-    if status == "duplicate":
-        if key in flow.ledger.precontact_skips((key,)):
+    if status == "previously_contacted":
+        candidate.update(status=status, reason="当前平台岗位详情显示已沟通，未尝试发送。")
+    elif status == "duplicate":
+        if key in flow.ledger.precontact_skips((key,), flow.s):
             candidate.update(status="previously_contacted", reason="发送前已有沟通。")
         else:
-            candidate.update(status="unconfirmed", reason="已有历史沟通或终止记录，需核对该岗位送达回执。")
+            candidate.update(status="unconfirmed", reason="本轮已处理或存在未决发送，保留原操作核账。")
+    # Only a fresh, explicit individual review can restore a deferred candidate.
+    if key in plan.get("refill_deferred", {}) and status == "approved":
+        from job_review import current
+        review = current(flow.s, key)
+        if review and not review.get("completed"):
+            del plan["refill_deferred"][key]
     plan["candidates"][key] = candidate
 
 def skip(flow, job, status, detail):
@@ -434,7 +546,7 @@ def skip(flow, job, status, detail):
     if state["jd_batch_stage"] in {"immediate", "delivery", "stream"}:
         candidate = plan["candidates"].get(key)
         if candidate and candidate["status"] not in {"confirmed", "previously_contacted", "unconfirmed"}:
-            if status == "duplicate" and key in flow.ledger.precontact_skips((key,)):
+            if status == "duplicate" and key in flow.ledger.precontact_skips((key,), state):
                 candidate.update(status="previously_contacted", reason="发送前已有沟通。")
             else:
                 candidate.update(status="incomplete" if status == "incomplete" else "unconfirmed", reason=str(detail))
@@ -454,8 +566,10 @@ def note_outcome(flow, row):
         return
     candidate = state["cross_page"]["candidates"][row["jobId"]]
     status = "confirmed" if is_confirmed_delivery(row) else "unconfirmed"
-    if preexisting_contact(row) and row["jobId"] in flow.ledger.precontact_skips((row["jobId"],)):
+    if preexisting_contact(row) and row["jobId"] in flow.ledger.precontact_skips((row["jobId"],), state):
         status = "previously_contacted"
+    elif (row.get("receipt") or {}).get("evidence_kind") == "contact_state_unverified":
+        status = "contact_unverified"
     candidate.update(status=status, reason=row.get("detail") or row["status"], operation_id=row["operation_id"])
 
 
@@ -463,10 +577,23 @@ def restore_precontact_skips(flow):
     """Older checkpoints counted pre-click skips among the receipt blockers."""
     state = flow.s
     plan = state.get("cross_page")
-    if not plan or plan.get("precontact_skips_checked") or state.get("inflight") or state.get("phase") == "finished":
+    if not plan or state.get("inflight") or state.get("phase") == "finished":
+        return
+    if not plan.get("platform_contact_state_migrated"):
+        # Do not carry an old cross-batch eligibility verdict through resume.
+        # Keep a valid review and reopen only these identifiable non-attempts.
+        old = {key for key, c in plan.get("candidates", {}).items()
+               if not c.get("operation_id") and c.get("jd") and c.get("decision")
+               and c.get("status") in {"unconfirmed", "previously_contacted"}
+               and (state.get("jd_reviews", {}).get(key) or {}).get("status") == "duplicate"}
+        for key in old - flow.ledger.delivery_blocks(state, old):
+            plan["candidates"][key].update(status="ready", reason="")
+            state["jd_reviews"][key]["status"] = "approved"
+        plan["platform_contact_state_migrated"] = True
+    if plan.get("precontact_skips_checked"):
         return
     keys = (key for key, c in plan.get("candidates", {}).items() if c["status"] == "unconfirmed")
-    skipped = flow.ledger.precontact_skips(keys)
+    skipped = flow.ledger.precontact_skips(keys, state)
     for key in skipped:
         plan["candidates"][key].update(status="previously_contacted", reason="发送前已有沟通。")
     if skipped:
@@ -610,12 +737,13 @@ def advance(flow):
     if state.get("drain_approved"):
         from round_lifecycle import advance_approved
         return advance_approved(flow)
-    confirmed = flow.ledger.confirmed_job_ids()
+    confirmed = flow.ledger.confirmed_job_ids(state)
     pending_by_tier = {tier: [] for tier in plan["tiers"]}
     for key, candidate in plan["candidates"].items():
         if key in confirmed:
             candidate.update(status="confirmed", reason="")
-        elif candidate["status"] not in {"confirmed", "previously_contacted"}:
+        elif (candidate["status"] not in {"confirmed", "previously_contacted", "contact_unverified"}
+              and key not in plan.get("refill_deferred", {})):
             pending_by_tier[candidate["tier"]].append(candidate)
     if not flow.target_progress()["remaining"]:
         state.update(phase="tier_done", jd_batch_stage="done", next_index=0)
@@ -650,7 +778,8 @@ def advance(flow):
         plan["current_tier"] = tier
         eligible = [c for c in pending if c["status"] == "ready" and c["job"]["jobId"] not in plan["conflicts"]]
         if eligible and not quota_allows(flow, tier, quota):
-            quota_holds.extend({"kind": "quota", "jobId": c["job"]["jobId"], "reason": "待本轮确认送达占比允许此档。"}
+            reason = "当前固定配额无可用额度。" if plan.get("static_quota") else "待本轮确认送达占比允许此档。"
+            quota_holds.extend({"kind": "quota", "jobId": c["job"]["jobId"], "reason": reason}
                                for c in eligible)
             continue
         rank = (lambda c: (c["priority"], c["job"]["jobId"])) if state.get("parallel") else (lambda c: c["priority"])
@@ -865,7 +994,7 @@ def summary(state):
     results = []
     for tier in plan["tiers"]:
         group = [c for c in plan["candidates"].values() if c["tier"] == tier]
-        results.append({"tier": tier, "eligible": sum(c["status"] != "previously_contacted" for c in group),
+        results.append({"tier": tier, "eligible": sum(c["status"] not in {"previously_contacted","contact_unverified"} for c in group),
                         "confirmed": sum(c["status"] == "confirmed" for c in group)})
     info = {"tiers": results, "current_tier": plan["current_tier"], "finished_pages": plan["finished_pages"],
             "planned_keywords": plan["keywords"], "blockers": plan["blockers"],
@@ -874,7 +1003,9 @@ def summary(state):
     if plan.get("recommendation_only") and not state.get("parallel"):
         from insights import recommendation_rotation
         info["recommendation_rotation"] = recommendation_rotation(state)
-    for key in ("immediate_tiers", "confirmed_share"):
+    if plan.get("refill_deferred"):
+        info["refill_deferred_job_ids"] = sorted(plan["refill_deferred"])
+    for key in ("immediate_tiers", "confirmed_share", "static_quota"):
         if key in plan:
             info[key] = plan[key]
     if adaptive(state) or plan.get("deferred_keywords"):

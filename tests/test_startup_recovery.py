@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from browser import Browser, BrowserError
+from browser import Browser, BrowserError, CHROME_EXTENSION
 from scripts.serial_loop import parser
 from storage import Checkpoint, now, read_json, write_json
 from workflow import Workflow
@@ -42,6 +42,24 @@ class DetachedChromeWitness(unittest.TestCase):
                         with self.assertRaises(HTTPError):
                             b._confirm_browser()
                         visible.assert_not_called()
+
+
+    def test_identity_never_borrows_an_unrelated_page_or_protected_build(self):
+        b=Browser(session="original-task")
+        unrelated=[{"tabId":12,"url":"https://example.test/","active":True}]
+        for version in ("2.0.40","2.0.43"):
+            with self.subTest(version=version), ExitStack() as stack:
+                b._check_extension({"extension_connected":True,"extension_id":CHROME_EXTENSION,
+                     "tab_id_arg":True,"capabilities":{"tab_lifecycle":1},"extension_version":version})
+                check=stack.enter_context(patch.object(b,"_native_witness",return_value=True))
+                invoke=stack.enter_context(patch.object(b,"_identity_command",return_value={"tabs":unrelated}))
+                b._confirm_browser()
+                self.assertEqual("windows_peer",b.identity_source)
+                check.assert_called_once()
+                if version=="2.0.43":
+                    invoke.assert_not_called()
+                else:
+                    invoke.assert_called_once_with("list_browser_tabs",{})
 
 
 class ListPage:

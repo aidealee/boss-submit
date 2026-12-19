@@ -96,7 +96,7 @@ $payload = @(
     '.gitignore', 'install.ps1', 'installer-baseline.json', 'requirements.txt', 'user_profile.example.json',
     'plan.json', 'rules.json', 'rule_defaults.json', 'page-ops.js', 'browser.py', 'ledger.py',
     'job_review.py', 'legacy_history.py', 'reporting.py', 'storage.py', 'policy.py', 'workflow.py', 'full_jd.py', 'tiers.py', 'round_plan.py', 'round_revision.py', 'round_lifecycle.py',
-    'parallel_lanes.py', 'parallel_coordinator.py', 'subagent_worker.py', 'subagent_coordinator.py', 'insights.py', 'source_lifecycle.py',
+    'execution_roles.py', 'parallel_lanes.py', 'parallel_coordinator.py', 'audit_duplicates.py', 'subagent_worker.py', 'subagent_coordinator.py', 'insights.py', 'source_lifecycle.py',
     'scripts\serial_loop.py', 'scripts\review_worker.py', 'scripts\run_lock.py', 'scripts\standalone.py', 'scripts\jd_reader.py',
     'scripts\recommend_loader.py', 'scripts\surface_cache.py',
     'scripts\keyword_evolver.py', 'scripts\selfcheck.py', 'scripts\env_check.py',

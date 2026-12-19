@@ -9,6 +9,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from browser import Browser, BrowserError, load_local_plan
+import execution_roles
 from ledger import Ledger
 from policy import parse_salary_max_k, search_city_code
 from storage import (Checkpoint, append_log, clear_location_stop, exclusive, recheckable_profile_stop,
@@ -53,6 +54,8 @@ def run(p, action, entry):
     root = work_dir(args.work_dir)
     try:
         with exclusive(root, step=action):
+            if execution_roles.enabled(Checkpoint(root).state):
+                raise PriorStop("execution_role_denied", "本轮只允许已登记执行入口和原生只读工单操作页面。")
             try:
                 if not getattr(args, "plan_status", False):
                     try:

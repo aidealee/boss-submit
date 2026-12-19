@@ -97,7 +97,7 @@ def recover_parallel(flow):
     scope = s["cross_page"]
     source = scope["retry"]
     key = source["job"]["jobId"]
-    if retry_resolved(s) or flow.ledger.seen(key) or flow.ledger.reviewable_contacts(key):
+    if retry_resolved(s) or flow.ledger.delivery_blocks(s, (key,)):
         scope.pop("retry")
     elif (source["keyword"] in s["parallel"]["lanes"] and source.get("account_name") == s.get("account_name")
           and source.get("bridge_session") == s.get("bridge_session") and key not in scope["conflicts"]):
@@ -165,7 +165,7 @@ def _prepare_witness(flow, origin):
         filters=flow.page_filters(kw), account=s["account_name"], session=s["bridge_session"],
         round_id=s.get("round_id") or s["session_id"], daemon_url=flow.args.daemon_url,
         checkpoint=lambda _: flow.cp.save(refresh_views=False),
-        before_open=lambda visible, owned_ids: source_lifecycle.before_open(flow, exclude_tab=retiring_borrowed,
+        before_open=lambda visible, owned_ids, single_close_blocked=False: source_lifecycle.before_open(flow, exclude_tab=retiring_borrowed,
             visible_ids=visible, owned_ids=owned_ids, allow_suspend=True, opening=lane.get("opening")))
     if pool:
         reader = pool["lanes"].get(kw)
@@ -232,7 +232,7 @@ def begin(flow, pending_id=None):
     deferred = s.get("pending_archive_rechecks", {})
     if not key or not s.get("account_name"):
         raise ValueError("请指定已核实账号的本轮岗位 ID。")
-    if flow.ledger.seen(key) or flow.ledger.reviewable_contacts(key):
+    if flow.ledger.delivery_blocks(s, (key,)):
         if key in deferred:
             del deferred[key]
             flow.save()

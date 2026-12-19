@@ -93,7 +93,7 @@ class FullJdBrowserTests(unittest.TestCase):
         self.assertEqual("Fixture end marker", observed["exhaust_reason"])
 
     def test_wait_for_same_job_confirmation_before_counting_a_contact(self):
-        base = dict(verified=True, button="", dialog=False, draft=False, stay=False, remaining=None, used=None)
+        base = dict(verified=True, button="立刻沟通", dialog=False, draft=False, stay=False, remaining=None, used=None)
         for observations, expected, kind in [
                 ([{"snippet": "context"}, {"snippet": "confirmed", "delivery_notice": "confirmed"}],
                  "success", "delivery_notice"),
@@ -126,6 +126,33 @@ class FullJdBrowserTests(unittest.TestCase):
                 self.assertEqual((expected, kind), (receipt["status"], receipt["evidence_kind"]))
                 expected_actions = {"send_button": ["begin", "send"], "stay_dialog": ["begin", "stay"]}
                 self.assertEqual(expected_actions.get(kind, ["begin"]), interactions)
+
+    def test_soft_quota_acknowledges_same_tab_once_and_rereads_before_continuing(self):
+        job = dict(card("fixture"), source_tab_id=42)
+        tab = ReviewTab([{"jobs":[job]}])
+        tab.expected_user = "fixture"
+        tab.expected_url = "https://www.zhipin.com/web/geek/jobs"
+        witness = dict(used=120,remaining=30,url=tab.expected_url)
+        tab._delivery_ack_quota = True
+        for cleared in (True,False):
+            with self.subTest(cleared=cleared):
+                page = {"user":"fixture"} if cleared else {"quota_advisory":witness}
+                with patch.object(tab, "_owned_tab", return_value={"borrowed":False}) as owned, patch.object(tab, "_observe",
+                     side_effect=[{"quota_advisory":witness},{"quota_acknowledged":True},page]) as observed:
+                    if cleared:
+                        self.assertEqual(page,Browser._op(tab,"inspect"))
+                    else:
+                        with self.assertRaises(BrowserError) as got:
+                            Browser._op(tab,"inspect")
+                        self.assertEqual("comm_limit",got.exception.code)
+                    owned.assert_called_once()
+                    self.assertEqual(["inspect","dismiss","inspect"],[x.args[0] for x in observed.call_args_list])
+                    self.assertEqual(witness,observed.call_args_list[1].args[1]["quotaAdvisory"])
+        tab._delivery_ack_quota = False
+        with patch.object(tab, "_observe", return_value={"quota_advisory":witness}) as readonly:
+            with self.assertRaises(BrowserError):
+                Browser._op(tab,"inspect")
+            self.assertEqual(["inspect"],[x.args[0] for x in readonly.call_args_list])
 
     def test_confirmed_notice_survives_popup_cleanup_error(self):
         for action in ("stay", "dismiss"):

@@ -148,7 +148,7 @@ class OfflineBridge:
                         has_more=False, account_name=account, source_url=url, identity_basis="direct_id")
         if op == "inspect_delivery":
             confirmed = key in self.begun and key not in self.unconfirmed
-            return dict(verified=True, button="", unavailable="", dialog=False, stay=False, draft=False,
+            return dict(verified=True, button="立即沟通", unavailable="", dialog=False, stay=False, draft=False,
                         delivery_notice=confirmed, snippet="Fixture delivery receipt" if confirmed else "",
                         remaining=None, used=None)
         if op == "begin":
@@ -167,6 +167,7 @@ class ParallelDiscovery(unittest.TestCase):
         write_json(self.root / "user_profile.json", {"location_mode": "any"})
         fixture = self.bridge
         for stub in (patch.dict(os.environ, {"BOSS_SUBMIT_PROFILE": ""}),
+                     patch.object(Browser, "_native_witness", return_value=True),
                      patch("browser.load_local_plan", return_value=(fixture.plan, "fixtureDOM")),
                      patch.object(Browser, "_request", lambda driver, *a, **k: fixture.request(driver, *a, **k)),
                      patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("Offline only"))):

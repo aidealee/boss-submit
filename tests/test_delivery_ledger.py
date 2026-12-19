@@ -18,6 +18,41 @@ class DeliveryLedger(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.ledger = Ledger(Path(temp.name))
 
+    def test_sql_round_filter_keeps_cross_session_order_and_legacy_fallback(self):
+        def receipt(job, session, round_id, operation, kind="delivery_notice"):
+            return self.ledger.record(session,{"jobId":job,"jd_text":"Offline receipt detail"},
+                "success","APPROVE",operation_id=operation,round_id=round_id,receipt={"evidence_kind":kind})
+        for i in range(60):
+            receipt(f"other-{i}","s-old", "other-round", f"other-op-{i}")
+        receipt("twice","s1","round","first")
+        receipt("once","s2","round","second")
+        receipt("twice","s2","round","later")
+        weak=receipt("button-only","s2","round","weak",kind="contact_transition")
+        with closing(self.ledger._connect()) as db, db:
+            # Simulate a historical writer that stored UI-only evidence as success.
+            db.execute("UPDATE records SET outcome=?,payload=? WHERE operation_id=?",
+                       ("success",json.dumps(dict(weak,status="success")),"weak"))
+        receipt("legacy","s1",None,"historic")
+        readonly=Ledger(self.ledger.directory,readonly=True)
+        results=readonly.confirmed_round_receipts("round")
+        self.assertEqual({"twice":"first","once":"second"},{k:v["operation_id"] for k,v in results.items()})
+        self.assertEqual({"twice","once"},readonly.confirmed_job_ids({"round_id":"round","session_id":"s2"}))
+        self.assertEqual(4,len(readonly._round_success_rows("round")))
+        raw_lookup=readonly._read
+        def no_json(sql, args=()):
+            if "json_valid" in sql:
+                raise sqlite3.OperationalError("no such function: json_valid")
+            return raw_lookup(sql,args)
+        with patch.object(readonly,"_read",side_effect=no_json):
+            self.assertEqual(results,readonly.confirmed_round_receipts("round"))
+
+    def test_scoped_round_query_does_not_silence_corrupt_ledger(self):
+        with closing(self.ledger._connect()) as db, db:
+            db.execute("INSERT INTO records VALUES(?,?,?,?,?,?)",
+                       ("bad", "job", "s", "2025-01-01", "success", "{invalid"))
+        with self.assertRaises(json.JSONDecodeError):
+            self.ledger.confirmed_round_receipts("round")
+
     def test_overlapping_first_contact_attempts_cannot_race_to_claim_the_message(self):
         start = datetime(2025, 1, 1, 12, tzinfo=timezone.utc)
         sent = start + timedelta(milliseconds=300)
@@ -79,6 +114,23 @@ class DeliveryLedger(unittest.TestCase):
         ledger.review_attempt("late", "success", "Verified newest greeting")
         self.assertEqual(0, ledger.consecutive_unknown("session", "round"))
         self.assertEqual(["recent"], [r["jobId"] for r in ledger.unresolved_round_attempts("round")])
+
+    def test_explicit_no_contact_results_do_not_reset_actual_unresolved_tail(self):
+        def record(key,status,**extra):
+            return self.ledger.record("s",{"jobId":key},status,"APPROVE",
+                                      operation_id=key,round_id="r",**extra)
+        record("pre","unknown")
+        record("known-history","skipped",receipt={"evidence_kind":"preexisting_contact"})
+        record("mid","unknown")
+        record("broken-before-contact","failed",outcome_code="selector_broken")
+        record("unavailable-before-contact","skipped",contact_attempted=False)
+        record("tail","unknown")
+        self.assertEqual(3,self.ledger.consecutive_unknown("s","r"))
+        pending=[r["jobId"] for r in self.ledger.unresolved_round_attempts("r")]
+        self.assertEqual(["pre","mid","tail"],pending)
+        self.ledger.review_attempt("mid","success","Exact synthetic original operation proof")
+        self.assertEqual(1,self.ledger.consecutive_unknown("s","r"))
+        self.assertEqual(1,self.ledger.confirmed_round_success("r"))
 
     def test_saved_unified_report_keeps_session_totals_and_unsettled_operations(self):
         root = self.ledger.directory

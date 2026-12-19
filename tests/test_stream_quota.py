@@ -26,7 +26,9 @@ class Quota(unittest.TestCase):
                 return ledger.record("session", {"jobId": job}, status, "APPROVE", operation_id=f"{rid}-{job}",
                                      round_id=rid, tier=tier, receipt={"evidence_kind": "delivery_notice"})
             send("prior", labels[0], rid="older")
-            send("prior", labels[0])
+            # Historical receipt is not new credit, and the same job has no
+            # current delivery receipt when the platform says it is contacted.
+            send("prior", labels[0], "skipped")
             send("unsettled", labels[1], "unknown")
             self.assertFalse(tiers.quota_allows(flow, labels[-1]))
             send("one", labels[0])

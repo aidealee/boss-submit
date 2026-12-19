@@ -15,6 +15,7 @@ class LaneBinding(unittest.TestCase):
                            session="boss-submit-fixture", round_id="fixture-round", account="fixture-user")
         self.close_params = {k: self.params[k] for k in ("session", "round_id", "account")}
         for stub in (patch("browser.load_local_plan", return_value=(self.site.plan, "fixtureDOM")),
+                     patch.object(Browser, "_native_witness", return_value=True),
                      patch.object(Browser, "_request", lambda driver, *a, **k: self.site.request(driver, *a, **k)),
                      patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("Offline only"))):
             stub.start()
@@ -78,6 +79,8 @@ class LaneBinding(unittest.TestCase):
         self.site.owner[tid] = "other-session"
         self.assertFalse(close_lane(lane, **self.close_params))
         self.site.owner[tid] = self.params["session"]
+        self.assertFalse(close_lane(lane, **self.close_params))  # Still user foreground.
+        self.site.tabs[tid]["active"] = False
         self.assertTrue(close_lane(lane, **self.close_params))
         self.assertIn(self.site.user_tab, self.site.tabs)
 

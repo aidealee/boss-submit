@@ -10,6 +10,7 @@ import secrets
 import time
 
 from browser import BrowserError
+import execution_roles
 from parallel_lanes import GLOBAL_STOPS, LOCAL_STOPS, advance_lane
 from policy import (decision_metadata, decision_prompt, validate_full_jd_decision,
                     validate_immediate_match, verified_internship_pay_source)
@@ -134,6 +135,7 @@ class WaveStop:
         self.local_stop = False
         self.external = None
         self.checkpoint_stop = False
+        self.checkpoint_state = None
 
     def require_current(self):
         # Atomically replaced checkpoints need parsing only when their metadata changes.
@@ -148,7 +150,9 @@ class WaveStop:
             self.checkpoint_stop = (state.get("phase") in {"halted", "finished"}
                                     or _delivery_blocks_page(state, self.tab_id)
                                     or "safety_source" in (state.get("parallel") or {}))
+            self.checkpoint_state = state
             self.checkpoint_stamp = stamp
+        execution_roles.guard_worker(self.checkpoint_state)
 
     def is_set(self):
         self.require_current()
@@ -324,6 +328,8 @@ def _active(path, lease, agent_id, step):
         raise ValueError("分身未获本工单的有效租约。")
     _, request = _request(handle)
     registered = state.get("parallel", {}).get("registered_agents", {}).get(str(handle["slot"]))
+    if execution_roles.enabled(state) and (not registered or agent_id in execution_roles.role_ids(state)):
+        raise execution_roles.ExecutionDenied("execution_role_denied", "该找岗工单必须先绑定独立的真实宿主分身 ID。")
     if registered and agent_id != registered:
         raise ValueError("执行身份与本槽预登记的 Dot 分身不一致。")
     if state.get("pending_revision") or _generation(state) != _generation(request):
@@ -356,6 +362,10 @@ def _poll_mailbox(path, lease, step, agent_id):
         return reply("halted", "checkpoint_unavailable")
     if state["round_id"] != seed["round_id"]:
         return reply("done", "round_ended")
+    try:
+        execution_roles.guard_worker(state)
+    except execution_roles.ExecutionDenied as exc:
+        return reply("halted", exc.code)
     if (path.parents[1] / "CANCELLED").is_file():
         return reply("halted", "ticket_cancelled")
     active_dir = path.parents[2] / _component(wave["id"]) if wave else None
@@ -487,6 +497,7 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
     path = _ticket_path(ticket)
     with exclusive(path.parent, step="review-" + step):
         handle, request, state, imported_receipt = _active(path, lease, agent_id, step)
+        execution_roles.guard_worker(state)
         done = read_result(handle)
         if imported_receipt and (not done or done["receipt"] != imported_receipt):
             raise ValueError("已汇总工单的回执与断点不符。")
@@ -512,6 +523,7 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                 raise ValueError("同一工单的读取及判断必须由同一分身完成。")
         signal = WaveStop(path.parents[1], request)
         if not record:
+            execution_roles.reject_rehearsal_browser(state)
             stopped = signal.is_set()
             if step != "read" and not (step == "submit" and decision is None and stopped):
                 raise ValueError("此分身尚未读取工单中的完整 JD。")

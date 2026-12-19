@@ -1,5 +1,6 @@
 """A source owns its checkpoint and tab. Only the coordinator binds or closes tabs."""
 from urllib.parse import parse_qs, urlsplit
+from time import time
 
 from browser import Browser, BrowserError, MissingCardError, REVIEW_FIELDS, display_name_key, search_url
 from full_jd import card_match
@@ -12,7 +13,7 @@ LOCAL_STOPS = {"empty_list", "stale_page", "wrong_landing", "page_filter_unverif
                "city_mismatch", "selector_broken", "page_limit_reached"}
 
 
-def _driver(lane, account, session, round_id, daemon_url):
+def _driver(lane, account, session, round_id, daemon_url, protected_tabs=()):
     if not session or not round_id or not account:
         raise BrowserError("account_unverified", "并行采集需要先核实本轮会话和登录账号")
     target = lane.get("target") or {}
@@ -25,6 +26,7 @@ def _driver(lane, account, session, round_id, daemon_url):
     driver = Browser(tab_id=target.get("tab_id"), session=session, daemon_url=daemon_url,
                      expected_url=target.get("url"))
     driver.expected_user = account
+    driver.never_probe_tabs = set(protected_tabs)
     driver.page_filters = target.get("applied_filters") or []
     driver.borrowed_tab = driver.tab_id if target.get("borrowed") else None
     driver.allow_unloaded_search = True
@@ -118,7 +120,8 @@ def new_source_tab(driver, url, holder, *, field="opening", round_id, checkpoint
             if existing - set(marker["before"]):
                 raise BrowserError("stale_page", "上次开页后存在归属未确认的新标签，请核对原开页记录。")
     if before_open:
-        before_open(existing, owned_ids={t["tabId"]: t for t in owned if t.get("borrowed") is False})
+        before_open(existing, owned_ids={t["tabId"]: t for t in owned if t.get("borrowed") is False},
+                    single_close_blocked=driver.listing_can_consume_keep)
         owned, visible = _snapshot_tabs(driver)
         existing = {t["tabId"] for t in owned + visible}
     marker = dict(url=url, before=sorted(existing), session=driver.session, round_id=round_id)
@@ -134,9 +137,11 @@ def new_source_tab(driver, url, holder, *, field="opening", round_id, checkpoint
 
 
 def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None,
-                 checkpoint=None, scan_foreground=True, tab_inventory=None, before_open=None):
+                 checkpoint=None, scan_foreground=True, tab_inventory=None, before_open=None, protected_tabs=(),
+                 host_identity_only=False):
     """Called serially. Persist the creation intent, returned ID and filter transitions before collection."""
-    driver = _driver(lane, account, session, round_id, daemon_url)
+    driver = _driver(lane, account, session, round_id, daemon_url, protected_tabs)
+    driver.host_identity_only = host_identity_only
     driver.allow_unloaded_recommendation = bool(plan.get("cross_page_priority", {}).get("recommendation_only"))
     def remember_challenge(tid):
         lane["incident_tab"] = tid
@@ -157,6 +162,19 @@ def prepare_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if localized is exc:
             raise
         raise localized from exc
+
+
+def pending_owned_filter_tab(lane, *, session, round_id, account):
+    """Identify a half-configured task-owned page, never a borrowed one."""
+    marker, pending = lane.get("opening") or {}, lane.get("pending_filter") or {}
+    tid = marker.get("tab_id")
+    if (not session or not round_id or not account or type(tid) is not int or tid <= 0
+            or marker.get("session") != session or marker.get("round_id") != round_id
+            or not marker.get("url") or marker["url"] != pending.get("base_url")
+            or tid != pending.get("tabId") or pending.get("borrowed") is not False or pending.get("created") is not True
+            or pending.get("account_name") != account or lane.get("target")):
+        return None
+    return tid
 
 
 def _prepare(driver, lane, profile, filters, account, session, round_id, checkpoint, inventory, keyword, before_open):
@@ -185,6 +203,15 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
     def new_page(url):
         inventory.clear()
         return new_source_tab(driver, url, lane, round_id=round_id, checkpoint=persist, before_open=before_open)
+
+    same_tab = lane.get("same_tab_filter_retry")
+    if same_tab:
+        tid = pending_owned_filter_tab(lane, session=session, round_id=round_id, account=account)
+        if not tid or tid != same_tab.get("tab_id") or same_tab.get("started"):
+            raise BrowserError("page_filter_unverified", "原标签筛选重试已使用或归属不再明确；保留其他来源。")
+        # Persist the bounded retry before any potentially mutating UI work.
+        same_tab["started"] = True
+        persist()
 
     def remember_filters(marker):
         lane["pending_filter"] = dict(marker)
@@ -239,9 +266,11 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
         driver.tab_id = driver.created_tab_id = tid
         driver.borrowed_tab = None
         try:
-            driver._owned_tab()
+            owned = driver._owned_tab()
+            if same_tab and (owned.get("borrowed") is not False or owned.get("keep")):
+                raise BrowserError("page_filter_unverified", "原待筛选标签不再可用于自动重试。")
         except BrowserError as exc:
-            if exc.code != "stale_page":
+            if same_tab or exc.code != "stale_page":
                 raise
             driver.recover_list_tab(tid, base, pending_filters=saved_filters, keyword=keyword, create_tab=new_page)
         info = None
@@ -276,18 +305,22 @@ def _prepare(driver, lane, profile, filters, account, session, round_id, checkpo
             if job.get("source_tab_id") == prior["tab_id"] and job.get("source_url") == url:
                 job.setdefault("original_source_tab_id", prior["tab_id"])
                 job["source_tab_id"] = target["tab_id"]
+    if driver.work_id:
+        lane["bound_work_id"] = driver.work_id
     lane["target"] = target
     lane.pop("opening", None)
     lane.pop("pending_filter", None)
+    lane.pop("same_tab_filter_retry", None)
     lane.pop("reopen_after_challenge", None)
     if lane.get("binding_retry"):
         lane["binding_retry"] = "verified"
     return target
 
 
-def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, incident_code=None):
+def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None,
+                        incident_code=None, observed_tabs=None, protected_tabs=()):
     """Recheck the incident; a missing binding can use another live account witness, never another source."""
-    driver = _driver(lane, account, session, round_id, daemon_url)
+    driver = _driver(lane, account, session, round_id, daemon_url, protected_tabs)
     marker = lane.get("opening") or lane.get("pending_filter") or lane.get("target") or {}
     intended = marker.get("tab_id") or marker.get("tabId")
     tid = lane.get("incident_tab", intended)
@@ -298,6 +331,8 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
             return
         return driver.verify_current_account()
     owned, visible = _snapshot_tabs(driver)
+    if observed_tabs is not None and visible and all(type(t.get("tabId")) is int for t in owned + visible):
+        observed_tabs.append({t["tabId"] for t in owned + visible})
     matches = [t for t in owned if t.get("tabId") == tid]
     live = [t for t in visible if t.get("tabId") == tid]
     owned_binding = len(matches) == 1 and (matches[0].get("borrowed") is False or driver.borrowed_tab == tid)
@@ -334,7 +369,7 @@ def recheck_lane_safety(lane, *, profile, plan, filters, account, session, round
 def claim_card(lane):
     """Share only the known next card's comparison fields with the coordinator."""
     pending = lane.get("pending") or []
-    if not pending or lane.get("scan_ahead"):
+    if not pending or lane.get("scan_ahead") or lane.get("refresh_stale_window"):
         return None
     job = pending[0]
     if not job.get("jobId") or job["jobId"] in lane.get("force_full_ids", ()):
@@ -375,11 +410,56 @@ def reviewed_card(review, job):
     return _same_surface((review.get("review_source") or {}).get("job") or {}, job)
 
 
+def _window_card(lane, card):
+    target = lane.get("target") or {}
+    return card.get("source_tab_id") == target.get("tab_id") and card.get("source_url") == target.get("url")
+
+
+def _stale_position(lane):
+    """Prefer a guarded list observation over another detail read from a drifting window."""
+    if lane.get("force_full_ids"):
+        return None
+    tracked = lane.get("stale_buffer")
+    pending = [card for card in lane.get("pending", ()) if _window_card(lane, card)]
+    if tracked is not None:
+        streak = tracked.get("streak") or {}
+        target = lane.get("target") or {}
+        position = streak.get("position")
+        if (streak.get("tab_id") == target.get("tab_id") and streak.get("url") == target.get("url")
+                and len(streak.get("ids", ())) >= 2 and any(c.get("source_position") == position for c in pending)):
+            return position
+        return None
+    # Old checkpoints kept incomplete counts but not the individual evidence.
+    # A displaced buffer after several incompletes merits a fresh observation,
+    # not a claim that any of its unobserved IDs are missing.
+    positions = {c.get("source_position") for c in pending}
+    if len(positions) == 1 and lane.get("reader_events", {}).get("incomplete", 0) >= 2:
+        position, = positions
+        frontier = lane.get("batch", {}).get("review_position")
+        if position is not None and frontier is not None and position != frontier:
+            return position
+    return None
+
+
+def _repeated_missing(lane, job):
+    position = job.get("source_position")
+    if position is None or not _window_card(lane, job):
+        return
+    buffer = lane["stale_buffer"]
+    scope = {"position": position, "tab_id": job["source_tab_id"], "url": job["source_url"]}
+    streak = buffer.get("streak") or {}
+    ids = streak.get("ids", ()) if all(streak.get(k) == v for k, v in scope.items()) else ()
+    buffer["streak"] = {**scope, "ids": list(dict.fromkeys((*ids, job["jobId"])))[-2:]}
+
+
 def prepare_reader_work(cursor, state, claimed):
     """Choose one distinct review or advance an overlapping feed, keeping every pending card."""
     scope = state.get("cross_page") or state["round_plan"]
     sources = recommendation_keys(scope)
     key = cursor["keyword"]
+    if key in sources and (scope.get("recommendation_only") or len(sources) > 1) and _stale_position(cursor) is not None:
+        cursor["refresh_stale_window"] = True
+        return True
     if key not in sources or len(sources) < 2:
         prefer_unclaimed_card(cursor, claimed)
         return True
@@ -441,11 +521,11 @@ def _mounted_repeats(driver, queue, reviews, forced):
 
 
 def advance_lane(lane, *, profile, plan, filters, account, session, round_id, daemon_url=None, stop_event=None,
-                 worker_tab=None, reviews=None):
+                 worker_tab=None, reviews=None, protected_tabs=()):
     """One concurrent, non-sending step on a single explicit tab. The caller atomically merges its event."""
     if stop_event is not None and stop_event.is_set():
         return {"kind": "stopped"}
-    driver = _driver(lane, account, session, round_id, daemon_url)
+    driver = _driver(lane, account, session, round_id, daemon_url, protected_tabs)
     if driver.tab_id is None:
         raise BrowserError("stale_page", "并行来源尚未完成绑定")
     if worker_tab is not None:
@@ -466,7 +546,18 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
     multiple_feeds = scope.get("recommendation_only") or len(recommendation_keys(plan)) > 1
     recommendation_pool = multiple_feeds and source_query(lane["keyword"], plan) is None
     scan_ahead = lane.pop("scan_ahead", False)
-    saved_queue = bool(queue) and not scan_ahead
+    lane.pop("refresh_stale_window", None)
+    stale_position = _stale_position(lane) if recommendation_pool else None
+    # The oldest runtime snapshot can lack a tracker. Do not consume that
+    # hint until a valid list observation has committed.
+    buffer = lane.get("stale_buffer") or {"held": {}}
+    if recommendation_pool and stale_position is None:
+        lane["stale_buffer"] = buffer
+    held = buffer.get("held") or {}
+    hidden = {c["jobId"]: c for c in queue if stale_position is not None
+              and c.get("source_position") == stale_position and _window_card(lane, c)}
+    scan_ahead = scan_ahead and not hidden
+    saved_queue = bool(queue) and not scan_ahead and not hidden
     try:
         saved_detail = lane.pop("archived_job_detail", None)
         if saved_detail is not None:
@@ -484,17 +575,22 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
             current = {**job, **saved_detail, "surface_info": dict(job)}
             current["salary"] = current.get("salary_decrypted") or current.get("salary") or job.get("salary")
             return dict(kind="jd", job=job, jd=current, unidentified=[])
-        if not queue or scan_ahead:
+        if not queue or scan_ahead or hidden:
             previous = lane.get("batch", {})
+            if hidden:
+                # Start at the real mounted position. Another attempt to go
+                # back to the old cursor may create exactly the same stale read.
+                previous = {k: v for k, v in previous.items() if k != "review_position"}
             if scan_ahead:
                 lane["last_overlap_frontier"] = len(set(seen))
             try:
                 # A previously absent card may be reviewed when it actually returns.
                 # Keep it in the source's cumulative discovery count across retries.
-                queued = {job["jobId"] for job in queue}
-                retryable = {jid for jid in seen if jid not in queued and (review := (reviews or {}).get(jid))
-                             and review.get("status") == "incomplete"
-                             and review.get("reason") in (MissingCardError.absent, MissingCardError.namesake)}
+                queued = {job["jobId"] for job in queue} - set(hidden)
+                retryable = (held.keys() | hidden.keys()) - queued
+                retryable.update(jid for jid in seen if jid not in queued and (review := (reviews or {}).get(jid))
+                                 and review.get("status") == "incomplete"
+                                 and review.get("reason") in (MissingCardError.absent, MissingCardError.namesake))
                 result = driver.collect([jid for jid in seen if jid not in retryable], previous)
             except BrowserError as exc:
                 if scan_ahead and queue and exc.code == "empty_list":
@@ -509,6 +605,15 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                     raise BrowserError("wrong_landing", "卡片来源与本路绑定不符")
                 job.update(jobId=str(job["jobId"]), source_url=driver.expected_url,
                            salary_max_k=parse_salary_max_k(job.get("salary", "")))
+            if hidden:
+                queue[:] = [card for card in queue if card["jobId"] not in hidden]
+                held.update(hidden)
+                buffer.pop("streak", None)
+                lane["stale_buffer"] = buffer
+            if held:
+                for job in jobs:
+                    held.pop(job["jobId"], None)
+                buffer["held"] = held
             seen.extend(job["jobId"] for job in new if job["jobId"] not in retryable)
             batch = lane["batch"] = dict(result["state"], batch_num=previous.get("batch_num", 0) + 1,
                                          total_cards=len(jobs), total_extracted=len(seen))
@@ -530,7 +635,9 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                 if batch.get("exhausted"):
                     # Revisiting a parked source receives a fresh bounded scroll budget.
                     batch.update(exhausted=False, stable=0, scroll_budget_start=batch.get("total_scrolls", 0))
-                    return dict(kind="parked", code="coverage_unverified", detail=detail, unidentified=unidentified)
+                    return dict(kind="parked", code="coverage_unverified", detail=detail,
+                                guarded_park_time=time(), guarded_park_work=driver.work_id,
+                                unidentified=unidentified)
                 return dict(kind="window", unidentified=unidentified)
         # A foreground verification may appear while another source is collecting
         # its list. Observe it before this worker goes on to inspect a job.
@@ -544,6 +651,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                 if repeats:
                     keys = {item["jobId"] for item in repeats}
                     queue[:] = [item for item in queue if item["jobId"] not in keys]
+                    buffer.pop("streak", None)
                     lane.pop("binding_retry", None)
                     return dict(kind="review_reused", job=repeats[0], reused_jobs=repeats[1:], unidentified=unidentified)
             try:
@@ -553,6 +661,7 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                     raise
                 mounted = {}
             if reviewed_card(prior, mounted):
+                buffer.pop("streak", None)
                 queue.pop(0)
                 lane.pop("binding_retry", None)
                 return dict(kind="review_reused", job=job, unidentified=unidentified)
@@ -570,11 +679,13 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
                 current = {}
             if card_match(current, rules) == match:
                 driver.card_exclusions[job_id] = {**job, **match}
+                buffer.pop("streak", None)
                 queue.pop(0)
                 lane.pop("binding_retry", None)
                 return dict(kind="card_excluded", job=job, match=match, unidentified=unidentified)
         driver.card_exclusions.pop(job_id, None)
         detail = driver.read_complete(job)
+        buffer.pop("streak", None)
         current = {**job, **detail, "surface_info": dict(job)}
         current["salary"] = detail.get("salary_decrypted") or detail.get("salary") or job.get("salary")
         queue.pop(0)
@@ -589,6 +700,11 @@ def advance_lane(lane, *, profile, plan, filters, account, session, round_id, da
         if exc.code in {"stale_job", "job_identity_unverified", "incomplete_jd"} and queue:
             job = queue.pop(0)
             event = dict(kind="incomplete", job=job, code=exc.code, detail=exc.detail, unidentified=unidentified)
+            if recommendation_pool and saved_queue and not forced:
+                if isinstance(exc, MissingCardError) and exc.code == "stale_job":
+                    _repeated_missing(lane, job)
+                else:
+                    buffer.pop("streak", None)
             if isinstance(exc, MissingCardError) and exc.covers(job) and saved_queue and not forced:
                 # A namesake with another ID cannot invalidate a verified approval
                 # of this ID from a different source.

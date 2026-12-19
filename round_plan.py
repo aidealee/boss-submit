@@ -183,6 +183,29 @@ def _delivery_policy(spec, tiers):
     policy = {}
     if "immediate_tiers" in spec:
         policy["immediate_tiers"] = members(spec["immediate_tiers"], "immediate_tiers")
+    if "static_quota" in spec:
+        if "confirmed_share" in spec:
+            raise ValueError("static_quota 不与 confirmed_share 同用。")
+        data = spec["static_quota"]
+        _fields(data, ("target", "protected_tiers", "protected_min", "tier_caps", "carry_from_round"), "静态配额")
+        target, minimum = data.get("target"), data.get("protected_min")
+        if type(target) is not int or target <= 0 or type(minimum) is not int or not 1 <= minimum <= target:
+            raise ValueError("静态目标和保留数须为正整数，且保留数不得超过目标。")
+        group = members(data.get("protected_tiers"), "static_quota.protected_tiers")
+        caps = data.get("tier_caps", {})
+        _fields(caps, tiers, "逐档静态上限")
+        if any(type(v) is not int or not 0 <= v <= target for v in caps.values()):
+            raise ValueError("逐档上限必须为 0 至静态目标的整数。")
+        room = sum(caps.get(t, target) for t in group)
+        if room < minimum or sum(caps.get(t, target) for t in tiers) < target:
+            raise ValueError("逐档上限与静态目标或保留数冲突。")
+        fixed = dict(target=target, protected_tiers=group, protected_min=minimum, tier_caps=caps)
+        if "carry_from_round" in data:
+            prior = data["carry_from_round"]
+            if not isinstance(prior, str) or not re.fullmatch(r"[a-f0-9]{32}", prior):
+                raise ValueError("carry_from_round 必须是直接前一轮的原生轮次 ID。")
+            fixed["carry_from_round"] = prior
+        policy["static_quota"] = fixed
     if "confirmed_share" in spec:
         share = spec["confirmed_share"]
         _fields(share, ("tiers", "gt_percent"), "本轮确认送达占比")
@@ -196,9 +219,13 @@ def _delivery_policy(spec, tiers):
 
 def validate_round_plan(value):
     """Return a plain JSON snapshot suitable for persisting with the checkpoint."""
-    _fields(value, ("page_filters", "internship_pay_filter", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count"), "本轮计划")
+    _fields(value, ("page_filters", "internship_pay_filter", "cross_page_priority", "immediate_categories", "card_exclusions", "review_criteria", "parallel_pages", "subagent_count", "execution_owner"), "本轮计划")
     result = {}
     native = "subagent_count" in value
+    if "execution_owner" in value:
+        if value["execution_owner"] not in ("native_executor", "operational_executor") or not native:
+            raise ValueError("execution_owner 需原生找岗工单，取 native_executor 或 operational_executor。")
+        result["execution_owner"] = value["execution_owner"]
     if native:
         count = value["subagent_count"]
         if type(count) is not int or count < 1:
@@ -269,7 +296,7 @@ def validate_round_plan(value):
         spec = value.get("cross_page_priority", {})
         _fields(spec, ("tiers", "keywords", "source_strategy", "include_recommendation", "switch_after_no_new_top",
                        "switch_count_basis", "switch_when", "start_delivery_when", "recommendation_only",
-                       "recommendation_pages", "recommendation_replacement_limit", "immediate_tiers", "confirmed_share"),
+                       "recommendation_pages", "recommendation_replacement_limit", "immediate_tiers", "confirmed_share", "static_quota"),
                 "cross_page_priority")
         implicit_sources = coordinated or spec.get("recommendation_only") is True
         tiers = ordered_names(spec.get("tiers", ["默认"] if implicit_sources else None), "tiers")
@@ -281,6 +308,8 @@ def validate_round_plan(value):
             raise ValueError("请在 page_filters.recommend 列出本轮各推荐页须核实的筛选条件。")
         priority.update(_discovery_policy(spec, tiers))
         priority.update(_delivery_policy(spec, tiers))
+        if "static_quota" in priority and result.get("execution_owner") not in {"native_executor", "operational_executor"}:
+            raise ValueError("固定配额需要本轮的单一执行者以在发送前再次核对。")
         # Leave omitted fields absent so reloading an existing round file can
         # still match its pre-upgrade checkpoint exactly.
         if "source_strategy" in spec:
@@ -332,4 +361,8 @@ def configure_round(args):
         goal = getattr(args, "additional", None)
         if type(goal) is not int or goal <= 0:
             raise ValueError("跨页分档执行需要 --additional 指定本轮新增确认送达目标。")
+        quota = plan["cross_page_priority"].get("static_quota")
+        if quota and ("carry_from_round" not in quota and quota["target"] != goal or
+                      "carry_from_round" in quota and quota["target"] <= goal):
+            raise ValueError("新增目标必须等于静态目标减去前轮确证数。")
     return plan

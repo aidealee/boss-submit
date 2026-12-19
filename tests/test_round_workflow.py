@@ -28,6 +28,7 @@ class OfflinePages:
         self.events = []
         self.errors = {}
         self.weak_receipts = set()
+        self.previously_contacted = set()
         self.manual_filter = set()
         self.more_pages = set()
         self.verified_end = True
@@ -150,7 +151,8 @@ class OfflineDriver:
             raise BrowserError(self.site.errors[key], "Synthetic incomplete review")
         return {**job, "job_title": job["title"], "account_name": page["user"], "jd_text": DUTIES + " " + PAY,
                 "ready": True, "has_more": False, "jd_section_found": True, "jd_clipped": False,
-                "identity_basis": "direct_id"}
+                "identity_basis": "direct_id",
+                "contact_state": "contacted" if key in self.site.previously_contacted else "open"}
 
     def deliver(self, job, jd):
         assert self.resume()["url"] == jd["source_url"] and self.tab_id == jd["source_tab_id"]
@@ -617,6 +619,23 @@ class RoundWorkflow(unittest.TestCase):
         self.assertIn(("return", 1, ""), self.site.events)
         self.assertEqual(0, self.step("status")["remaining"])
         self.assertEqual(len(self.contacts()), Ledger(self.root).confirmed_round_success(self.state["round_id"]))
+
+    def test_unclear_platform_button_skips_without_contact_and_next_job_still_sends(self):
+        self.inspect_pages()
+        original = OfflineDriver.deliver
+        def guard(driver, job, jd):
+            if job["jobId"] == "late-card":
+                err = BrowserError("contact_state_unverified", "Fixture conflicting platform labels")
+                err.attempted = False
+                raise err
+            return original(driver, job, jd)
+        with patch.object(OfflineDriver, "deliver", guard):
+            self.send("late-card")
+            self.assertFalse(self.contacts())
+            self.assertEqual("contact_unverified",self.state["cross_page"]["candidates"]["late-card"]["status"])
+            self.assertEqual(0,Ledger(self.root).confirmed_round_success(self.state["round_id"]))
+            self.send("early-card")
+            self.assertEqual([("early-card",1)],self.contacts())
 
     def test_page_filters_alone_keep_full_review_and_normal_keyword_steps(self):
         write_json(self.criteria, {"page_filters": self.filters})

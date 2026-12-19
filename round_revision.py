@@ -96,10 +96,10 @@ def status(flow):
             "pending_revision": ({"version": pending["version"], **waiting(flow)} if pending else None)}
     if getattr(flow.args, "archived_reviews", False):
         history = archived_reviews(flow, getattr(flow.args, "job_id", None))
-        blocked = flow.ledger.seen_job_ids(history)
+        blocked = flow.ledger.delivery_blocks(s, history)
         out["archived_reviews"] = {key: dict(jobId=key, title=row["source"]["job"]["title"],
                 company=row["source"]["job"]["company"], revision=row["revision"], status=row["status"],
-                reason=row["reason"], history_blocks_contact=key in blocked,
+                reason=row["reason"], recorded_send_blocks_contact=key in blocked,
                 current_status=(s.get("jd_reviews", {}).get(key) or {}).get("status"))
                 for key, row in history.items()}
     if s.get("pending_archive_rechecks"):
@@ -203,6 +203,12 @@ def _request(flow):
                 if key not in scope_patch:
                     scope.pop(key, None)
     merged = validate_round_plan(merged)
+    if merged.get("execution_owner") != plan.get("execution_owner"):
+        raise ValueError("同轮修订不能启用、取消或替换单一执行角色。")
+    fixed = plan.get("cross_page_priority", {}).get("static_quota")
+    new_fixed = merged.get("cross_page_priority", {}).get("static_quota")
+    if fixed != new_fixed or fixed and "round_target" in obj and obj["round_target"] not in (0, s.get("round_target")):
+        raise ValueError("固定配额与开局目标绑定；同轮不可改基数、结转或各档上限。")
     revised = normalize_profile(_merge(pending.get("profile", profile), obj.get("profile", {})))
     for anchor in ("session_name", "user_name"):
         if profile.get(anchor) != revised.get(anchor):
@@ -273,7 +279,8 @@ def _apply(flow):
         fresh = fresh_state(effective, digest(effective), effective.get("direction_groups") or {})
         for name in ("round_id", "round_target", "session_id", "bridge_session", "account_name", "started_at",
                      "results", "direction_makeup", "total_scrolls_all", "total_batches_all", "total_new_all",
-                     "unknown_streak", "selector_streak", "source_tabs", "revision_digests", "legacy_round_confirmed", "retained_tab_ids"):
+                     "unknown_streak", "selector_streak", "source_tabs", "revision_digests", "legacy_round_confirmed", "retained_tab_ids",
+                     "execution_grant", "execution_audits", "static_quota_carried"):
             if name in s:
                 fresh[name] = s[name]
         # Keep job-scoped user criteria across round amendments; reviews must be renewed.
@@ -334,11 +341,8 @@ def _apply(flow):
         s.clear()
         s.update(fresh)
     if pending.get("retire_agents") and s.get("parallel"):
-        pool = s["parallel"]
-        if pool.get("agents") or pool.get("registered_agents"):
-            pool["replacing_agents"] = True
-        for key in ("agents", "registered_agents", "last_agent_tickets", "registered_parent"):
-            pool.pop(key, None)
+        from subagent_coordinator import retire_roster
+        retire_roster(s["parallel"])
     if pending.get("retire_agents"):
         s["subagent_pool_revision"] = version
     if target is not None:

@@ -2,6 +2,9 @@
 (function runPageOperation(plan, op, job, browserKind, windowsChromePeer) {
   "use strict";
   const s = plan.selectors, w = plan.words;
+  // The two site labels are aliases of the same exact control. Reuse the
+  // allowlist for both contact identification and stripping UI from a JD.
+  const contactStarts = [...new Set([...w.start, "立刻沟通", "立即沟通"])];
   const plain = x => String(x ?? "").trim();
   const displayNameKey = x => plain(x).replace(/\s+/gu, " ").replace(/(?<=[\u3400-\u9fff]) | (?=[\u3400-\u9fff])/gu, "");
   const compact = x => plain(x).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
@@ -30,13 +33,36 @@
   const dialogs = all(s.dialog).filter(visible);
   const notices = dialogs.concat(all(s.feedback).filter(visible));
   const notice = (retiringInbox ? notices.filter(el => !el.closest(".im-list,.friend-content")) : notices).map(text).join("\n");
-  const gate = word(body, w.strong_risk);
+  // A whole-page text match can come from the employer's job description.
+  // Account, quota and action checks still see the untouched page. For risk
+  // words, exclude only a uniquely located rendered description in a visible
+  // job panel. Retain unknown layouts and all actual warning surfaces.
+  let riskBody = body;
+  if (!retiringInbox && (word(body,w.strong_risk) || word(body,w.weak_risk))) {
+    riskBody = "\n" + body + "\n";
+    for (const el of all(s.body).filter(visible)) {
+      const panel = el.closest(s.panels);
+      if (!visible(panel) || panel === el || !document.body.contains(el) ||
+          notices.some(node => node.contains(el) || el.contains(node))) continue;
+      const prose = text(el);
+      if (!prose || prose.split("\n").some(line => w.strong_risk.includes(plain(line)))) continue;
+      // Match a complete block, not a substring of a platform alert. If the
+      // same block occurs elsewhere too, ownership cannot be distinguished.
+      const block = "\n" + prose + "\n";
+      const at = riskBody.indexOf(block);
+      if (at >= 0 && riskBody.indexOf(block, at + 1) < 0)
+        riskBody = riskBody.slice(0, at) + "\n\u0000\n" + riskBody.slice(at + block.length);
+    }
+  }
+  const gate = (!retiringInbox && word(notice,w.strong_risk)) || word(riskBody,w.strong_risk);
   if (gate || first(s.security_frame)) return failure("risk_control", "平台安全验证：" + (gate || "验证框"));
   if (word(body, w.auth) || all(s.login).some(el => visible(el) && /登录|注册/.test(text(el)))) {
     return failure("auth_fail", "平台要求登录或验证登录状态");
   }
-  const quota = body.match(/(?:您|你)今天已与\s*(\d+)(?:\s*\/\s*(\d+))?\s*位/);
-  const left = body.match(/(?:还剩|剩余)\s*(\d+)\s*次/);
+  const quotaPattern = /(?:您|你)今天已与\s*(\d+)(?:\s*\/\s*(\d+))?\s*位/;
+  const leftPattern = /(?:还剩|剩余)\s*(\d+)\s*次/;
+  const quota = body.match(quotaPattern);
+  const left = body.match(leftPattern);
   const num = quota ? Number(quota[1]) : null;
   const remaining = left ? Number(left[1]) : null;
   const limitText = word(notice,w.limit_notice) || word(body,w.limit);
@@ -44,10 +70,30 @@
     return failure("daily_limit", quota?.[0] || left?.[0] || limitText);
   }
   if (quota && ((quota[2] && num >= Number(quota[2])) || limitText)) return failure("comm_limit", quota[0]);
-  if (quota && notice.includes(quota[0])) return {quota_notice:quota[0],url};
-  const weak = word(body, w.weak_risk);
+  // One visible modal can match both an outer portal wrapper and its inner
+  // dialog selector. Only collapse strictly nested aliases with the same
+  // rendered content; independent or conflicting surfaces still block.
+  const outer = dialogs.find(d => dialogs.every(other => d.contains(other)));
+  const potential = outer && dialogs.every(d => compact(text(d)) === compact(text(outer)) &&
+    dialogs.every(other => d.contains(other) || other.contains(d))) ? outer : null;
+  const advisoryCounts = potential && text(potential).match(quotaPattern);
+  const advisoryLeft = potential && text(potential).match(leftPattern);
+  const advisoryButtons = potential ? all(s.dialog_button,potential).filter(el =>
+    visible(el) && exact(el,["知道了","好"]) && !el.matches(":disabled,[aria-disabled='true']")) : [];
+  const advisory = Boolean(advisoryCounts && advisoryLeft && num === plan.limits.warning &&
+    Number(advisoryCounts[1]) === num && remaining > 0 && Number(advisoryLeft[1]) === remaining &&
+    num + remaining === plan.limits.fatal &&
+    (!advisoryCounts[2] || Number(advisoryCounts[2]) === plan.limits.fatal) && advisoryButtons.length === 1 &&
+    (text(advisoryButtons[0]) !== "好" || (num === 120 && remaining === 30)) &&
+    !word(text(potential),w.draft.filter(term=>term !== "打招呼")) &&
+    !all(s.dialog_button,potential).some(el=>visible(el) && exact(el,w.explicit_send)) &&
+    !word(text(potential),w.proof) && !word(text(potential),w.failure) &&
+    !all(".zp-start-chat-greet-dialog").some(el => visible(el) && el !== potential && !potential.contains(el)));
+  if (quota && notice.includes(quota[0]) && !advisory) return {quota_notice:quota[0],url};
+  const weak = (!retiringInbox && word(notice,w.weak_risk)) || word(riskBody,w.weak_risk);
   if (weak) return {weak, url};
   if (retiringInbox) {
+    if (advisory) return {quota_notice:quota[0],url};
     const users = new Set(all(".user-nav .nav-figure .label-text").filter(visible).map(text).filter(Boolean));
     return {url, user:users.size === 1 ? [...users][0] : ""};
   }
@@ -177,7 +223,7 @@
         industry:plain(model.brandIndustry), stage:plain(model.brandStageName), scale:plain(model.brandScaleName),
         welfare:Array.isArray(model.welfareList) ? model.welfareList.join("|") : "",
         degree:plain(model.jobDegree), experience:plain(model.jobExperience),
-        online:Boolean(model.bossOnline), page_order:records.length, ...(cardEvidence ? {card_evidence:cardEvidence} : {})
+        online:Boolean(model.bossOnline), contact_state:contactControls(all(s.start_chat,row).filter(visible)).state, page_order:records.length, ...(cardEvidence ? {card_evidence:cardEvidence} : {})
       }});
     }
     return records;
@@ -232,6 +278,23 @@
     }
   }
   const account = names.size === 1 ? [...names][0] : "";
+  if (advisory || job.quotaAdvisoryOnly === true) {
+    // The separate dismissal is never an ordinary dialog action, login, security
+    // verification, a quota update, or a click on the contact button.
+    if (!advisory) return {quota_acknowledged:false};
+    if (!job.expectedUser || !account || job.expectedUser !== account)
+      return failure(account && job.expectedUser ? "account_mismatch" : "account_unverified",
+                     "核实原账号后才能确认沟通次数提醒。");
+    const label = text(advisoryButtons[0]);
+    if (job.quotaAdvisoryOnly === true && op === "dismiss") {
+      const proof = job.quotaAdvisory;
+      if (proof?.used !== num || proof?.remaining !== remaining || proof?.url !== url || proof?.label !== label)
+        return {quota_acknowledged:false};
+      advisoryButtons[0].click();
+      return {quota_acknowledged:true};
+    }
+    return {quota_advisory:{used:num,remaining,url,label}};
+  }
   if (savedDetail) {
     if (!account || account !== job.expectedUser)
       return failure(account ? "account_mismatch" : "account_unverified", "独立详情页无法与已核实的列表账号对应");
@@ -558,7 +621,7 @@
   const panelLines = panelText.split("\n").map(plain).filter(Boolean);
   const lines = beforeRelated(panelLines);
   const heading = lines.findIndex(line=>w.jd_headings.includes(line.replace(/[：:]$/,"")));
-  const controls = new Set([...w.start,...w.contacted,...w.expand,...w.send,...w.stay]);
+  const controls = new Set([...contactStarts,...w.contacted,...w.expand,...w.send,...w.stay]);
   const metadata = new Set([target.info.title,target.info.salary,target.info.company,target.info.city,
     target.info.degree,target.info.experience,target.info.location,...target.info.tags].filter(Boolean));
   const content = (heading < 0 ? lines : lines.slice(heading+1)).filter(line=>!controls.has(line));
@@ -600,15 +663,19 @@
     target.el.click();
     return baseline;
   }
-  const buttonInPanel = panel && first(s.start_chat,panel);
+  const panelButtons = panel ? all(s.start_chat,panel).filter(visible) : [];
   // Some templates keep the action bar just outside the detail panel.
   const buttons = all(s.start_chat).filter(visible);
-  const outside = buttons.length === 1 && !buttons[0].closest(s.panels) ? buttons[0] : null;
+  const outsideButtons = buttons.filter(el=>!el.closest(s.panels) && !el.closest(s.cards));
+  const outside = outsideButtons.length === 1 ? outsideButtons[0] : null;
   const outsideIds = new Set([outside?.dataset.encryptJobId, outside?.dataset.jobId, cardId(outside?.getAttribute("href"))]
     .filter(Boolean).map(String));
   const outsideBound = outsideIds.size === 1 && outsideIds.has(jobId);
   const onlyPanel = panel && panels.every(el => el.contains(panel) || panel.contains(el));
-  const button = buttonInPanel || (outsideBound || (onlyPanel && !duplicateTitle && !outsideIds.size) ? outside : null);
+  const detailContact = contactControls(panelButtons.length ? panelButtons :
+    (outside && (outsideBound || (onlyPanel && !duplicateTitle && !outsideIds.size)) ? [outside] : []));
+  const cardStates = new Set(sameId.map(row=>row.info.contact_state).filter(x=>x!=="missing"));
+  const cardState = cardStates.size > 1 ? "ambiguous" : ([...cardStates][0] || "missing");
   const panelCompany = candidate?.company;
   const activeIds = new Set(cards.filter(row => [row.el,row.wrapper].some(el => el.matches(s.active_card))).map(row => row.info.jobId));
   const selected = activeIds.size === 1 && activeIds.has(jobId);
@@ -675,8 +742,8 @@
     }
     return ids.size === 1 ? [...ids][0] : "";
   }
-  return operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-    receiptRecipient,verifiedFields,ambiguousButton:duplicateTitle || outsideIds.size,availabilityText:text(panel),
+  return operateDetail({detailContact,cardState,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
+    receiptRecipient,verifiedFields,availabilityText:text(panel),
     metadata:{jd_source:text(desc)?"description":"panel_text",full_text:decode(lines.join("\n")),boss_name:bossName || "",
       boss_title:boss ? text(first(s.panel_boss_title,boss)) || text(boss).split("\n").at(-1) : ""}});
 
@@ -698,7 +765,7 @@
     const jd = text(desc);
     const verified = Boolean(title && company && job.company && displayNameKey(title)===displayNameKey(job.title)
       && displayNameKey(company)===displayNameKey(job.company) && jd);
-    const button = banner && unique(".btn-startchat",banner);
+    const detailContact = contactControls(banner ? all(".btn-startchat",banner).filter(visible) : []);
     const value = (selector,scope) => scope ? text(first(selector,scope)) : "";
     const fact = key => employer ? text(first(".icon-"+key,employer)?.parentElement) : "";
     const rawSalary = value(".salary",banner);
@@ -714,8 +781,8 @@
       }
       return false;
     };
-    return operateDetail({button,verified,identityBasis:verified?"saved_link_id_title_company":"",
-      identityUnverified:!verified,jd,expandControl,clippedDescription,verifiedFields:()=>fields,ambiguousButton:true,
+    return operateDetail({detailContact,cardState:"missing",verified,identityBasis:verified?"saved_link_id_title_company":"",
+      identityUnverified:!verified,jd,expandControl,clippedDescription,verifiedFields:()=>fields,
       receiptRecipient:() => {
         const role = viewModel(banner).jobInfo;
         return role && role.encryptId === job.jobId ? role.encryptUserId : "";
@@ -724,10 +791,35 @@
         boss_name:value(".job-boss-info h2",document),boss_title:value(".job-boss-info .boss-info-attr",document)}});
   }
 
-  function operateDetail({button,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
-      receiptRecipient,verifiedFields,ambiguousButton,availabilityText,metadata}) {
+  function contactControls(nodes) {
+    const controls = [...new Set(nodes)];
+    if (controls.length !== 1) return {state:controls.length ? "ambiguous" : "missing"};
+    const button = controls[0];
+    const label = text(button);
+    const contact = exact(button,w.contacted);
+    const start = exact(button,contactStarts);
+    const disabled = button.matches(":disabled,[aria-disabled='true']");
+    return {button,label,state:contact && !start ? "contacted" :
+      start && !contact && !disabled ? "open" : "ambiguous"};
+  }
+
+  function operateDetail({detailContact,cardState,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
+      receiptRecipient,verifiedFields,availabilityText,metadata}) {
+    const {button,label,state:detailState} = detailContact;
+    // Bound evidence only. A card cannot authorize a click on a missing or
+    // disputed detail control, and stale disagreeing card/detail never sends.
+    const contactState = !verified ? "missing" :
+      cardState === "ambiguous" || detailState === "ambiguous" ||
+      cardState !== "missing" && detailState !== "missing" && cardState !== detailState ? "ambiguous" :
+      detailState === "contacted" || cardState === "contacted" ? "contacted" : detailState;
     const dialogButton = (dialog,words) => all(s.dialog_button,dialog).find(el=>visible(el) && exact(el,words));
-    const confirmedProof = word(notice,w.delivery_proof);
+    // Nested wrappers of one notice are one surface; two independent notices
+    // cannot prove the result of this contact just because one is first.
+    const evidenceRoots = notices.filter(n => word(text(n),w.delivery_proof));
+    const evidenceSurfaces = [...new Set(evidenceRoots)].filter(n =>
+      !evidenceRoots.some(other => other !== n && n.contains(other)));
+    const ambiguousReceipt = evidenceSurfaces.length > 1;
+    const confirmedProof = evidenceSurfaces.length === 1 ? word(text(evidenceSurfaces[0]),w.delivery_proof) : "";
     const proof = confirmedProof || word(notice,w.proof);
     const sentFailure = word(notice,w.failure);
     const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
@@ -735,9 +827,11 @@
     const sendEl = draft && dialogButton(draft,w.send);
     const unavailable = word(notice,w.terminal_notice) || word(notice + "\n" + availabilityText, w.unavailable);
     const reply = {verified:Boolean(verified), identity_unverified:identityUnverified,
-      button:text(button),proof:proof||"", delivery_notice:confirmedProof||"", stay:!!stayEl,
-      draft:!!sendEl, failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
-      remaining,used:num,snippet:proof ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
+      button:label || "",contact_state:contactState,proof:proof||"", delivery_notice:confirmedProof||"",
+      stay:!ambiguousReceipt && !!stayEl, draft:!ambiguousReceipt && !!sendEl,
+      failure:sentFailure||"", unavailable:unavailable||"", dialog:dialogs.length,
+      ambiguous_receipt:ambiguousReceipt,
+      remaining,used:num,snippet:proof && !ambiguousReceipt ? notice.slice(Math.max(0,notice.toLowerCase().indexOf(proof.toLowerCase())-10),
         notice.toLowerCase().indexOf(proof.toLowerCase())+100) : ""};
     // The start-chat widget is mounted outside the detail panel and has no role=dialog.
     // Its body is the user's greeting. Only its own visible heading can attest delivery.
@@ -773,13 +867,32 @@
       const props = layer.__vue__?.$props || layer.__vueParentComponent?.props;
       const bossId = props?.greetData?.encBossId;
       const witness = job.receiptTarget;
-      const attributed = Boolean(stay && verified && bossId && witness?.jobId === job.jobId &&
+      const recipientBound = Boolean(verified && bossId && witness?.jobId === job.jobId &&
         witness.bossId === bossId && receiptRecipient() === bossId);
-      return {count,title,stay,attributed};
+      const explicitControl = Boolean(unambiguous && footer &&
+        all(s.dialog_button,footer).filter(el=>shown(el) && exact(el,w.explicit_send) &&
+          !el.matches(":disabled,[aria-disabled='true']")).length === 1);
+      return {count,title,stay,attributed:Boolean(stay && recipientBound),recipientBound,explicitControl};
     }
-    if (op==="inspect_delivery") return reply;
+    if (op==="inspect_delivery") {
+      // Bounded diagnostic keys only. Do not retain any greeting, JD, or
+      // arbitrary popup text, and never turn these signals into send proofs.
+      reply.delivery_observation = {
+        surface:greet ? "portaled_greeting" : dialogs.length ? "dialog" : notices.length ? "feedback" : "none",
+        signal:greet?.attributed ? "bound_confirmation" : greet?.title ? "unbound_confirmation" :
+          greet?.explicitControl ? "unhandled_portaled_confirmation" :
+          ambiguousReceipt ? "ambiguous_delivery_notice" :
+          sentFailure ? "failure_notice" : confirmedProof ? "delivery_notice" :
+          sendEl ? (exact(sendEl,w.explicit_send) ? "explicit_confirmation" : "generic_confirmation") :
+          greet || dialogs.length ? "unidentified_dialog" : "none",
+        recipient_bound:Boolean(greet?.recipientBound), dialogs:Math.min(reply.dialog,8)
+      };
+      if (greet?.attributed) reply.receipt_binding = "begin_bound_greeting";
+      return reply;
+    }
     if (op==="dismiss") {
       // Only dismiss identified, benign acknowledgement layers. Never dismiss quotas/verification.
+      if (ambiguousReceipt) return {clicked:false,dialog:reply.dialog};
       if (greet) {
         // Before a new attempt a recognized old popup may only be closed in place.
         if (greet.stay) greet.stay.click();
@@ -806,7 +919,7 @@
       const details = verifiedFields();
       return {ready:true,jobId:job.jobId,identity_basis:identityBasis,has_more:Boolean(expandControl()),
         source_url:savedDetail ? job.source_url : source,job_title:details.job_title,jd_text:jd,account_name:account,
-        jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),...metadata,...details};
+        jd_section_found:Boolean(jd),jd_clipped:clippedDescription(),contact_state:contactState,...metadata,...details};
     }
     if (job.expectedJD && jd!==job.expectedJD) return failure("stale_job","岗位正文在决策后发生变化，需重新读取和判断");
     if ((op==="begin" || op==="send") && job.approvedFields) {
@@ -822,19 +935,19 @@
       if (expandControl() || clippedDescription()) {
         return failure("incomplete_jd","沟通前岗位描述已折叠或正文不能读全");
       }
-      if (!button && ambiguousButton) {
-        return failure("job_identity_unverified","当前沟通按钮无法唯一归属于已审核岗位");
+      if (unavailable) return {skipped:true,detail:unavailable};
+      if (contactState === "contacted") return {skipped:true, preexisting_contact:true,detail:"该岗位已沟通过"};
+      if (contactState !== "open") {
+        return failure("contact_state_unverified","当前岗位沟通按钮缺失、不可用或卡片与详情状态冲突，未发送。");
       }
-      if (unavailable || exact(button,w.contacted)) return {skipped:true,detail:unavailable || text(button)};
-      if (!button || !exact(button,w.start) || dialogs.length || greet || proof || button.matches(":disabled,[aria-disabled='true']")) {
-        return failure("selector_broken","未找到当前岗位可用的“立即沟通”按钮或被弹层遮挡");
-      }
+      if (dialogs.length || greet || proof || ambiguousReceipt)
+        return failure("selector_broken","沟通按钮被提示遮挡，未发送。");
       const bossId = receiptRecipient();
       button.click();
       return {clicked:true, receiptTarget:bossId ? {jobId:job.jobId,bossId} : null};
     }
     if (op==="send") {
-      if (sendEl && !greet && !proof && !sentFailure) {
+      if (sendEl && contactState === "open" && !greet && !proof && !sentFailure && !ambiguousReceipt) {
         const explicit_send = exact(sendEl,w.explicit_send);
         sendEl.click();
         return {clicked:true,explicit_send};
@@ -842,7 +955,7 @@
       return {clicked:false};
     }
     if (op==="stay") {
-      const el = greet ? (greet.attributed && greet.stay) : stayEl;
+      const el = ambiguousReceipt ? null : greet ? (greet.attributed && greet.stay) : stayEl;
       if (el) el.click();
       return {clicked:!!el};
     }

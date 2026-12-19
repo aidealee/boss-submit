@@ -88,6 +88,30 @@ class NewRound(unittest.TestCase):
                       "--reason", "fixture receipt")
         self.assertEqual(0, ledger.confirmed_round_success(state["round_id"]))
 
+    def test_history_is_accounting_only_except_unresolved_operation_holds(self):
+        ledger = Ledger(self.root)
+        current = {"round_id":"new", "session_id":"b", "account_name":"same"}
+        for key, status, rcpt in [
+            ("open-again","success",{"evidence_kind":"delivery_notice"}),
+            ("old-skipped","skipped",{"status":"skip","evidence_kind":"preexisting_contact"}),
+            ("old-fail","failed",{}), ("pending","unknown",{}), ("other-account","unknown",{})
+        ]:
+            ledger.record("a", {"jobId":key}, status, "APPROVE", detail="职位已关闭",
+                          operation_id="a-"+key, round_id="old", receipt=rcpt,
+                          account_name="other" if key=="other-account" else "same")
+        keys = ["open-again","old-skipped","old-fail","pending","other-account"]
+        self.assertEqual({"pending"},ledger.delivery_blocks(current, keys))
+        self.assertFalse(ledger.confirmed_job_ids(current))
+        self.assertFalse(ledger.precontact_skips(keys, current))
+        ledger.record("b", {"jobId":"open-again"}, "success", operation_id="b-open",
+                      round_id="new", receipt={"evidence_kind":"delivery_notice"})
+        ledger.record("b", {"jobId":"old-skipped"}, "skipped", operation_id="b-skip",
+                      round_id="new", receipt={"status":"skip","evidence_kind":"preexisting_contact"})
+        self.assertEqual({"open-again", "old-skipped", "pending"},ledger.delivery_blocks(current, keys))
+        self.assertEqual({"open-again"},ledger.confirmed_job_ids(current))
+        self.assertEqual(1,ledger.confirmed_round_success("new"))
+        self.assertEqual(1,ledger.confirmed_round_success("old"))
+
     def test_explicit_restart_can_use_new_profile_and_cannot_ignore_a_live_restriction(self):
         self.run_step("init", "--additional", 1)
         cp = Checkpoint(self.root)

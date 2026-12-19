@@ -115,6 +115,62 @@ class PageReceipts(unittest.TestCase):
             self.assertEqual("chat_outgoing", exported["delivered"][0]["receipt"]["evidence_kind"])
         self.assertEqual([("prior", self.fx.state["tab_id"])], self.fx.contacts())
 
+    def ready_with_owned_source(self, key):
+        # This generic serial fixture does not normally emit native ownership.
+        # Seed the explicit task-owned binding issued by the parallel sender.
+        self.fx.assess(key, category=immediate.CATEGORY)
+        self.fx.step("read")
+        cp=Checkpoint(self.fx.root)
+        cp.state["source_tabs"][str(cp.state["tab_id"])].update(borrowed=False,created_in_round=cp.state["round_id"])
+        cp.save(refresh_views=False)
+
+    def test_committed_uncertainty_keeps_bounded_structured_observation_without_counting(self):
+        self.begin("pending","next")
+        def observe(driver,job,jd):
+            driver.record_delivery_event("begin_acknowledged", {"recipient_bound":False})
+            for _ in range(17):
+                driver.record_delivery_event("after_begin",{"surface":"portaled_greeting",
+                   "signal":"unhandled_portaled_confirmation","dialogs":1,"popup_text":"private greeting"})
+            return {"status":"unknown","detail":"Fixture result without delivery"}
+        self.ready_with_owned_source("pending")
+        with patch.object(serial.OfflineDriver,"deliver",observe):
+            self.assertEqual("unknown",self.fx.step("decide")["status"])
+        key=self.fx.state["results"][-1]["operation_id"]
+        receipt=self.ledger.get_operation(key)["receipt"]
+        self.assertEqual(["begin_acknowledged","after_begin"],[r["stage"] for r in receipt["delivery_observations"]])
+        self.assertNotIn("private greeting",repr(receipt))
+        self.assertEqual(0,self.ledger.confirmed_round_success(self.fx.state["round_id"]))
+
+    def test_durable_same_attempt_bound_receipt_survives_interrupt_and_reconciles_once(self):
+        self.begin("pending","next")
+        source=serial.OfflineDriver.deliver
+        def interrupted(driver,job,jd):
+            source(driver,job,jd)
+            driver.record_delivery_event("begin_acknowledged", {"recipient_bound":True})
+            proof="已向BOSS发送消息"
+            driver.record_delivery_event("bound_delivery_observed",{},
+                  receipt={"status":"success","evidence_kind":"delivery_notice","detail":proof,"evidence":proof})
+            raise KeyboardInterrupt
+        self.ready_with_owned_source("pending")
+        with patch.object(serial.OfflineDriver,"deliver",interrupted), self.assertRaises(KeyboardInterrupt):
+            self.fx.step("decide")
+        cp=Checkpoint(self.fx.root)
+        op=cp.state["inflight"]["operation_id"]
+        self.assertIsNone(self.ledger.get_operation(op))
+        self.assertEqual(0,self.ledger.confirmed_round_success(cp.state["round_id"]))
+        previous=cp.state["inflight"]["guarded_delivery_receipt"]["source_tab_id"]
+        cp.state["inflight"]["guarded_delivery_receipt"]["source_tab_id"]=previous+1
+        cp.save(refresh_views=False)
+        self.assertIn("未核实",self.plain_reconcile("--job-id","pending","--operation-id",op)["detail"])
+        self.assertIsNone(self.ledger.get_operation(op))
+        cp.state["inflight"]["guarded_delivery_receipt"]["source_tab_id"]=previous
+        cp.save(refresh_views=False)
+        got=self.plain_reconcile("--job-id","pending","--operation-id",op)
+        self.assertEqual(1,got["round_confirmed"])
+        self.assertTrue(self.ledger.get_operation(op)["receipt"]["recovered_original_observation"])
+        self.assertEqual(1,self.plain_reconcile("--job-id","pending","--operation-id",op)["round_confirmed"])
+        self.assertEqual(["pending"],[key for key,_ in self.fx.contacts()])
+
     def test_older_finished_send_resumes_without_click_or_inbox(self):
         self.fx.site.weak_receipts.add("prior")
         self.begin("prior","next")

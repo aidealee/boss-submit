@@ -1,5 +1,7 @@
 """Google Chrome Kimi WebBridge client for the local BOSS page instructions."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -12,7 +14,19 @@ from urllib.parse import urljoin, parse_qs, parse_qsl, quote, urlencode, urlspli
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from policy import search_city_code
-from storage import check_stop_requested
+from storage import StopRequested, check_stop_requested
+
+
+_REHEARSAL_NO_NETWORK = ContextVar("boss_rehearsal_no_network", default=False)
+
+
+@contextmanager
+def noncontact_rehearsal():
+    bound = _REHEARSAL_NO_NETWORK.set(True)
+    try:
+        yield
+    finally:
+        _REHEARSAL_NO_NETWORK.reset(bound)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +44,7 @@ CHROME_KIND_JS = r"""(() => {
 COMMANDS = {"navigate", "list_tabs", "list_browser_tabs", "attach_tab", "evaluate", "snapshot", "screenshot", "mouse_click",
             "close_tab", "finish_browser_work", "mark_tab"}
 OPERATIONS = set("inspect filter_state filter_choose cards scroll restore_list locate select detail expand inspect_delivery begin send stay dismiss".split())
+_NATIVE_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*~?")
 
 
 class BrowserError(RuntimeError):
@@ -238,6 +253,7 @@ class Browser:
         if expected_url and not self.expected_url:
             raise BrowserError("wrong_landing","已保存的目标页不属于 BOSS 职位列表，请恢复任务")
         self.timing = self.plan["timing"]
+        self.listing_can_consume_keep = False
         self.identified = False
         self.identity_source = None
         self.identity_tab = None
@@ -265,6 +281,8 @@ class Browser:
         self.endpoint = f"http://127.0.0.1:{parts.port}"
 
     def _request(self, route, payload=None, timeout=44):
+        if _REHEARSAL_NO_NETWORK.get():
+            raise BrowserError("rehearsal_no_browser", "非接触演练不连接 Chrome Kimi WebBridge。")
         stop = getattr(self, "discovery_stop", None)
         if getattr(self, "review_tab", None) is not None and stop is not None:
             # Identity checks and retried commands also cross the private tab lease.
@@ -319,6 +337,8 @@ class Browser:
         if not info.get("tab_id_arg"):
             raise BrowserError("bridge_error", "当前连接不支持指定标签页，无法确保所有操作在求职专用页内执行")
         self.lifecycle = info.get("capabilities", {}).get("tab_lifecycle") == 1
+        # This build does not expose a dependable before-close retention check.
+        self.listing_can_consume_keep = info.get("extension_version") == "2.0.43"
         # These builds omit "keep" only for unmarked tabs. Recheck the version
         # after reconnects before interpreting missing markers as disposable.
         self.known_keep_metadata = self.lifecycle and info.get("extension_version") in {"2.0.37", "2.0.40"}
@@ -341,7 +361,10 @@ class Browser:
     def _confirm_browser(self):
         # Cache only the tab address. Read brand evidence again after each reconnect or new command.
         worker_tab = getattr(self, "review_tab", None)
-        cached_tab = self.identity_tab
+        excluded = getattr(self,"never_probe_tabs",())
+        cached_tab = self.identity_tab if self.identity_tab not in excluded and not self.listing_can_consume_keep else None
+        if self.tab_id in excluded or worker_tab in excluded:
+            raise BrowserError("wrong_landing","待核保留标签不能用于浏览器识别或读岗。")
         if worker_tab is not None or self.tab_id is not None:
             # An existing session-bound tab can witness its own browser without
             # an extra list/attach on a second session. A child never probes another tab.
@@ -366,15 +389,17 @@ class Browser:
             brand = (reply.get("data") or {}).get("value") if reply.get("ok") else None
         else:
             brand = self._tab_brand(cached_tab) if cached_tab is not None else None
-        if worker_tab is None and brand not in ("chrome", "other"):
-            # Some HTTPS pages can hide client hints. Try another visible page
-            # before relying on host evidence. A detached witness can be reattached.
+        if (worker_tab is None and brand not in ("chrome", "other")
+                and not self.listing_can_consume_keep):
+            # Never borrow an unrelated website for browser identification.
+            # On builds that can consume retention, use only the existing
+            # Windows peer check below when the bound tab supplied no brand.
             unbranded_tab = (self.tab_id if self.tab_id is not None else cached_tab) if brand == "unbranded" else None
             self.identity_tab = None
             tabs = self._identity_command("list_browser_tabs", {}).get("tabs", [])
             candidates = [t for t in tabs if type(t.get("tabId")) is int and
-                          urlsplit(t.get("url") or "").scheme == "https"]
-            candidates.sort(key=lambda t: (not bool(self._page_key(t["url"])), not t.get("active")))
+                          t["tabId"] not in excluded and self._page_key(t.get("url")) and not t.get("keep")]
+            candidates.sort(key=lambda t: not t.get("active"))
             for tab in candidates:
                 tid = tab["tabId"]
                 if tid == unbranded_tab:
@@ -395,7 +420,18 @@ class Browser:
                 raise BrowserError("bridge_error", "WebBridge 当前连接的浏览器不是 Google Chrome，请检查扩展所连接的浏览器")
             raise BrowserError("bridge_error", "无法核实 Google Chrome 身份。请在连接扩展的 Chrome 中打开 BOSS 直聘 HTTPS 职位页后重试")
 
-    def check(self):
+    def _command_identity(self, action, passive):
+        # Ordinary brand checks can attach/evaluate a page and consume its handoff.
+        # An inventory must never change the state it is trying to observe.
+        if (passive or getattr(self, "host_identity_only", False)
+                or self.listing_can_consume_keep and action in {"list_tabs", "list_browser_tabs", "finish_browser_work"}):
+            if not self._native_witness():
+                raise BrowserError("bridge_error", "无法在不触碰页面的情况下核实 Chrome，原页和断点保留。")
+            self.identity_source = "windows_peer"
+        else:
+            self._confirm_browser()
+
+    def check(self, *, action=None, passive=False):
         try:
             try:
                 info = self._request("/status", timeout=3)
@@ -404,7 +440,7 @@ class Browser:
                     raise
                 info = self._recover_endpoint()
             self._check_extension(info)
-            self._confirm_browser()
+            self._command_identity(action, passive)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
             raise BrowserError("bridge_error", f"无法识别 Chrome 的 WebBridge 服务：{err}") from err
         self.identified = True
@@ -412,7 +448,12 @@ class Browser:
                                                  "extension_connected","capabilities","tab_id_arg")}
         return dict(result, chrome_identity=self.identity_source)
 
-    def _command(self, action, args=None, *, read_only=False, page_guarded=False):
+    def _command(self, action, args=None, *, read_only=False, page_guarded=False, before_dispatch=None, passive=False):
+        if passive and action not in {"list_tabs", "list_browser_tabs"} and not (
+                before_dispatch and (action == "finish_browser_work" and set(args or {}) == {"workId"}
+                    and args["workId"] or action == "mark_tab" and set(args or {}) == {"tabId", "keep"}
+                    and type(args["tabId"]) is int and args["tabId"] > 0 and args["keep"] == "handoff")):
+            raise ValueError("无页面探测模式仅允许读清单、带前置核验的原生交接保留或工作段收尾。")
         # An already submitted greeting still needs its receipt and durable outcome.
         if not getattr(self, "attempted", False):
             check_stop_requested()
@@ -424,7 +465,10 @@ class Browser:
                 raise BrowserError("wrong_landing", "分身只能在其登记的标签内执行读岗指令")
         freshly_checked = not self.identified
         if freshly_checked:
-            self.check()
+            if passive or action in {"list_tabs", "list_browser_tabs", "finish_browser_work"}:
+                self.check(action=action, passive=passive)
+            else:
+                self.check()
         attempts = self.timing["read_attempts"] if read_only or action in {"list_tabs","list_browser_tabs","snapshot"} else 1
         for attempt in range(attempts):
             cancel = getattr(self, "discovery_stop", None)
@@ -436,7 +480,9 @@ class Browser:
                 if not freshly_checked or attempt:
                     self._check_extension(self._request("/status", timeout=3))
                     if not (action == "evaluate" and page_guarded):
-                        self._confirm_browser()
+                        self._command_identity(action, passive)
+                if before_dispatch:
+                    before_dispatch()
                 response = self._request("/command", {"session":self.session,"action":action,"args":args or {}})
                 error = response.get("error") or {}
                 temporary = isinstance(error,dict) and error.get("code") in {"timeout","command_timeout","transport_error"}
@@ -444,6 +490,8 @@ class Browser:
                     time.sleep(self.timing["panel_poll_seconds"])
                     continue
                 break
+            except StopRequested:
+                raise
             except (OSError, ValueError, subprocess.SubprocessError) as err:
                 if attempt+1 == attempts or isinstance(err, HTTPError) and err.code < 500:
                     raise BrowserError("bridge_error", f"WebBridge {action} 通信中断：{err}") from err
@@ -484,9 +532,17 @@ class Browser:
         native = self.identity_source == "windows_peer" and self._native_witness()
         inputs = ",".join(json.dumps(item, ensure_ascii=False) for item in (self.plan, name, parameters))
         code = f"{self.runtime}({inputs}, {CHROME_KIND_JS}, {json.dumps(native)})"
+        guard = getattr(self, "before_contact_mutation", None) if name in {"begin", "send"} else None
+        def checked_contact():
+            try:
+                guard()
+            except (StopRequested, BrowserError):
+                if name == "begin":
+                    self.attempted = False  # This request did not reach the bridge.
+                raise
         result = self._command("evaluate", {"tabId":self.tab_id,"code":code},
                                read_only=name in {"inspect","filter_state","cards","detail","inspect_delivery"},
-                               page_guarded=True).get("value")
+                               page_guarded=True, **({"before_dispatch":checked_contact} if guard else {})).get("value")
         if not isinstance(result, dict):
             raise BrowserError("bridge_error", f"本地指令 {name} 返回格式异常")
         if result.get("error"):
@@ -499,12 +555,42 @@ class Browser:
             if before_page_action:
                 before_page_action()
         result = self._observe(name,arg)
+        advisory = result.get("quota_advisory")
+        if advisory and name != "dismiss":
+            self._delivery_event("quota_observed", {"label":advisory.get("label")})
+        predelivery = getattr(self, "predelivery_quota_guard", None)
+        in_delivery = getattr(self, "_delivery_ack_quota", False)
+        if (advisory and name != "dismiss" and
+                (in_delivery or predelivery and predelivery(advisory))):
+            # First observation performed none of the requested original action.
+            # The click is single, bound to this observed advisory and target tab;
+            # the original operation cannot proceed unless the advisory disappears.
+            if (self.borrowed_tab is not None or not self.expected_user
+                    or not (self.expected_url or getattr(self, "_active_saved_url", None))):
+                raise BrowserError("comm_limit", "提示页未登记为本次已核账号的专用页，未点击。")
+            owned = self._owned_tab()
+            if not owned or owned.get("borrowed") is not False or owned.get("keep"):
+                raise BrowserError("comm_limit", "提示页非可核实的原任务页或已保留，未点击。")
+            if not in_delivery and not predelivery(advisory):
+                raise BrowserError("comm_limit", "原已审任务页或暂停状态已变化，未点击提醒。")
+            ack = self._observe("dismiss", {**(arg or {}), "quotaAdvisoryOnly":True, "quotaAdvisory":advisory})
+            if not ack.get("quota_acknowledged"):
+                raise BrowserError("comm_limit", "未确认可安全关闭的沟通次数提醒，未继续。")
+            self._delivery_event("quota_acknowledged", {"label":advisory.get("label")})
+            result = self._observe(name,arg)
+            if (not in_delivery and not (result.get("quota_advisory") or result.get("quota_notice") or result.get("weak"))
+                    and (observed := getattr(self,"after_predelivery_quota",None))):
+                observed(advisory)
+        if result.get("quota_advisory"):
+            raise BrowserError("comm_limit", "沟通次数提醒仍可见，未重复点击。")
         if not (result.get("weak") or result.get("quota_notice")):
             return result
         # The page guard returns before any action. A persistent notice is left
         # open and the only verification before a blocked command is a read.
         time.sleep(self.timing["panel_poll_seconds"])
         def check_notice(page):
+            if page.get("quota_advisory"):
+                raise BrowserError("comm_limit", "沟通次数提醒需在已核实的原任务页确认。")
             if page.get("quota_notice"):
                 raise BrowserError("comm_limit",page["quota_notice"])
             if page.get("weak"):
@@ -625,19 +711,23 @@ class Browser:
             return False
 
         def disposable(tab):
-            # An owned, unmarked, verified task page can be the foreground page at a switch.
-            foreground_owned = tab.get("active") is True and bool(source.get("created_in_round"))
             return (tab.get("tabId") == tid and tab.get("borrowed") is False
-                    and (tab.get("active") is False or foreground_owned)
+                    and tab.get("active") is False
                     and (self.known_keep_metadata or "keep" in tab) and not tab.get("keep")
                     and self._page_key(tab.get("url")) == url)
 
         def still_idle():
-            return any(disposable(tab) for tab in self._command("list_tabs").get("tabs", []))
+            rows = self._command("list_browser_tabs", passive=True).get("tabs", [])
+            return (any(row.get("tabId") == tid and row.get("active") is False
+                        and self._page_key(row.get("url")) == url for row in rows)
+                    and any(disposable(tab) for tab in self._command("list_tabs", passive=True).get("tabs", [])))
 
         owned = self._command("list_tabs").get("tabs")
         if not isinstance(owned, list):
             raise BrowserError("bridge_error", "无法核实本会话的标签列表。")
+        if self.listing_can_consume_keep and any(tab.get("tabId") == tid for tab in owned):
+            # Neither an apparently blank keep nor another inspect is proof at close time.
+            return False
         if not any(disposable(tab) for tab in owned):
             if source.get("created_in_round") and all(tab.get("tabId") != tid for tab in owned):
                 # A previous close may have succeeded just before checkpointing.
@@ -1528,7 +1618,8 @@ class Browser:
     def saved_detail_url(job):
         """Only a canonical job ID witnessed in the saved card's own link is reusable."""
         href, key = job.get("href"), job.get("jobId")
-        if not isinstance(href, str) or not href or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        if (not isinstance(href, str) or not href or not isinstance(key, str)
+                or not (_NATIVE_JOB_ID.fullmatch(key) or re.fullmatch(r"[_-][A-Za-z0-9_-]*", key))):
             return ""
         try:
             url = urlsplit(urljoin("https://www.zhipin.com", href))
@@ -1537,6 +1628,14 @@ class Browser:
         if url.scheme != "https" or url.netloc != "www.zhipin.com" or url.path != f"/job_detail/{key}.html":
             return ""
         return urlunsplit((url.scheme, url.netloc, url.path, "", ""))
+
+    @staticmethod
+    def can_route_job_id(job):
+        key = job.get("jobId")
+        # Keep the opaque suffix, and accept it only for the same job's
+        # canonical native card link, never from a rewritten command or URL.
+        return bool(isinstance(key, str) and _NATIVE_JOB_ID.fullmatch(key)
+                    and (not key.endswith("~") or Browser.saved_detail_url(job)))
 
     def read_saved_detail(self, job):
         return self._visit_saved_detail(job)
@@ -1700,8 +1799,48 @@ class Browser:
             summary["cleanup_note"] = "岗位已核验，WebBridge 仍有未收起的任务页"
         return summary
 
+    def _delivery_event(self, stage, details, *, receipt=None):
+        record = getattr(self, "record_delivery_event", None)
+        if record:
+            record(stage, details, receipt=receipt)
+
+    def acknowledge_quota_advisory(self, label):
+        """Inspect and (only if requested) dismiss the exact current soft prompt."""
+        tab = self._owned_tab()
+        if (not tab or tab.get("borrowed") is not False or tab.get("keep")
+                or not self.expected_user or not self.expected_url):
+            raise BrowserError("account_unverified","当前页不是同账号已核实且未受保留限制的原任务页。")
+        args = {"identityOnly":True}
+        first = self._observe("inspect", args)
+        advisory = first.get("quota_advisory")
+        if first.get("weak"):
+            raise BrowserError("risk_control", "平台提示：" + first["weak"])
+        if first.get("quota_notice"):
+            raise BrowserError("comm_limit", first["quota_notice"])
+        if not advisory:
+            return {"quota_acknowledged":False,"reason":"no_visible_soft_advisory"}
+        if advisory.get("label") != label:
+            return {"quota_acknowledged":False,"reason":"button_label_does_not_match"}
+        if (advisory.get("used"),advisory.get("remaining")) != (120,30):
+            return {"quota_acknowledged":False,"reason":"soft_counts_do_not_match"}
+        response = self._observe("dismiss", {"quotaAdvisoryOnly":True,"quotaAdvisory":advisory})
+        if response.get("quota_acknowledged") is not True:
+            return {"quota_acknowledged":False,"reason":"prompt_changed_before_ack"}
+        after = self._observe("inspect", args)
+        if after.get("weak"):
+            raise BrowserError("risk_control","平台提示："+after["weak"])
+        if after.get("quota_advisory") or after.get("quota_notice"):
+            raise BrowserError("comm_limit","当前提醒仍在，未重复点击。")
+        self._check_bound_account(after.get("user"))
+        if after.get("user") != self.expected_user:
+            raise BrowserError("account_unverified","点击后未确认回到原账号的任务页面。")
+        return {"quota_acknowledged":True,"label":label}
+
     def deliver(self, job, jd):
         self.attempted = False
+        # Only the authenticated sender's original delivery operation may
+        # dismiss this advisory. Read-only and worker operations cannot click.
+        self._delivery_ack_quota = getattr(self, "review_tab", None) is None
         try:
             if job.get("recheck_detail_url"):
                 if jd.get("detail_url") != self.saved_detail_url(job) or jd.get("identity_basis") != "saved_link_id_title_company":
@@ -1711,6 +1850,8 @@ class Browser:
         except BrowserError as err:
             err.attempted = self.attempted
             raise
+        finally:
+            self._delivery_ack_quota = False
 
     def _deliver(self, job, jd):
         if not getattr(self, "_active_saved_url", None):
@@ -1742,8 +1883,7 @@ class Browser:
             raise BrowserError("job_identity_unverified","当前详情已无法归属至已审核的岗位")
         if start.get("unavailable"):
             return {"status": "skip", "detail": start["unavailable"]}
-        if start.get("button") in self.plan["words"]["contacted"]:
-            return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": "该岗位已沟通过"}
+        self._delivery_event("before_begin", start.get("delivery_observation") or {})
         for _ in range(self.timing["max_popup_layers"]):
             if not start.get("dialog"):
                 break
@@ -1755,6 +1895,21 @@ class Browser:
                 raise BrowserError("job_identity_unverified","关闭提示后无法确认原岗位详情")
         if start.get("proof"):
             raise BrowserError("selector_broken","现场仍有旧的送达提示，无法归属于当前岗位")
+        if start.get("unavailable"):
+            return {"status": "skip", "detail": start["unavailable"]}
+        # Older fixtures/adapters may only provide the exact visible button label.
+        # A structured ambiguous/missing reading is never overridden by that label.
+        label = start.get("button")
+        contact_state = start.get("contact_state")
+        if contact_state is None:
+            if label in self.plan["words"]["contacted"]:
+                contact_state = "contacted"
+            elif label in {*self.plan["words"]["start"], "立刻沟通", "立即沟通"}:
+                contact_state = "open"
+        if contact_state == "contacted":
+            return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": "该岗位已沟通过"}
+        if contact_state != "open":
+            raise BrowserError("contact_state_unverified", "当前岗位沟通按钮缺失、不可用或卡片与详情状态冲突，未发送。")
         before_contact = getattr(self, "before_contact", None)
         if before_contact:
             before_contact()
@@ -1767,13 +1922,14 @@ class Browser:
             raise
         if action.get("skipped"):
             self.attempted = False
-            if action.get("detail") in self.plan["words"]["contacted"]:
+            if action.get("preexisting_contact") or action.get("detail") in self.plan["words"]["contacted"]:
                 return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": action["detail"]}
             return {"status":"skip","detail":action["detail"]}
         if not action.get("clicked"):
             self.attempted = False
             raise BrowserError("stale_job","点击前的岗位身份核验未通过")
         arg["receiptTarget"] = action.get("receiptTarget")
+        self._delivery_event("begin_acknowledged", {"recipient_bound":bool(arg["receiptTarget"])})
         sent = False
         clicked_send = False
         weak_receipt = None
@@ -1786,18 +1942,30 @@ class Browser:
                     outcome = {"remaining":None,"used":None}
                     break
                 raise
+            self._delivery_event("after_begin", {**(outcome.get("delivery_observation") or {}),
+                                                  "panel_verified":bool(outcome.get("verified"))})
             if not outcome.get("verified") and (clicked_send or weak_receipt):
                 break
             if not outcome.get("verified"):
                 return {"status":"unknown","detail":"点击后岗位面板变化，无法归属送达证据"}
+            if outcome.get("ambiguous_receipt"):
+                return {"status":"unknown","evidence_kind":"multiple_receipt_surfaces",
+                        "detail":"已点击本岗位，但出现多个彼此独立的送达提示，无法唯一归属、保留待核"}
             if outcome.get("failure"):
+                if outcome.get("delivery_notice"):
+                    return {"status":"unknown","evidence_kind":"conflicting_notices",
+                            "detail":"已点击本岗位，但同时显示送达和失败提示，保留待核、不重发"}
                 return {"status":"failed","detail":outcome["failure"]}
-            if outcome.get("unavailable"):
-                return {"status":"skip","detail":outcome["unavailable"]}
+            if outcome.get("unavailable") and not (outcome.get("delivery_notice") and
+                    outcome.get("receipt_binding") == "begin_bound_greeting" and arg["receiptTarget"]):
+                return {"status":"unknown","evidence_kind":"post_click_unavailable",
+                        "detail":"已点击本岗位，但随后岗位不可用且无独立送达回执，保留待核、不重发"}
             if outcome.get("delivery_notice"):
                 evidence = outcome.get("snippet") or outcome["delivery_notice"]
                 receipt = {"status":"success", "detail":evidence, "evidence":evidence, "evidence_kind":"delivery_notice",
                            "remaining":outcome["remaining"], "used":outcome["used"]}
+                if outcome.get("receipt_binding") == "begin_bound_greeting" and arg["receiptTarget"]:
+                    self._delivery_event("bound_delivery_observed", {},receipt=receipt)
                 # A later platform or page error must not erase an observed receipt.
                 try:
                     if outcome.get("stay"):
@@ -1809,9 +1977,10 @@ class Browser:
                 return receipt
             evidence = outcome.get("snippet")
             kind = "contextual_notice"
-            if outcome["button"] in self.plan["words"]["contacted"]:
+            if (outcome.get("contact_state") == "contacted" or
+                    outcome.get("contact_state") is None and outcome["button"] in self.plan["words"]["contacted"]):
                 kind = "contact_transition"
-                evidence = "目标岗位沟通按钮从立即沟通变为"+outcome["button"]
+                evidence = "目标岗位沟通状态变为已沟通；没有独立送达回执"
             elif outcome.get("stay") and not evidence:
                 kind = "stay_dialog"
                 evidence = "当前岗位出现“留在此页”提示，尚无消息已发送回执"
@@ -1824,6 +1993,8 @@ class Browser:
                 submit = self._op("send",arg)
                 sent = bool(submit.get("clicked"))
                 clicked_send = sent and bool(submit.get("explicit_send"))
+                self._delivery_event("confirmation_action", {"click_acknowledged":sent,
+                                                             "explicit_control":clicked_send})
                 if sent:
                     deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
             if time.monotonic()>=deadline:
@@ -1841,6 +2012,7 @@ class Browser:
             evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"
             return {"status":"unknown","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",
                     "remaining":outcome["remaining"],"used":outcome["used"]}
+        self._delivery_event("observation_ended_without_receipt", {})
         return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系"}
 
     def finish(self, work_id=None, handoff=False):

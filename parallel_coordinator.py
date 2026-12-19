@@ -2,7 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from copy import deepcopy
+from datetime import datetime
+import json
 from threading import Event
+from time import time
+from urllib.parse import urlsplit
 
 from browser import BrowserError, review_fingerprint, same_reviewed_job
 import full_jd
@@ -10,7 +14,7 @@ import parallel_lanes
 import source_lifecycle
 from round_plan import recommendation_keys, recommendation_replacements_left, reserve_recommendation, source_query
 import tiers
-from storage import check_stop_requested
+from storage import check_stop_requested, read_json
 
 
 LOCAL_STOPS = parallel_lanes.LOCAL_STOPS | {"incomplete_jd", "stale_job", "job_identity_unverified", "page_timeout"}
@@ -21,7 +25,7 @@ def enabled(state):
     return "subagent_count" in plan or plan.get("parallel_pages", 1) > 1
 
 
-def next_step(state):
+def next_step(state, *, flow=None):
     phase = state.get("phase")
     if state.get("subagent_wave"):
         if state.get("inflight"):
@@ -40,6 +44,8 @@ def next_step(state):
     if phase == "parallel_wait":
         if _replacement_parents(state) or _capacity_waiters(state):
             return "subagent-dispatch" if state["round_plan"].get("subagent_count") else "parallel-discover"
+        if _rotation_parents(state, flow=flow):
+            return "recheck-source-slots"
         if state["cross_page"].get("recommendation_only"):
             return "revisit-source"
         if state["cross_page"].get("deferred_keywords"):
@@ -77,19 +83,23 @@ def source_yields(state):
             results[kw]["tier_matches"][candidate["tier"]] += 1
     for kw, row in results.items():
         row["distinct_reviewed_employers"] = len(employers[kw])
+        held = lanes[kw].get("stale_buffer", {}).get("held")
+        if held:
+            row["waiting_for_resighting"] = len(held)
         if "reader_events" in lanes[kw]:
             row["reader_events"] = dict(lanes[kw]["reader_events"])
     return list(results.values())
 
 
-def summary(state):
+def summary(state, *, flow=None):
     pool = state.get("parallel", {})
     native = {}
     if state["round_plan"].get("subagent_count"):
         wave = state.get("subagent_wave") or {}
         native = {"subagent_count": state["round_plan"]["subagent_count"],
                   "agents": dict(pool.get("registered_agents") or pool.get("agents", {})), "wave_id": wave.get("id"),
-                  "assigned_slots": [t["slot"] for t in wave.get("tickets", [])]}
+                  "assigned_slots": [t["slot"] for t in wave.get("tickets", [])],
+                  "draining": wave.get("draining")}
     if (state["cross_page"].get("recommendation_only") or len(recommendation_keys(state["round_plan"])) > 1):
         from insights import recommendation_coverage
         native["recommendation_coverage"] = recommendation_coverage(state)
@@ -97,18 +107,23 @@ def summary(state):
     if scope.get("recommendation_only"):
         from insights import recommendation_rotation
         native["recommendation_rotation"] = recommendation_rotation(state)
+        recheck = _rotation_parents(state, flow=flow)
+        if recheck:
+            native["source_slot_recheck"] = {"step":"recheck-source-slots","retired_tab_ids":sorted(recheck)}
     return {**native, "parallel_pages": state["round_plan"]["parallel_pages"],
             "safety_incidents": list(_incidents(pool)),
             "pending_review_ids": list(pool.get("pending_reviews", {})),
             "source_yields": source_yields(state),
             "sources": [{"keyword": kw, "status": lane["status"], "reason": lane.get("reason"),
                          "tab_id": (lane.get("target") or {}).get("tab_id"),
+                         "tab_binding": ("unbound" if not lane.get("target") else "released"
+                                         if lane["target"].get("released") else "saved_not_live_checked"),
                          "seen": len(lane.get("seen_ids", [])), "pending_cards": len(lane.get("pending", []))}
                         for kw, lane in pool.get("lanes", {}).items()]}
 
 
 def _result(flow):
-    result = {"next": flow.next_step(), "phase": flow.s["phase"], "parallel": summary(flow.s),
+    result = {"next": flow.next_step(), "phase": flow.s["phase"], "parallel": summary(flow.s, flow=flow),
               **flow.target_progress()}
     if flow.s["phase"] == "judgment":
         result.update(flow.read_output())
@@ -137,8 +152,9 @@ def begin(flow):
 
 def _params(flow, lane):
     s = flow.s
+    kept = s.get("archived_receipt_hold")
     return dict(profile=flow.profile, plan=s["round_plan"], filters=flow.page_filters(lane["keyword"]),
-                account=s["account_name"], daemon_url=flow.args.daemon_url,
+                account=s["account_name"], daemon_url=flow.args.daemon_url, protected_tabs=(kept["tab_id"],) if kept else (),
                 session=s["bridge_session"], round_id=s["round_id"])
 
 
@@ -155,6 +171,503 @@ def _sources(state):
     return sources
 
 
+def _deferred_audit_receipt(state, key, row, case):
+    """Bind an audit already completed for this exact candidate and original source."""
+    import execution_roles as roles
+    grant = state.get("execution_grant") or {}
+    plan = state.get("cross_page") or {}
+    review = state.get("jd_reviews", {}).get(key) or {}
+    origin = review.get("review_source") or {}
+    source_id = (row or {}).get("source_tab_id")
+    sources = {**state.get("superseded_source_tabs", {}), **state.get("source_tabs", {})}
+    source = sources.get(str(source_id)) or {}
+    account, bridge = state.get("account_name"), state.get("bridge_session")
+    reader, wave = review.get("agent_id"), review.get("wave_id")
+    verdict = case.get("verdict")
+    if (not row or row.get("status") != "ready" or type(source_id) is not int or source_id <= 0
+            or not account or not bridge or not state.get("round_id") or not state.get("session_id")
+            or not roles.operational(state) or grant.get("authority_model") != "workflow_only"
+            or grant.get("round_id") != state["round_id"]
+            or grant.get("session_id") != state["session_id"] or not reader or not wave
+            or reader in roles.role_ids(state) or review.get("status") != "approved"
+            or review.get("jobId") != key or row.get("job", {}).get("jobId") != key
+            or (row.get("jd") or {}).get("jobId") != key or not (row.get("jd") or {}).get("jd_text")
+            or (row.get("decision") or {}).get("decision") != "APPROVE"
+            or (row.get("decision") or {}).get("tier") != row.get("tier")
+            or row.get("tier") not in plan.get("tiers", ())
+            or source.get("tab_id") != source_id or source.get("borrowed") is not False
+            or source.get("created_in_round") != state["round_id"] or source.get("session") != bridge
+            or not source.get("url") or "keyword" not in source
+            or any(item.get("source_tab_id") != source_id or item.get("source_url") != source["url"]
+                   for item in (row, row["job"], review, origin))
+            or any(item.get("account_name") != account or item.get("bridge_session") != bridge
+                   or "keyword" not in item or (item["keyword"] or "") != (source["keyword"] or "")
+                   for item in (row, origin))
+            or not case.get("request") or not case.get("auditor_id")
+            or case["auditor_id"] != (grant.get("auditor") or {}).get("agent_id")
+            or verdict not in {"APPROVE", "HOLD", "REJECT"}
+            or case.get("tier") != (row["tier"] if verdict == "APPROVE" else None)
+            or not isinstance(case.get("reason"), str) or not case["reason"].strip()
+            or case.get("fingerprint") != roles._candidate_fingerprint(state, key, row, reader, wave)
+            or case.get("digest") != roles._public_audit_digest(case)):
+        return None
+    return {"request":case["request"], "digest":case["digest"], "source_tab_id":source_id}
+
+
+def _defer_logged(flow, key, hold, tier):
+    """Older checkpoints need the exact native deferral event as corroboration."""
+    # Existing audit requests can have been recorded long before the source retires.
+    # Match the native event and current session, never historical eligibility.
+    try:
+        with (flow.root / "run.jsonl").open(encoding="utf-8") as log:
+            entries = (json.loads(line) for line in log
+                       if key in line and "delivery_deferred_for_discovery" in line)
+            rows = [r for r in entries if r.get("event") == "delivery_deferred_for_discovery"
+                    and r.get("session_id") == flow.s["session_id"] and r.get("jobId") == key]
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return False
+    return (len(rows) == 1 and rows[0].get("tier") == tier
+            and all(k in rows[0] and rows[0][k] == hold[k] for k in ("kind", "keyword", "reason")))
+
+
+def _released_deferred_audit(flow, state, key, row, case):
+    # This is only a page-dependency classification, not a witness substitution,
+    # eligibility decision, or permission to retry a delivery.
+    plan = state.get("cross_page") or {}
+    hold = plan.get("refill_deferred", {}).get(key) or {}
+    if (flow is None or not plan.get("recommendation_only")
+            or not (plan.get("static_quota") or {}).get("protected_tiers")
+            or hold.get("kind") not in {"priority_hold", "quota_hold"}
+            or "keyword" not in hold or hold["keyword"] is not None
+            or not isinstance(hold.get("reason"), str) or not hold["reason"].strip()
+            or not row or row.get("tier") in plan["static_quota"]["protected_tiers"]
+            or state.get("inflight") or state.get("parallel", {}).get("pending_reviews")
+            or plan.get("retry") or plan.get("early_delivery") or state.get("drain_approved")
+            or key in state.get("jd_batch_reviews", {}) or key in plan.get("unread", {})
+            or any(j.get("jobId") == key for j in state.get("queue", ()))
+            or read_json(flow.root / "batch_delivery_stop.json")):
+        return False
+    if (flow.ledger.get_operation(tiers.operation_id(state,key))
+            or flow.ledger.delivery_blocks(state,(key,))):
+        return False
+    if "audit_receipt" in hold and hold["audit_receipt"] is None:
+        from audit_duplicates import verified_duplicate_deferral
+        return verified_duplicate_deferral(flow,state,key,row,case,hold)
+    receipt = _deferred_audit_receipt(state, key, row, case)
+    if not receipt:
+        return False
+    if "audit_receipt" in hold:
+        return hold["audit_receipt"] == receipt
+    return _defer_logged(flow,key,hold,row["tier"])
+
+
+def _closed_audit_case(state,case):
+    import execution_roles as roles
+    if case.get("verdict") not in {"APPROVE","HOLD","REJECT"}:
+        return False
+    try:
+        if case.get("auditor_id") != roles._bound(state)["auditor"]["agent_id"]:
+            return False
+        if roles.operational(state):
+            return bool(case.get("digest") == roles._public_audit_digest(case) and roles._witnessed(state,case))
+        return not case.get("digest")
+    except (roles.ExecutionDenied,KeyError,TypeError):
+        return False
+
+
+def _rotation_audit_tabs(state, *, flow=None):
+    """An unsettled audit still owns its exact source, even across a retry."""
+    pending = set()
+    candidates = state.get("cross_page", {}).get("candidates", {})
+    for key, case in state.get("execution_audits", {}).items():
+        if not case.get("request") or _closed_audit_case(state,case):
+            continue
+        row = candidates.get(key)
+        if row and row.get("status") in {"confirmed", "previously_contacted", "contact_unverified"}:
+            continue
+        if _released_deferred_audit(flow, state, key, row, case):
+            continue
+        if not row or type(row.get("source_tab_id")) is not int:
+            return None
+        pending.add(row["source_tab_id"])
+    return pending
+
+
+def _rotation_parents(s, *, flow=None):
+    """Only settled recommendation readers with a durable, capacity-blocked successor."""
+    plan, lanes = s.get("cross_page") or {}, s.get("parallel", {}).get("lanes", {})
+    wave = s.get("subagent_wave") or {}
+    if (not plan.get("recommendation_only") or s.get("phase") not in {"parallel_wait", "parallel_discovery"}
+            or wave.get("draining") or wave.get("waiting_for_delivery_slot")
+            or s.get("inflight") or s.get("pending_revision")
+            or s.get("pending_page") or s.get("reopening_sources") or s.get("serial_safety_incident")
+            or s.get("revision_cleanup_incident") or s.get("ending_incidents") or s.get("target_met")
+            or s.get("drain_approved") or plan.get("retry") or plan.get("early_delivery")
+            or s.get("parallel", {}).get("pending_reviews") or _incidents(s.get("parallel", {}))):
+        return {}
+    task, session = s.get("round_id"), s.get("bridge_session")
+    if not task or not session or not s.get("account_name"):
+        return {}
+    result = {}
+    protected = source_lifecycle._dependencies(s)
+    leases = wave.get("tickets", ())
+    live_keys = {t.get("keyword") for t in leases}
+    live_slots = {t.get("slot") for t in leases}
+    audits = _rotation_audit_tabs(s, flow=flow)
+    if audits is None:
+        return {}  # Unsettled audit without attributable source; don't release anything.
+    protected.update(audits)
+    for key, successor in plan.get("recommendation_successors", {}).items():
+        lane, new = lanes.get(key, {}), lanes.get(successor, {})
+        target = lane.get("target") or {}
+        tid = target.get("tab_id")
+        registered = s.get("source_tabs", {}).get(str(tid)) or {}
+        if (lane.get("status") != "parked" or lane.get("code") not in {"coverage_unverified", "empty_list"}
+                or new.get("status") != "parked" or new.get("code") != "page_limit_reached"
+                or type(tid) is not int or tid <= 0 or tid in protected or target.get("released")
+                or key in live_keys or successor in live_keys
+                or (lane.get("agent_slot") is not None and (lane["agent_slot"] in live_slots
+                    or new.get("agent_slot") != lane["agent_slot"]))
+                or lane.get("account_name") != s["account_name"]
+                or new.get("target") or any(x.get("opening") or x.get("pending_filter") for x in (lane, new))
+                or registered.get("released") or target.get("created_in_round") != task
+                or target.get("session") != session or not target.get("url") or target.get("borrowed") is not False
+                or (target.get("keyword") or "") != key or any(registered.get(k) != target.get(k)
+                    for k in ("tab_id","session","url","keyword","created_in_round","borrowed"))):
+            continue
+        result[tid] = (key, successor)
+    return result
+
+
+def _slot_snapshot(driver, work, *, after_finish=False):
+    """Two independent session + browser observations; no DOM or tab selection."""
+    snapshots, stamps = [], []
+    for action in ("list_tabs", "list_browser_tabs") * 2:
+        reply = driver._command(action, passive=True)
+        rows = reply.get("tabs")
+        if (reply.get("success") is False or not isinstance(rows, list) or
+                any(not isinstance(r, dict) or type(r.get("tabId")) is not int or r["tabId"] <= 0
+                    for r in rows) or len({r["tabId"] for r in rows}) != len(rows)):
+            raise BrowserError("bridge_error", "标签清单不完整，未释放名额。")
+        if action == "list_tabs":
+            stamps.append(reply.get("workId"))
+            if not after_finish and stamps[-1] != work:
+                raise BrowserError("stale_page", "原浏览器工作段无法核实，未释放名额。")
+        driver._check_challenge_urls([r for r in rows if (r.get("active") is True or
+            action == "list_tabs" and r.get("borrowed") is False) and
+            (urlsplit(r.get("url") or "").hostname or "").split(".")[-2:] == ["zhipin", "com"]])
+        snapshots.append({r["tabId"]: r for r in rows})
+    if (stamps[0] != stamps[1] or not set(snapshots[0]) <= set(snapshots[1])
+            or not set(snapshots[2]) <= set(snapshots[3])):
+        raise BrowserError("bridge_error", "复核时工作段或标签清单有变化，未释放名额。")
+    return snapshots, stamps[0]
+
+
+def _match_source(driver, snapshots, tid, url):
+    rows = [group.get(tid) or {} for group in snapshots]
+    key = driver._page_key(url)
+    return (key and all(driver._page_key(r.get("url")) == key and type(r.get("active")) is bool for r in rows)
+            and all(r.get("borrowed") is False for r in rows[::2]))
+
+
+def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None):
+    s, pool = flow.s, flow.s["parallel"]
+    preserved = {handoff["tab_id"]} if handoff else set()
+    if (s.get("phase") != "parallel_wait" or s.get("subagent_wave") or s.get("inflight")
+            or not driver.lifecycle or source_lifecycle._dependencies(s) - preserved
+            or _rotation_audit_tabs(s, flow=flow) != set()
+            or s.get("saved_detail_visits") or s.get("opening_source_tab") or s.get("superseded_source_tabs")
+            or s.get("cross_page", {}).get("retry") or s.get("cross_page", {}).get("early_delivery")
+            or any(lane.get("status") != "parked" or lane.get("pending") or lane.get("opening")
+                   or lane.get("pending_filter") for lane in pool["lanes"].values()
+                   if (lane.get("target") or {}).get("tab_id") not in preserved)
+            or any(any(rows) for rows in source_lifecycle._preparations(s))):
+        return False
+    # Last guarded parking attests to completed source work, not the page's
+    # current contents. Verify its exact original segment and use the fresh
+    # paired inventories for current ownership/route/foreground state. Do not
+    # evaluate or attach to a retiring page to refresh a timestamp: actual
+    # reuse can resume a handoff before the native finisher can preserve it.
+    try:
+        started = datetime.fromisoformat(s["started_at"])
+        if started.tzinfo is None:
+            return False
+        first = started.timestamp()
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return False
+    current = time()
+    for tid in set(parents) - gone:
+        key, _ = parents[tid]
+        lane = pool["lanes"][key]
+        seen = lane.get("guarded_park_time")
+        guarded_work = lane.get("guarded_park_work", lane.get("bound_work_id"))
+        if (not s.get("work_id") or guarded_work != s["work_id"]
+                or type(seen) not in (float, int) or not first <= seen <= current):
+            return False
+    # The sole foreground exception is the positively identified chat that
+    # will remain open, not either of the lists we intend to release.
+    if handoff and any((rows.get(tid) or {}).get("active") is not False or (rows.get(tid) or {}).get("keep")
+                       for rows in snapshots for tid in set(parents) - gone):
+        return False
+    # A page may have been borrowed into the session. The native segment
+    # finisher preserves it, but a missing borrowed flag is never evidence.
+    for rows in snapshots[::2]:
+        if any(type(r.get("borrowed")) is not bool for r in rows.values()):
+            return False
+        if {tid for tid, r in rows.items() if not r["borrowed"]} != (set(parents) - gone) | preserved:
+            return False
+    return ((set(parents) | preserved) == {r.get("tab_id") for r in s["source_tabs"].values() if not r.get("released")}
+            and all(_match_source(driver, snapshots,t,s["source_tabs"][str(t)]["url"]) for t in set(parents) - gone))
+
+
+def _explicit_handoff_keep(handoff, snapshots):
+    return all((row := group.get(handoff["tab_id"]) or {}).get("url") == handoff["url"]
+               and row.get("keep") == "handoff" and row.get("borrowed") is False
+               for group in snapshots[::2])
+
+
+def _carried_chat_handoff(saved, previous, handoff, snapshots):
+    """Carry exactly the plugin-acknowledged original hold across its proven next work segment."""
+    origin = previous.get("protected_handoff")
+    ids, closed = previous.get("ids"), previous.get("closed")
+    if (not isinstance(origin, dict) or saved != dict(origin, marked=True)
+            or not origin.get("work") or origin["work"] == handoff["work"]
+            or not previous.get("work") or previous["work"] == handoff["work"]
+            or previous.get("post_work") != handoff["work"] or previous.get("acknowledged") is not True
+            or previous.get("session") != handoff["session"]
+            or previous.get("pending_operations") != [handoff["operation_id"]]
+            or any(origin.get(k) != handoff[k] for k in ("tab_id","url","operation_id","session","round_id"))
+            or not isinstance(ids, list) or not isinstance(closed, list) or not closed
+            or any(type(t) is not int or t <= 0 or t == handoff["tab_id"] for t in ids + closed)
+            or len(set(closed)) != len(closed) or not set(closed) <= set(ids)
+            or not _explicit_handoff_keep(handoff, snapshots)):
+        return None
+    return origin
+
+
+def _receipt_handoff(flow, parents, snapshots, driver, work, *, previous=None):
+    """Recognize one original, journaled contact now parked on its own chat tab."""
+    from pathlib import Path
+    from subagent_worker import _request, read_result
+    s, pool = flow.s, flow.s["parallel"]
+    if (not driver.lifecycle or s.get("phase") != "parallel_wait" or s.get("subagent_wave")
+            or s.get("inflight") or pool.get("pending_reviews") or _rotation_audit_tabs(s, flow=flow) != set()
+            or _incidents(pool) or read_json(flow.root / "batch_delivery_stop.json")):
+        return None
+    pending = flow.ledger.unresolved_round_attempts(s.get("round_id"))
+    if len(pending) != 1:
+        return None
+    row, = pending
+    key, op, tid = (row.get(k) for k in ("jobId","operation_id","source_tab_id"))
+    if type(tid) is not int or tid in parents or not op or not key:
+        return None
+    src = (s["source_tabs"].get(str(tid)) or {})
+    lane = pool["lanes"].get(src.get("keyword") or "") or {}
+    candidate = s["cross_page"].get("candidates", {}).get(key) or {}
+    if (row.get("status") != "unknown" or row.get("decision") != "APPROVE"
+            or row.get("outcome_code") != "wrong_landing"
+            or row.get("detail") != "当前专用标签页已离开职位列表：/web/geek/chat"
+            or row.get("round_id") != s.get("round_id") or row.get("session_id") != s.get("session_id")
+            or not s.get("account_name") or row.get("account_name") != s["account_name"]
+            or candidate.get("status") != "unconfirmed" or candidate.get("operation_id") != op
+            or candidate.get("source_tab_id") != tid or candidate.get("source_url") != src.get("url")
+            or candidate.get("account_name") != s["account_name"] or candidate.get("bridge_session") != driver.session
+            or src.get("created_in_round") != s["round_id"] or src.get("session") != driver.session
+            or src.get("tab_id") != tid or src.get("borrowed") is not False or src.get("released")
+            or lane.get("target") != src or lane.get("account_name") != s["account_name"]
+            or lane.get("status") != "parked" or lane.get("code") != "wrong_landing"
+            or lane.get("opening") or lane.get("pending_filter") or tid in s.get("retained_tab_ids", ())):
+        return None
+    rows = [group.get(tid) or {} for group in snapshots]
+    url = rows[0].get("url") or ""
+    parts = urlsplit(url)
+    # This exact tab is being retained, not closed or selected. The documented
+    # native handoff marker does not need a foreground switch.
+    foreground = rows[0].get("active")
+    if (parts.scheme != "https" or parts.netloc != driver.plan["urls"]["host"]
+            or parts.path.rstrip("/") != "/web/geek/chat" or type(foreground) is not bool
+            or any(item.get("url") != url or item.get("active") is not foreground
+                   or item.get("keep") not in (None,"","handoff") for item in rows)
+            or any(item.get("borrowed") is not False for item in rows[::2])):
+        return None
+    handoff = {"tab_id":tid,"url":url,"operation_id":op,"session":driver.session,"work":work,
+               "round_id":s["round_id"],"foreground":foreground}
+    origin = _carried_chat_handoff(pool.get("slot_chat_handoff"), previous or {}, handoff, snapshots)
+    anchor = pool.get("last_agent_tickets", {}).get(str(lane.get("agent_slot"))) or {}
+    handle = anchor.get("handle") or {}
+    try:
+        path = Path(handle["ticket"]).resolve(strict=True)
+        if (not path.is_relative_to((flow.root / "subagent_rounds" / s["round_id"]).resolve())
+                or handle.get("tab_id") != tid or handle.get("keyword") != lane["keyword"]
+                or handle.get("round_id") != s["round_id"]):
+            return None
+        _, assignment = _request(handle)
+        result = read_result(handle)
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    if (assignment.get("account") != s["account_name"] or assignment.get("session") != driver.session
+            or assignment["lane"].get("target") != src
+            or assignment["lane"].get("bound_work_id") not in (None, work, (origin or {}).get("work"))
+            or not result or result.get("kind") != "complete" or result.get("agent_id") != anchor.get("agent_id")
+            or not result.get("receipt") or result["receipt"] != anchor.get("receipt")):
+        return None
+    return handoff
+
+
+def _check_chat_handoff_survived(handoff, snapshots, *, carried=False):
+    if handoff and (any((r.get(handoff["tab_id"]) or {}).get("url") != handoff["url"] for r in snapshots[1::2])
+                    or carried and not _explicit_handoff_keep(handoff, snapshots)):
+        raise BrowserError("bridge_error", "未核实原待核聊天页仍保留，不释放其他任务页名额。")
+
+
+def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False):
+    """Journal once, invoke Kimi's native finisher, then attest its physical result."""
+    pool = flow.s["parallel"]
+    pending = flow.ledger.unresolved_round_attempts(flow.s.get("round_id"))
+    # The earlier reads only used host identity + metadata. Persist BEFORE the
+    # one native, workId-bound finish; it atomically handles late user keep,
+    # handoff, foreground and borrowed state. Never dispatch close_tab.
+    intent = dict(work=work, session=driver.session, ids=sorted(candidates),
+                  pending_operations=[r["operation_id"] for r in pending])
+    if handoff:
+        intent["protected_handoff"] = dict(handoff)
+        if carried:
+            intent["carried_handoff"] = True
+    pool["slot_cleanup"] = intent
+    flow.cp.save(refresh_views=False)
+    reply = driver._command("finish_browser_work", {"workId":work}, passive=True, before_dispatch=before_finish)
+    ids = reply.get("closedTabIds")
+    exclusions = []
+    for field in ("releasedTabIds","handoffTabIds","remainingTabIds","failedTabs"):
+        values = reply.get(field, [])
+        if not isinstance(values,list):
+            raise BrowserError("bridge_error", "无法核实插件保留或失败的标签，不释放名额。")
+        for item in values:
+            tid = item.get("tabId") if isinstance(item,dict) else item
+            if type(tid) is not int:
+                raise BrowserError("bridge_error", "有无法识别的标签回执，不释放名额。")
+            exclusions.append(tid)
+    if (reply.get("success") is not True or not isinstance(ids,list)
+            or any(type(t) is not int or t not in candidates for t in ids) or len(set(ids)) != len(ids)
+            or set(ids).intersection(exclusions) or type(reply.get("closed")) is not int or len(ids) != reply["closed"]):
+        raise BrowserError("bridge_error", "收尾回执缺失或不一致，不重复收尾、不新开页。")
+    if handoff:
+        kept = [r.get("tabId") if isinstance(r,dict) else r for r in reply.get("handoffTabIds", [])]
+        failed = [r.get("tabId") if isinstance(r,dict) else r for r in reply.get("failedTabs", [])]
+        # The current finisher need not repeat a previous segment's handoff.
+        # The carried case instead inspects the still-present original Kimi mark
+        # on both fresh post-finish inventories, never by touching the old tab.
+        if (not carried and handoff["tab_id"] not in kept) or handoff["tab_id"] in failed:
+            raise BrowserError("bridge_error", "插件未确认原待核聊天页作为交接保留，不释放名额或重试收尾。")
+    intent.update(acknowledged=True, closed=sorted(ids))
+    flow.cp.save(refresh_views=False)
+    snapshots, stamp = _slot_snapshot(driver, work, after_finish=True)
+    _check_chat_handoff_survived(handoff, snapshots, carried=carried)
+    intent["post_work"] = stamp
+    return intent, ids, snapshots, stamp
+
+
+def _wait_for_new_page_evidence(result, attempted):
+    # Do not return the same unusable recheck as an immediate next command.
+    # A live, independent reader wave keeps its original next step.
+    if result.get("next") == attempted:
+        result["next"] = None
+    result["retry_when"] = "new_owned_tab_evidence"
+    return result
+
+
+def recheck_source_slots(flow):
+    """Reclaim only a complete, settled Kimi segment, or reconcile exact manual closures."""
+    s, pool = flow.s, flow.s["parallel"]
+    parents = _rotation_parents(s, flow=flow)
+    if not parents:
+        raise ValueError("没有可核实补位的闲置推荐页；请按当前断点继续。")
+    from subagent_coordinator import wave_incident
+    if wave_incident(s):
+        raise BrowserError("platform_state_changed", "读取工单报告了暂停，暂不验收空位。")
+    driver = flow.browser()
+    work = s.get("work_id")
+    if driver.session != s["bridge_session"] or not work:
+        raise BrowserError("stale_page", "缺少原浏览器工作段凭据，未释放名额。")
+    sources = s["source_tabs"]
+    intent = pool.get("slot_cleanup") or {}
+    same_intent = intent.get("work") == work and intent.get("session") == driver.session
+    # An explicitly acknowledged finish can change the work ID. On transport
+    # ambiguity do not replay it, and do not trust a new/empty session.
+    finished = same_intent and intent.get("acknowledged") is True
+    snapshots, stamp = _slot_snapshot(driver, work, after_finish=finished)
+    observed = set().union(*(set(rows) for rows in snapshots))
+    gone = set(parents) - observed
+    handoff = None
+    eligible = not same_intent and not gone
+    settled = eligible and _settled_segment(flow, parents, snapshots, driver, gone)
+    if eligible and not settled:
+        handoff = _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent)
+        settled = handoff and _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff)
+    if settled:
+        saved = pool.get("slot_chat_handoff")
+        carried = handoff and _carried_chat_handoff(saved, intent, handoff, snapshots)
+        # A completed-but-uncertain send is already a durable operation hold;
+        # preserve its IDs when journaling a whole-segment native finish.
+        check_stop_requested()
+        if read_json(flow.root / "batch_delivery_stop.json"):
+            raise BrowserError("platform_state_changed", "平台或任务已要求暂停，旧页不关闭。")
+        def check_ready():
+            check_stop_requested()
+            if (read_json(flow.root / "batch_delivery_stop.json") or wave_incident(s)
+                    or _rotation_parents(s, flow=flow) != parents
+                    or not _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff)
+                    or handoff and _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent) != handoff
+                    or carried and _carried_chat_handoff(saved, intent, handoff, snapshots) != carried):
+                raise BrowserError("platform_state_changed", "平台或任务状态变化，旧页不关闭。")
+        if handoff:
+            if saved is None:
+                check_ready()
+                saved = pool["slot_chat_handoff"] = dict(handoff, marked=False)
+                flow.cp.save(refresh_views=False)
+                marked = driver._command("mark_tab", {"tabId":handoff["tab_id"],"keep":"handoff"},
+                                         passive=True, before_dispatch=check_ready)
+                if (marked.get("success") is not True or marked.get("managed") is not True
+                        or marked.get("keep") != "handoff" or marked.get("workId") != work
+                        or marked.get("tabId", handoff["tab_id"]) != handoff["tab_id"]):
+                    raise BrowserError("bridge_error", "插件未核实原待核聊天的交接保留，不收页。")
+                saved["marked"] = True
+                flow.cp.save(refresh_views=False)
+            elif not carried and saved != dict(handoff, marked=True):
+                raise BrowserError("bridge_error", "原聊天保留的回执或绑定未决，不重复标记或收页。")
+            snapshots, _ = _slot_snapshot(driver, work)
+            check_ready()
+        intent, ids, snapshots, stamp = _finish_source_segment(
+            flow, driver, work, set(parents) - gone, check_ready, handoff=carried or handoff, carried=bool(carried))
+        observed = set().union(*(set(rows) for rows in snapshots))
+        gone = (gone | set(ids)) - observed
+    elif finished:
+        _check_chat_handoff_survived(intent.get("protected_handoff"), snapshots,
+                                     carried=intent.get("carried_handoff") is True)
+        # After the segment changed, disappearance on a different browser could
+        # be misleading. Grant only IDs actually acknowledged by the old finisher.
+        if not stamp or stamp != intent.get("post_work"):
+            gone &= set(intent.get("closed", ()))
+    # A worker on an unrelated page can publish a new incident while
+    # inventories are being fetched. No replacement may outrun that notice.
+    if wave_incident(s):
+        raise BrowserError("platform_state_changed", "验收期间有新的平台暂停，未释放名额。")
+    protected = {v.get("tab_id") for v in sources.values()} - gone
+    source_lifecycle.release_verified_absences(flow, observed, protected)
+    freed = sorted(t for t in gone if sources[str(t)].get("released"))
+    flow.cp.save(refresh_views=False)
+    result = _result(flow)
+    result["verified_closed_tab_ids"] = freed
+    if not freed:
+        choices = [t for t in parents if _match_source(driver,snapshots,t,sources[str(t)]["url"])
+                   and all(not rows[t].get("keep") and rows[t].get("active") is False for rows in snapshots)]
+        _wait_for_new_page_evidence(result,"recheck-source-slots")
+        result.update(control_point="manual_page_release", task_tab_ids=sorted(choices),
+            detail="未核实到空位。只手动关闭你确认不再需要的原任务页，保留自用或待处理页；关闭后运行 recheck-source-slots。不循环重试或超开。"
+                    if choices else "没有可确认释放的名额。原页被保留、在用或归属不明，不按相同地址猜测或要求关闭未核实的页。")
+    return result
+
+
 def _capacity_waiters(state):
     lanes = state["parallel"]["lanes"]
     waiting = [key for key in _sources(state) if key in lanes and lanes[key]["status"] == "parked"
@@ -165,7 +678,13 @@ def _capacity_waiters(state):
     limit = state["round_plan"]["parallel_pages"]
     # An unverified close or unbound owned page may require the user to resolve
     # its ownership. Do not repeatedly allocate against the very same evidence.
-    return [key for key in waiting if count < min(limit, lanes[key].get("waiting_page_count", limit))]
+    ready = [key for key in waiting if count < min(limit, lanes[key].get("waiting_page_count", limit))]
+    parents = {value: lanes.get(key, {}).get("target", {}) for key, value in
+               state["cross_page"].get("recommendation_successors", {}).items()}
+    # Do not lend an explicitly retired parent's vacancy to a sibling whose
+    # original page is still occupied. Non-successor lanes keep the old rule.
+    ready = [key for key in ready if not parents.get(key) or parents[key].get("released")]
+    return ready[:max(0, limit-count)]
 
 
 def _work(state):
@@ -299,6 +818,8 @@ def _binding(flow, lane, old_target):
         s["source_tabs"].pop(str(old_id), None)
     source_lifecycle.inherit_verified_tabs(target, old_target)
     s.setdefault("source_tabs", {})[str(tid)] = dict(target)
+    if lane.get("bound_work_id") and (not old_target or old_target.get("tab_id") != tid):
+        s["work_id"] = lane["bound_work_id"]
 
 
 def _park(flow, lane, code, reason):
@@ -317,7 +838,7 @@ def _park(flow, lane, code, reason):
 def _unavailable(flow, lane, code, reason):
     # Rebinding a stale tab or resampling a temporarily empty list may recover
     # after another lane's read. Keep one durable retry, including across restart.
-    if code in {"empty_list", "stale_page", "page_timeout"} and not lane.get("recheck"):
+    if code in {"empty_list", "stale_page", "page_timeout"} and not lane.get("recheck") and not lane.get("same_tab_filter_retry"):
         lane.update(recheck=True, code=code, reason=str(reason))
         flow.log("parallel_source_recheck", keyword=lane["keyword"], code=code, reason=str(reason))
         return
@@ -352,6 +873,14 @@ def _merge(flow, lane, event, *, recheck=False):
                 run["exhausted"] = True
         return
     if kind == "parked":
+        lane.pop("guarded_park_time", None)
+        lane.pop("guarded_park_work", None)
+        if event["code"] == "coverage_unverified" and lane.get("target"):
+            # This time comes from the guarded scan itself, not the later ticket
+            # join (which may happen long after a disconnected reader finished).
+            lane["guarded_park_time"] = event.get("guarded_park_time")
+            if event.get("guarded_park_work"):
+                lane["guarded_park_work"] = event["guarded_park_work"]
         _unavailable(flow, lane, event["code"], event["detail"])
         return
     if kind in {"window", "stopped"}:
@@ -542,7 +1071,7 @@ def recheck_safety(flow):
     pool = flow.s.get("parallel") or {}
     incidents = _incidents(pool)
     page = None
-    reopen = {}
+    reopen, inventories = {}, []
     # Never partially clear a wave. A later acknowledgment must recheck even
     # the sites previously clear, as their account or challenge may have changed.
     for incident in incidents:
@@ -554,7 +1083,7 @@ def recheck_safety(flow):
             original.pop("incident_tab", None)
         try:
             observed = parallel_lanes.recheck_lane_safety(original, **_params(flow, lane),
-                                                         incident_code=incident["code"])
+                                                         incident_code=incident["code"], observed_tabs=inventories)
         except BrowserError:
             pool.update(safety_source=incident["keyword"],
                         safety_error={"code": incident["code"], "detail": incident["detail"]})
@@ -564,6 +1093,16 @@ def recheck_safety(flow):
             reopen[incident["keyword"]] = observed["reopen_source_tab"]
         page = observed or page
     if incidents:
+        if not flow.s.get("subagent_wave") and flow.s["round_plan"].get("subagent_count"):
+            # Older checkpoints left withdrawn host IDs registered. A human
+            # platform acknowledgment does not attest those agents are alive.
+            from subagent_coordinator import retire_roster
+            retire_roster(pool, unanchored_only=True)
+        if inventories:
+            # Reuse the verified snapshots. A still-visible but unowned tab is
+            # not closed; neither are active leases, user tabs or incident pages.
+            protected = {i["tab_id"] for i in incidents}
+            source_lifecycle.release_verified_absences(flow, set.union(*inventories), protected)
         for keyword, tid in reopen.items():
             pool["lanes"][keyword]["reopen_after_challenge"] = tid
         for incident in incidents:
@@ -574,7 +1113,7 @@ def recheck_safety(flow):
         return page
 
 
-def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False):
+def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False, host_identity_only=False):
     s = flow.s
     lanes = s["parallel"]["lanes"]
     ready = []
@@ -600,10 +1139,12 @@ def prepare_sources(flow, keywords, *, suspended=None, single_recheck=False):
                                if successor == kw), None)
             replacing = (lanes.get(parent_key) or {}).get("target") if parent_key is not None else None
             parallel_lanes.prepare_lane(lane, **_params(flow, lane), scan_foreground=not ready, tab_inventory=inventory,
+                                         host_identity_only=host_identity_only,
                                         checkpoint=lambda _: flow.cp.save(refresh_views=False),
-                                        before_open=lambda ids, owned_ids: source_lifecycle.before_open(
+                                        before_open=lambda ids, owned_ids, single_close_blocked=False: source_lifecycle.before_open(
                                             flow, replacing=replacing, visible_ids=ids, owned_ids=owned_ids,
-                                            allow_suspend=single_recheck, opening=lane.get("opening")))
+                                            allow_suspend=single_recheck, opening=lane.get("opening"),
+                                            single_close_blocked=single_close_blocked))
             _binding(flow, lane, old)
         except BrowserError as exc:
             if exc.code not in LOCAL_STOPS:
@@ -721,11 +1262,92 @@ def discover(flow):
     return _result(flow)
 
 
+def _hold_stream_head(flow, *, keyword=None):
+    """Persist an authorized non-protected queue hold, without any attempt."""
+    s, args = flow.s, flow.args
+    plan, pool = s["cross_page"], s["parallel"]
+    quota = plan.get("static_quota")
+    if (s.get("phase") != "queue" or s.get("jd_batch_stage") != "stream"
+            or not quota or not plan.get("recommendation_only") or not args.reason.strip()
+            or s.get("inflight") or s.get("subagent_wave") or s.get("pending_revision")
+            or s.get("pending_page") or s.get("drain_approved") or s.get("target_met")
+            or plan.get("retry") or plan.get("early_delivery") or pool.get("pending_reviews")
+            or s.get("serial_safety_incident") or s.get("revision_cleanup_incident") or s.get("ending_incidents")
+            or _incidents(pool) or read_json(flow.root / "batch_delivery_stop.json")):
+        raise ValueError("当前无法暂缓发送队首：只允许在无活动工单、发送或平台暂停的续查阶段操作。")
+    key = flow.job()["jobId"]
+    row = plan["candidates"].get(key)
+    if (keyword is None and args.job_id != key or not row or row.get("status") != "ready"
+            or row.get("tier") not in plan["tiers"] or row["tier"] in quota["protected_tiers"]
+            or flow.ledger.get_operation(flow.operation_id()) or flow.ledger.delivery_blocks(s,(key,))):
+        raise ValueError("只暂缓指定、已审核且从未尝试的非保护档队首，不改原操作或审批。")
+    kind = ("source_refill" if keyword is not None else
+            "priority_hold" if tiers.quota_allows(flow, row["tier"]) else "quota_hold")
+    hold = {"keyword":keyword, "reason":args.reason.strip(), "kind":kind}
+    if keyword is None:
+        hold["audit_receipt"] = _deferred_audit_receipt(s, key, row, s.get("execution_audits", {}).get(key) or {})
+    plan.setdefault("refill_deferred", {})[key] = hold
+    s.update(phase="parallel_discovery", jd_batch_stage=None, queue=[], jd_batch_reviews={}, next_index=0,
+             current_index=0, jd_delivery_order=[], processed=[], current_jd=None, decision=None)
+    event = "delivery_deferred_for_source_slot" if keyword is not None else "delivery_deferred_for_discovery"
+    flow.log(event, jobId=key, keyword=keyword, tier=row["tier"], reason=args.reason.strip(), kind=kind)
+    return key
+
+
+def _defer_stream_for_slot(flow, keyword, lane, retry_tab=None):
+    """Verify the exact refill route before putting its obstructing job aside."""
+    s, args = flow.s, flow.args
+    plan, pool = s["cross_page"], s["parallel"]
+    quota = plan.get("static_quota") or {}
+    source = next((k for k, child in plan.get("recommendation_successors", {}).items()
+                   if child == keyword), None)
+    parent = pool["lanes"].get(source, {}).get("target") or {}
+    registered = s.get("source_tabs", {}).get(str(parent.get("tab_id"))) or {}
+    if (not quota or not plan.get("recommendation_only")
+            or (not retry_tab and (lane.get("code") not in {"account_unverified", "page_limit_reached", "stale_page", "wrong_landing"}
+                                   or lane.get("opening") or lane.get("pending_filter")))
+            or lane.get("target")
+            or source is None or not parent.get("released") or not registered.get("released")
+            or parent.get("session") != s.get("bridge_session") or parent.get("borrowed") is not False
+            or parent.get("created_in_round") != s.get("round_id")
+            or any(registered.get(k) != parent.get(k) for k in ("tab_id", "session", "url", "keyword", "created_in_round", "borrowed"))
+            or (not retry_tab and source_lifecycle.checkpoint_page_count(s) >= s["round_plan"]["parallel_pages"])):
+        raise ValueError("未确认可补位的推荐来源，保留原审批。")
+    return _hold_stream_head(flow, keyword=keyword)
+
+
 def dispatch(flow):
     s, args = flow.s, flow.args
     if not enabled(s) or "parallel" not in s:
         return None
     step, phase = args.step, s["phase"]
+    if step == "defer-delivery":
+        if not any(lane.get("status") == "active" and (lane.get("target") or {}).get("tab_id")
+                   and not (lane.get("target") or {}).get("released") for lane in s["parallel"]["lanes"].values()):
+            raise ValueError("没有已绑定的续查来源；请先处理对应标签的恢复。")
+        key = _hold_stream_head(flow)
+        flow.save()
+        return {**_result(flow), "deferred_job_id":key}
+    if step in {"recheck-source-slots","recheck-receipt-slot"}:
+        try:
+            return (source_lifecycle.recheck_receipt_slot(flow) if step == "recheck-receipt-slot"
+                    else recheck_source_slots(flow))
+        except BrowserError as exc:
+            if exc.code in parallel_lanes.GLOBAL_STOPS:
+                # Preserve the precise visible warning; don't attach to a
+                # different page to mark a handoff or consume a retention flag.
+                return flow.halt(exc.code, str(exc), incident_tab=getattr(exc, "incident_tab", None))
+            return _wait_for_new_page_evidence(
+                {**_result(flow), "code":exc.code, "detail":str(exc),
+                 "verified_closed_tab_ids":[], "control_point":"manual_page_release"}, step)
+    if step == "subagent-expand-receipt-slot":
+        from subagent_coordinator import expand_receipt_slot
+        try:
+            return expand_receipt_slot(flow)
+        except BrowserError as exc:
+            if exc.code in parallel_lanes.GLOBAL_STOPS:
+                return flow.halt(exc.code,str(exc),incident_tab=getattr(exc,"incident_tab",None))
+            return {**_result(flow),"code":exc.code,"detail":str(exc),"expanded":False}
     if s["round_plan"].get("subagent_count"):
         import subagent_coordinator
         if step in {"subagent-dispatch", "subagent-join", "subagent-cancel", "subagent-register", "subagent-inbox", "subagent-pump"}:
@@ -741,11 +1363,21 @@ def dispatch(flow):
         except ValueError:
             s["phase"] = phase
             raise
-    if step == "revisit-source" and phase in {"parallel_wait", "parallel_discovery"}:
+    if step == "revisit-source" and phase in {"parallel_wait", "parallel_discovery", "queue"}:
         kw = args.keyword.strip()
         lane = s["parallel"]["lanes"].get(kw)
         if not lane or lane["status"] != "parked" or not args.reason.strip():
             raise ValueError("需指明尚未查完的来源及值得续查的新依据。")
+        retry_tab = None
+        if lane.get("pending_filter") and lane.get("opening") and lane.get("code") in {"page_filter_unverified", "account_unverified", "stale_page"}:
+            retry_tab = parallel_lanes.pending_owned_filter_tab(lane, session=s.get("bridge_session"),
+                                                               round_id=s.get("round_id"), account=s.get("account_name"))
+            attempts = (lane.get("same_tab_filter_retry") or {}).get("attempts", 0)
+            if not retry_tab or retry_tab in source_lifecycle._dependencies(s) or attempts >= 2:
+                raise ValueError("原待筛选页已保留或未能核实归属，或已用完两次重试；不动其他页。")
+        deferred = _defer_stream_for_slot(flow, kw, lane, retry_tab) if phase == "queue" else None
+        if retry_tab:
+            lane["same_tab_filter_retry"] = {"tab_id":retry_tab, "attempts":attempts + 1}
         s["cross_page"]["deferred_keywords"].pop(kw, None)
         lane.update(status="active", reason="", code="")
         lane.pop("recheck", None)
@@ -757,7 +1389,7 @@ def dispatch(flow):
         s["cross_page"].setdefault("condition_events", []).append(dict(action="revisit", keyword=kw, reason=args.reason))
         s["phase"] = "parallel_discovery"
         flow.save()
-        return _result(flow)
+        return {**_result(flow), "deferred_job_id":deferred} if deferred else _result(flow)
     if step == "start-delivery" and phase in {"parallel_wait", "parallel_discovery"}:
         rule = s["cross_page"].get("discovery_policy", {}).get("start_delivery_when", {})
         if not args.reason.strip() or "condition" not in rule or not tiers.trigger(flow, "deliver", args.reason):
