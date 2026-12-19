@@ -742,9 +742,31 @@
     }
     return ids.size === 1 ? [...ids][0] : "";
   }
+  function emptyRecommendationShellBesideTools() {
+    // The known tools tile is a sibling of the empty loading box, never part
+    // of its JD. Use this only for a read's health evidence, not for identity,
+    // platform notices, payment controls, approval or contact.
+    if (op !== "detail" || panels.length !== 2 || titled.length || dialogs.length || notices.length) return false;
+    const frame = panels.find(el=>el.matches("div.job-detail-container"));
+    const box = frame && panels.find(el=>el.parentElement === frame && el.matches("div.job-detail-box"));
+    if (!box || text(box)) return false;
+    const children = Array.from(frame.children).filter(visible);
+    const tools = children.find(el=>el !== box && el.matches("div.c-job-tools.job-tools"));
+    const loader = Array.from(box.children).filter(visible);
+    if (children.length !== 2 || !children.includes(box) || !tools || loader.length !== 1 ||
+        !loader[0].matches("div.job-detail-loading") ||
+        all([s.panel_title,s.panel_company,s.body,s.start_chat,s.expand].join(","),box).some(visible) ||
+        all("iframe,form,dialog,[role='alertdialog'],[aria-modal='true']",frame).some(visible) ||
+        [frame,box,tools,loader[0]].some(el=>el.matches("dialog,[role='alertdialog'],[aria-modal='true']"))) return false;
+    const offer = text(tools);
+    return text(frame) === offer &&
+      offer.split("\n").map(plain).filter(Boolean).join("\n") ===
+        "求职工具\n升级VIP\n尊享8大特权提升\n求职效率\n去升级";
+  }
   // Evidence that the recognized detail surface did not load, not a job or contact verdict.
   // A conflicting/sibling panel or visible descriptions must not support tab rotation.
   const unfilledDetail = (!titled.length && panels.length > 0 && panels.every(el=>!text(el))) ||
+    emptyRecommendationShellBesideTools() ||
     (candidate && sameTitle && !identityUnverified && !jd && !descriptionNodes.some(text));
   return operateDetail({detailContact,cardState,verified,identityBasis,identityUnverified,jd,expandControl,clippedDescription,
     receiptRecipient,verifiedFields,availabilityText:text(panel),unfilledDetail,

@@ -102,6 +102,51 @@ assert.equal(call("detail").unfilled_detail,false,"wrong title is not a known em
 titleOnly[0].label=differentTitle;
 panel.children=fullChildren; panel.registry=storedRegistry;
 assert.equal(call("detail").ready,true);
+// Two real nested selectors, one empty loading leaf, one optional sibling
+// tile. The tile must not alter any existing proof or allow a click.
+const frame=body.add("div","job-detail-container");
+const loadingBox=frame.add("div","job-detail-box");
+const loading=loadingBox.add("div","job-detail-loading");
+const adCopy="求职工具\n升级VIP\n尊享8大特权提升\n求职效率\n去升级";
+const tools=frame.add("div","c-job-tools job-tools",adCopy);
+tools.click=()=>{throw Error("never click promotion")};
+doc.registry.set(s.panels,[frame,loadingBox]);
+let empty=call("detail");
+assert.equal(empty.ready,false);
+assert.equal(empty.identity_unverified,false);
+assert.equal(empty.jd_section_found,false);
+assert.equal(empty.unfilled_detail,true);
+assert.equal(call("begin").clicked,undefined);
+const notKnown=tools.classes;
+tools.classes=["job-tools"]; // Text alone is not evidence of an independent optional module.
+assert.equal(call("detail").unfilled_detail,false);
+tools.classes=notKnown;
+const extra=frame.add("div","","页面有其他未知可见内容");
+assert.equal(call("detail").unfilled_detail,false);
+extra.remove();
+loading.label=adCopy; // Exactly the same words inside the true detail are not removed.
+assert.equal(call("detail").unfilled_detail,false);
+loading.label="";
+tools.label=adCopy+"\n开通VIP后才能查看此职位";
+assert.equal(call("detail").unfilled_detail,false);
+tools.label=adCopy;
+const dialog=body.add("div","modal-wrap","开通会员才能查看本岗位");
+assert.equal(call("detail").unfilled_detail,false);
+dialog.remove();
+const captcha=body.add("iframe");
+doc.registry.set(s.security_frame,[captcha]);
+assert.equal(call("detail").error,"risk_control");
+doc.registry.delete(s.security_frame);
+captcha.remove();
+const alert=body.add("div","toast","请检查页面状态");
+assert.equal(call("detail").unfilled_detail,false);
+alert.remove();
+frame.remove();
+doc.registry.set(s.panels,[panel]);
+const wording=panel.registry.get(s.body)[0];
+wording.label=adCopy;
+assert.equal(call("detail").jd_text,adCopy,"the same words remain part of an actual verified JD");
+wording.label=job.expectedJD;
 assert.equal(Boolean(call("inspect_delivery").delivery_notice),false);
 // Plain-text fallback JD must not change when the site's exact visible alias changes.
 const heading=panel.add("h2","","职位描述");
