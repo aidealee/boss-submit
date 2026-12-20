@@ -468,6 +468,65 @@ def _release_failed_preparation(flow, driver, work, stamp, intent, observed):
     return marker["tab_id"]
 
 
+def _retired_rotation_sources(flow, parents, work):
+    """Extra group-cleanup members, never replacement parents or spare source grants."""
+    s, pool = flow.s, flow.s["parallel"]
+    plan = s["cross_page"]
+    if (not parents or not plan.get("recommendation_only") or not work or s.get("work_id") != work
+            or "recommendation_replacement_limit" in plan or not s.get("account_name")
+            or not s.get("round_id") or not s.get("bridge_session")
+            or flow.ledger.unresolved_round_attempts(s["round_id"])):
+        return {}
+    successors = plan.get("recommendation_successors", {})
+    lanes = pool["lanes"]
+    retired = {}
+    used_slots = {lanes[key].get("agent_slot") for key, _ in parents.values()}
+    for key in recommendation_keys(plan)[plan.get("recommendation_pages", 1):]:
+        origins = [k for k, child in successors.items() if key == child]
+        if len(origins) != 1 or key in successors:
+            continue
+        lane = lanes.get(key) or {}
+        target = lane.get("target") or {}
+        tid, slot = target.get("tab_id"), lane.get("agent_slot")
+        origin_lane = lanes.get(origins[0]) or {}
+        previous = origin_lane.get("target") or {}
+        if (lane.get("status") != "parked" or lane.get("code") != "coverage_unverified"
+                or type(lane.get("global_new_count")) is not int or lane["global_new_count"] != 0
+                or lane.get("bound_work_id") != work or lane.get("guarded_park_work") != work
+                or lane.get("account_name") != s["account_name"] or lane.get("opening")
+                or lane.get("pending") or lane.get("pending_filter") or lane.get("incident_tab")
+                or type(slot) is not int or slot <= 0 or slot in used_slots
+                or origin_lane.get("agent_slot") != slot
+                or not previous.get("released") or previous.get("borrowed") is not False
+                or previous.get("created_in_round") != s["round_id"] or previous.get("session") != s["bridge_session"]
+                or previous != s["source_tabs"].get(str(previous.get("tab_id")))
+                or type(tid) is not int or tid <= 0 or tid in parents or tid in retired
+                or target.get("released") or target.get("borrowed") is not False or not target.get("url")
+                or target.get("created_in_round") != s["round_id"] or target.get("session") != s["bridge_session"]
+                or target.get("keyword") != key or s["source_tabs"].get(str(tid)) != target):
+            continue
+        retired[tid] = (key, None)
+        used_slots.add(slot)
+    return retired
+
+
+def _retired_group_still_idle(retired, snapshots):
+    return all((rows.get(t) or {}).get("active") is False and not rows[t].get("keep")
+               for rows in snapshots for t in retired)
+
+
+def _attest_retired_absences(flow, parents, work, stamp, intent, observed):
+    """Resume a previously acknowledged close without reserving a new slot."""
+    if (not stamp or stamp == work or intent.get("acknowledged") is not True
+            or intent.get("post_work") not in (None, stamp)):
+        return set()
+    saved = intent.get("retired_source_tab_ids")
+    if not isinstance(saved, list) or any(type(t) is not int or t <= 0 for t in saved):
+        return set()
+    still_retired = _retired_rotation_sources(flow, parents, work)
+    return (set(saved) & set(intent.get("closed", ())) & set(still_retired)) - observed
+
+
 def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, abandoned=None):
     s, pool = flow.s, flow.s["parallel"]
     preserved = {handoff["tab_id"]} if handoff else set()
@@ -624,7 +683,7 @@ def _check_chat_handoff_survived(handoff, snapshots, *, carried=False):
         raise BrowserError("bridge_error", "未核实原待核聊天页仍保留，不释放其他任务页名额。")
 
 
-def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False, abandoned=None):
+def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False, abandoned=None, retired=()):
     """Journal once, invoke Kimi's native finisher, then attest its physical result."""
     pool = flow.s["parallel"]
     pending = flow.ledger.unresolved_round_attempts(flow.s.get("round_id"))
@@ -635,6 +694,8 @@ def _finish_source_segment(flow, driver, work, candidates, before_finish, *, han
                   pending_operations=[r["operation_id"] for r in pending])
     if abandoned:
         intent["failed_preparation"] = abandoned
+    if retired:
+        intent["retired_source_tab_ids"] = sorted(retired)
     if handoff:
         intent["protected_handoff"] = dict(handoff)
         if carried:
@@ -704,9 +765,16 @@ def recheck_source_slots(flow):
     snapshots, stamp = _slot_snapshot(driver, work, after_finish=finished)
     observed = set().union(*(set(rows) for rows in snapshots))
     gone = set(parents) - observed
-    handoff, abandoned = None, None
+    handoff, abandoned, retired = None, None, {}
+    segment_parents = parents
     eligible = not same_intent and not gone
     settled = eligible and _settled_segment(flow, parents, snapshots, driver, gone)
+    if eligible and not settled:
+        extras = _retired_rotation_sources(flow, parents, work)
+        if extras and _retired_group_still_idle(extras, snapshots):
+            combined = {**parents, **extras}
+            if _settled_segment(flow, combined, snapshots, driver, gone):
+                settled, segment_parents, retired = True, combined, extras
     if eligible and not settled:
         abandoned = _failed_source_preparation(flow, driver, work)
         if abandoned and _unbound_segment_witness(flow, abandoned, parents, snapshots, driver):
@@ -728,7 +796,10 @@ def recheck_source_slots(flow):
             check_stop_requested()
             if (read_json(flow.root / "batch_delivery_stop.json") or wave_incident(s)
                     or _rotation_parents(s, flow=flow) != parents
-                    or not _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff, abandoned=abandoned)
+                    or not _settled_segment(flow, segment_parents, snapshots, driver, gone,
+                                             handoff=handoff, abandoned=abandoned)
+                    or retired and (_retired_rotation_sources(flow, parents, work) != retired
+                                    or not _retired_group_still_idle(retired, snapshots))
                     or abandoned and (_failed_source_preparation(flow, driver, work) != abandoned
                                       or not _unbound_segment_witness(flow, abandoned, parents, snapshots, driver))
                     or handoff and _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent) != handoff
@@ -751,10 +822,10 @@ def recheck_source_slots(flow):
                 raise BrowserError("bridge_error", "原聊天保留的回执或绑定未决，不重复标记或收页。")
             snapshots, _ = _slot_snapshot(driver, work)
             check_ready()
-        disposable = (set(parents) - gone) | ({abandoned["tab_id"]} if abandoned else set())
+        disposable = (set(segment_parents) - gone) | ({abandoned["tab_id"]} if abandoned else set())
         intent, ids, snapshots, stamp = _finish_source_segment(
             flow, driver, work, disposable, check_ready,
-            handoff=carried or handoff, carried=bool(carried), abandoned=abandoned)
+            handoff=carried or handoff, carried=bool(carried), abandoned=abandoned, retired=retired)
         observed = set().union(*(set(rows) for rows in snapshots))
         gone = (gone | set(ids)) - observed
     elif finished:
@@ -764,6 +835,7 @@ def recheck_source_slots(flow):
         # be misleading. Grant only IDs actually acknowledged by the old finisher.
         if not stamp or stamp != intent.get("post_work"):
             gone &= set(intent.get("closed", ()))
+        gone |= _attest_retired_absences(flow, parents, work, stamp, intent, observed)
     # A worker on an unrelated page can publish a new incident while
     # inventories are being fetched. No replacement may outrun that notice.
     if wave_incident(s):
