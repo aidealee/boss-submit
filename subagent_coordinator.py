@@ -17,6 +17,14 @@ import subagent_worker as workers
 from storage import exclusive, read_json
 
 
+def _confirmed_reader_contact(flow):
+    # Uncontacted discovery and e.g. a dry run don't need the receipt lookup.
+    from execution_roles import operational
+    s = flow.s
+    if operational(s) and s.get("results") and (s.get("cross_page") or {}).get("recommendation_only"):
+        return parallel_lanes.ConfirmedReaderContact(flow.root, s)
+
+
 def known_agents(pool):
     # Initial registration or an earlier full host attestation binds each genuine handle.
     return {**pool.get("agents", {}), **pool.get("registered_agents", {})}
@@ -269,6 +277,7 @@ def dispatch(flow):
     wave = uuid4().hex
     tickets = []
     claimed = {}
+    confirmed = _confirmed_reader_contact(flow)
     for slot, key in assignments.items():
         if key not in ready:
             continue
@@ -290,7 +299,7 @@ def dispatch(flow):
                     pages._schedule(flow)
                     flow.save()
                     return pages._result(flow)
-        elif not parallel_lanes.prepare_reader_work(cursor, s, claimed):
+        elif not parallel_lanes.prepare_reader_work(cursor, s, claimed, confirmed=confirmed):
             continue
         identities = {**pool.get("agents", {}), **pool.get("registered_agents", {})}
         ticket = workers.create_ticket(flow, wave=wave, slot=slot, agent_id=identities.get(str(slot)), lane=cursor,
@@ -398,7 +407,8 @@ def expand_receipt_slot(flow):
     lane["agent_slot"] = 3
     cursor = deepcopy(lane)
     claimed = {t["claim_card"]["jobId"]:t["claim_card"] for t in occupied.values() if t.get("claim_card")}
-    if not parallel_lanes.prepare_reader_work(cursor,s,claimed):
+    if not parallel_lanes.prepare_reader_work(cursor, s, claimed,
+            confirmed=_confirmed_reader_contact(flow)):
         return {**pages._result(flow),"expanded":False}
     ticket = workers.create_ticket(flow,wave=wave["id"],slot=3,renewal=True,agent_id=identity,lane=cursor)
     _claim(ticket,cursor,claimed)
@@ -731,13 +741,14 @@ def _renew(flow, wave):
         return []
     result = []
     claimed = {t["claim_card"]["jobId"]: t["claim_card"] for t in wave["tickets"] if t.get("claim_card")}
+    confirmed = _confirmed_reader_contact(flow)
     for slot, kw in assignments.items():
         if kw not in ready:
             continue
         lane = pool["lanes"][kw]
         lane["agent_slot"] = slot
         cursor = deepcopy(lane)
-        if not parallel_lanes.prepare_reader_work(cursor, s, claimed):
+        if not parallel_lanes.prepare_reader_work(cursor, s, claimed, confirmed=confirmed):
             continue
         ticket = workers.create_ticket(flow, wave=wave["id"], slot=slot, renewal=True,
                                        agent_id=roster[str(slot)], lane=cursor)

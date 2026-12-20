@@ -622,7 +622,90 @@ class PriorReaderEvidence:
         return None
 
 
-def terminal_observation(lane, state, *, prior=None):
+class ConfirmedReaderContact:
+    """Recognize a native delivery in this round, solely to retire duplicate reader work."""
+    def __init__(self, root, state):
+        from ledger import Ledger
+        self.state = state
+        self.ledger = Ledger(root, readonly=True)
+        self.checked = {}
+        self.results = None
+
+    def _receipt(self, key):
+        from datetime import datetime
+        from ledger import is_confirmed_delivery
+        from storage import CHINA
+        state = self.state
+        if self.results is None:
+            self.results = {}
+            for item in state.get("results") or []:
+                self.results.setdefault(item.get("jobId"), []).append(item)
+        results = self.results.get(key, [])
+        if len(results) != 1:
+            return None
+        result, = results
+        operation = result.get("operation_id")
+        if (not isinstance(operation, str) or not operation or result.get("status") != "success"
+                or result.get("decision") != "APPROVE"):
+            return None
+        candidate = state["cross_page"].get("candidates", {}).get(key) or {}
+        if candidate.get("status") != "confirmed" or candidate.get("operation_id") != operation:
+            return None
+        row = self.ledger.get_operation(operation) or {}
+        proof = row.get("receipt")
+        if (not isinstance(proof, dict) or proof.get("evidence_kind") != "delivery_notice"
+                or proof.get("manual") or row.get("manual_review") or row.get("receipt_review")
+                or row.get("decision") != "APPROVE" or not is_confirmed_delivery(row)
+                or row.get("jobId") != key or row.get("operation_id") != operation
+                or any(row.get(field) != state.get(field)
+                       for field in ("account_name", "round_id", "session_id", "date"))
+                or row.get("source_date", state["date"]) != state["date"]):
+            return None
+        try:
+            attempted = datetime.fromisoformat(row.get("attempted_at") or "")
+            if attempted.tzinfo is None or attempted.astimezone(CHINA).date().isoformat() != state["date"]:
+                return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+        # A separate unresolved original send or a ledger/checkpoint disagreement
+        # must remain visible to the ordinary workflow; this isn't reconciliation.
+        if any(not r.get("legacy_source") and r.get("account_name") in (None, "", state["account_name"])
+               for r in self.ledger.unresolved_attempts(job_id=key)):
+            return None
+        return row
+
+    def matches(self, lane, job):
+        from execution_roles import operational, rehearsal
+        from storage import now
+        s = self.state
+        plan, target = s.get("cross_page") or {}, lane.get("target") or {}
+        key, tab = job.get("jobId"), target.get("tab_id")
+        if (not operational(s) or rehearsal(s) or not plan.get("recommendation_only")
+                or any(not s.get(field) for field in ("account_name", "bridge_session", "round_id", "session_id"))
+                or s.get("date") != now().date().isoformat() or s.get("pending_revision")
+                or s.get("stop_reason") or s.get("target_met") or "safety_source" in (s.get("parallel") or {})
+                or not Browser.can_route_job_id(job) or not _window_card(lane, job)
+                or lane.get("status") != "active" or lane.get("account_name") != s["account_name"]
+                or type(tab) is not int or tab <= 0 or tab in s.get("retained_tab_ids", ())
+                or target.get("released") or target.get("borrowed") is not False or not target.get("url")
+                or target.get("created_in_round") != s["round_id"] or target.get("session") != s["bridge_session"]
+                or s.get("source_tabs", {}).get(str(tab)) != target
+                or key in plan.get("conflicts", {}) or key in s.get("job_requirements", {})
+                or key in s.get("parallel", {}).get("pending_reviews", {})
+                or (s.get("jd_reviews", {}).get(key) or {}).get("code") == "job_identity_unverified"
+                or (s.get("jd_reviews", {}).get(key) or {}).get("card_identity_conflict")
+                or (plan.get("retry") or {}).get("job", {}).get("jobId") == key
+                or (s.get("inflight") or {}).get("jobId") == key):
+            return False
+        if key not in self.checked:
+            self.checked[key] = self._receipt(key)
+        row = self.checked[key]
+        return bool(row and all(display_name_key(row.get(field)) and
+                    display_name_key(row[field]) == display_name_key(job.get(field))
+                    for field in ("title", "company")))
+
+
+def terminal_observation(lane, state, *, prior=None, confirmed=None):
     """Settle an already signed old head without page I/O; don't read a different job on its lease."""
     pending = lane.get("pending") or []
     if (not pending or lane.get("force_full_ids") or lane.get("scan_ahead")
@@ -630,6 +713,7 @@ def terminal_observation(lane, state, *, prior=None):
         return None
     def settled(job):
         return (_window_card(lane, job) and (recorded_recommendation(state,job)
+                or confirmed is not None and confirmed.matches(lane,job)
                 or prior is not None and prior.classify(lane,job)))
 
     first = pending[0]
@@ -685,7 +769,7 @@ def _repeated_missing(lane, job):
     buffer["streak"] = {**scope, "ids": list(dict.fromkeys((*ids, job["jobId"])))[-2:]}
 
 
-def prepare_reader_work(cursor, state, claimed):
+def prepare_reader_work(cursor, state, claimed, *, confirmed=None):
     """Choose one distinct review or advance an overlapping feed, keeping every pending card."""
     scope = state.get("cross_page") or state["round_plan"]
     sources = recommendation_keys(scope)
@@ -715,7 +799,8 @@ def prepare_reader_work(cursor, state, claimed):
     identity_wait = []
     for i, job in enumerate(pending):
         jid = job["jobId"]
-        if _window_card(cursor, job) and recorded_recommendation(state, job):
+        if _window_card(cursor, job) and (recorded_recommendation(state, job)
+                or confirmed is not None and confirmed.matches(cursor, job)):
             terminal.append(i)
         elif _window_card(cursor, job) and waiting_for_identity(state, job):
             identity_wait.append(i)
