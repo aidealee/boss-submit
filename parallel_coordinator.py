@@ -8,7 +8,7 @@ from threading import Event
 from time import time
 from urllib.parse import urlsplit
 
-from browser import BrowserError, review_fingerprint, same_reviewed_job
+from browser import BrowserError, display_name_key, review_fingerprint, same_reviewed_job
 import full_jd
 import parallel_lanes
 import source_lifecycle
@@ -531,6 +531,8 @@ def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, ab
     s, pool = flow.s, flow.s["parallel"]
     preserved = {handoff["tab_id"]} if handoff else set()
     disposable = {abandoned["tab_id"]} if abandoned else set()
+    held_visit = ((handoff or {}).get("surface") == "saved_detail" and
+                  set(s.get("saved_detail_visits") or {}) == {str(handoff["tab_id"])})
     ignored = (pool["lanes"].get(abandoned["keyword"]) or {}) if abandoned else {}
     preps = source_lifecycle._preparations(s)
     if abandoned:
@@ -539,7 +541,8 @@ def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, ab
     if (s.get("phase") != "parallel_wait" or s.get("subagent_wave") or s.get("inflight")
             or not driver.lifecycle or source_lifecycle._dependencies(s) - preserved
             or _rotation_audit_tabs(s, flow=flow) != set()
-            or s.get("saved_detail_visits") or s.get("opening_source_tab") or s.get("superseded_source_tabs")
+            or s.get("saved_detail_visits") and not held_visit
+            or s.get("opening_source_tab") or s.get("superseded_source_tabs")
             or s.get("cross_page", {}).get("retry") or s.get("cross_page", {}).get("early_delivery")
             or any(lane.get("status") != "parked" or lane.get("pending") or lane.get("opening")
                    or lane.get("pending_filter") for lane in pool["lanes"].values()
@@ -599,7 +602,8 @@ def _carried_chat_handoff(saved, previous, handoff, snapshots):
             or previous.get("post_work") != handoff["work"] or previous.get("acknowledged") is not True
             or previous.get("session") != handoff["session"]
             or previous.get("pending_operations") != [handoff["operation_id"]]
-            or any(origin.get(k) != handoff[k] for k in ("tab_id","url","operation_id","session","round_id"))
+            or any(origin.get(k) != handoff.get(k)
+                   for k in ("tab_id","url","operation_id","session","round_id","surface"))
             or not isinstance(ids, list) or not isinstance(closed, list) or not closed
             or any(type(t) is not int or t <= 0 or t == handoff["tab_id"] for t in ids + closed)
             or len(set(closed)) != len(closed) or not set(closed) <= set(ids)
@@ -608,8 +612,67 @@ def _carried_chat_handoff(saved, previous, handoff, snapshots):
     return origin
 
 
+def _saved_detail_handoff(flow, parents, snapshots, driver, work, row, *, previous=None):
+    """Keep the exact interrupted saved-detail visit in this round; do not inspect it."""
+    s, pool = flow.s, flow.s["parallel"]
+    key, op, tid = (row.get(k) for k in ("jobId", "operation_id", "source_tab_id"))
+    visits = s.get("saved_detail_visits") or {}
+    if (not isinstance(visits, dict) or type(tid) is not int or tid <= 0 or tid in parents or not op or not key
+            or set(visits) != {str(tid)} or not work or work != s.get("work_id")
+            or s.get("archived_receipt_hold") or s.get("chat_receipt_visit") or s.get("stop_reason")):
+        return None
+    visit = flow.saved_visit(tid) or {}
+    src = s["source_tabs"].get(str(tid)) or {}
+    lane = pool["lanes"].get(src.get("keyword") or "") or {}
+    candidate = s["cross_page"].get("candidates", {}).get(key) or {}
+    job, candidate_job = visit.get("job") or {}, candidate.get("job") or {}
+    receipt = row.get("receipt") or {}
+    checkpoint = [item for item in s.get("results", ()) if item.get("operation_id") == op]
+    url = driver.saved_detail_url(job)
+    if (not url or url != job.get("recheck_detail_url") or job.get("jobId") != key
+            or driver.saved_detail_url(candidate_job) != url or candidate_job.get("recheck_detail_url") != url
+            or row.get("recheck_detail_url") != url or driver.saved_detail_url(row) != url
+            or any(item.get("jobId") != key or item.get("source_tab_id") != tid
+                   or item.get("source_url") != src.get("url") for item in (candidate_job,row))
+            or any(not display_name_key(job.get(k)) or display_name_key(item.get(k)) != display_name_key(job[k])
+                   for k in ("title","company") for item in (row,candidate_job))
+            or row.get("status") != "unknown" or row.get("decision") != "APPROVE" or row.get("legacy_source")
+            or row.get("outcome_code") or not row.get("attempted_at") or row.get("date") != s.get("date")
+            or not isinstance(receipt, dict) or receipt.get("status") != "unknown"
+            or receipt.get("evidence_kind") != "contact_transition"
+            or row.get("round_id") != s.get("round_id") or row.get("session_id") != s.get("session_id")
+            or not s.get("account_name") or row.get("account_name") != s["account_name"]
+            or len(checkpoint) != 1 or any(checkpoint[0].get(k) != row[k] for k in ("jobId","status","decision"))
+            or any(item.get("jobId") == key and item.get("status") == "success" for item in s.get("results", ()))
+            or candidate.get("status") != "unconfirmed" or candidate.get("operation_id") != op
+            or candidate.get("source_tab_id") != tid or candidate.get("source_url") != src.get("url")
+            or candidate.get("account_name") != s["account_name"] or candidate.get("bridge_session") != driver.session
+            or visit.get("pending_receipt") is not False or src.get("borrowed") is not False
+            or src.get("session") != driver.session or lane.get("target") != src
+            or lane.get("account_name") != s["account_name"]
+            or lane.get("status") != "parked" or lane.get("code") != "wrong_landing"
+            or lane.get("opening") or lane.get("pending_filter")):
+        return None
+    rows = [group.get(tid) or {} for group in snapshots]
+    foreground = rows[0].get("active")
+    if (type(foreground) is not bool or any(r.get("url") != url or r.get("active") is not foreground
+            or r.get("keep") not in (None,"","handoff") for r in rows)
+            or any(r.get("borrowed") is not False for r in rows[::2])):
+        return None
+    handoff = {"tab_id":tid,"url":url,"operation_id":op,"session":driver.session,"work":work,
+               "round_id":s["round_id"],"foreground":foreground,"surface":"saved_detail"}
+    saved = pool.get("slot_chat_handoff")
+    if saved is None and any(r.get("keep") for r in rows):
+        # A preexisting mark has not been created/acknowledged by this workflow.
+        return None
+    origin = _carried_chat_handoff(saved, previous or {}, handoff, snapshots)
+    if lane.get("bound_work_id") not in {work, (origin or {}).get("work")} or not lane.get("bound_work_id"):
+        return None
+    return handoff
+
+
 def _receipt_handoff(flow, parents, snapshots, driver, work, *, previous=None):
-    """Recognize one original, journaled contact now parked on its own chat tab."""
+    """Recognize one original, journaled contact on its own chat or saved detail."""
     from pathlib import Path
     from subagent_worker import _request, read_result
     s, pool = flow.s, flow.s["parallel"]
@@ -621,6 +684,8 @@ def _receipt_handoff(flow, parents, snapshots, driver, work, *, previous=None):
     if len(pending) != 1:
         return None
     row, = pending
+    if s.get("saved_detail_visits"):
+        return _saved_detail_handoff(flow, parents, snapshots, driver, work, row, previous=previous)
     key, op, tid = (row.get(k) for k in ("jobId","operation_id","source_tab_id"))
     if type(tid) is not int or tid in parents or not op or not key:
         return None
@@ -679,8 +744,9 @@ def _receipt_handoff(flow, parents, snapshots, driver, work, *, previous=None):
 
 def _check_chat_handoff_survived(handoff, snapshots, *, carried=False):
     if handoff and (any((r.get(handoff["tab_id"]) or {}).get("url") != handoff["url"] for r in snapshots[1::2])
-                    or carried and not _explicit_handoff_keep(handoff, snapshots)):
-        raise BrowserError("bridge_error", "未核实原待核聊天页仍保留，不释放其他任务页名额。")
+                    or (carried or handoff.get("surface") == "saved_detail")
+                    and not _explicit_handoff_keep(handoff, snapshots)):
+        raise BrowserError("bridge_error", "未核实原待核页面仍保留，不释放其他任务页名额。")
 
 
 def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False, abandoned=None, retired=()):
@@ -787,6 +853,7 @@ def recheck_source_slots(flow):
     if settled:
         saved = pool.get("slot_chat_handoff")
         carried = handoff and _carried_chat_handoff(saved, intent, handoff, snapshots)
+        require_live_detail_keep = False
         # A completed-but-uncertain send is already a durable operation hold;
         # preserve its IDs when journaling a whole-segment native finish.
         check_stop_requested()
@@ -803,6 +870,7 @@ def recheck_source_slots(flow):
                     or abandoned and (_failed_source_preparation(flow, driver, work) != abandoned
                                       or not _unbound_segment_witness(flow, abandoned, parents, snapshots, driver))
                     or handoff and _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent) != handoff
+                    or require_live_detail_keep and not _explicit_handoff_keep(handoff, snapshots)
                     or carried and _carried_chat_handoff(saved, intent, handoff, snapshots) != carried):
                 raise BrowserError("platform_state_changed", "平台或任务状态变化，旧页不关闭。")
         if handoff:
@@ -821,6 +889,7 @@ def recheck_source_slots(flow):
             elif not carried and saved != dict(handoff, marked=True):
                 raise BrowserError("bridge_error", "原聊天保留的回执或绑定未决，不重复标记或收页。")
             snapshots, _ = _slot_snapshot(driver, work)
+            require_live_detail_keep = handoff.get("surface") == "saved_detail"
             check_ready()
         disposable = (set(segment_parents) - gone) | ({abandoned["tab_id"]} if abandoned else set())
         intent, ids, snapshots, stamp = _finish_source_segment(
