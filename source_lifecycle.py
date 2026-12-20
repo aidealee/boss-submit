@@ -97,6 +97,8 @@ def _dependencies(s):
     handoff = s.get("parallel", {}).get("slot_chat_handoff") or {}
     if type(handoff.get("tab_id")) is int:
         needed.add(handoff["tab_id"])
+    needed.update(mark["tab_id"] for mark in (s.get("parallel",{}).get("slot_saved_detail_handoffs") or {}).values()
+                  if isinstance(mark,dict) and type(mark.get("tab_id")) is int)
     visit = s.get("chat_receipt_visit") or {}
     if visit.get("tab_id"):
         needed.add(visit["tab_id"])

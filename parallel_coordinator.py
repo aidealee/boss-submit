@@ -527,12 +527,13 @@ def _attest_retired_absences(flow, parents, work, stamp, intent, observed):
     return (set(saved) & set(intent.get("closed", ())) & set(still_retired)) - observed
 
 
-def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, abandoned=None):
+def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, abandoned=None, detail_pair=()):
     s, pool = flow.s, flow.s["parallel"]
-    preserved = {handoff["tab_id"]} if handoff else set()
+    holds = (handoff,) if handoff else detail_pair
+    preserved = {hold["tab_id"] for hold in holds}
     disposable = {abandoned["tab_id"]} if abandoned else set()
-    held_visit = ((handoff or {}).get("surface") == "saved_detail" and
-                  set(s.get("saved_detail_visits") or {}) == {str(handoff["tab_id"])})
+    held_visit = (holds and all(hold.get("surface") == "saved_detail" for hold in holds)
+                  and set(s.get("saved_detail_visits") or {}) == {str(t) for t in preserved})
     ignored = (pool["lanes"].get(abandoned["keyword"]) or {}) if abandoned else {}
     preps = source_lifecycle._preparations(s)
     if abandoned:
@@ -570,9 +571,9 @@ def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, ab
         if (not s.get("work_id") or guarded_work != s["work_id"]
                 or type(seen) not in (float, int) or not first <= seen <= current):
             return False
-    # The sole foreground exception is the positively identified chat that
-    # will remain open, not either of the lists we intend to release.
-    if handoff and any((rows.get(tid) or {}).get("active") is not False or (rows.get(tid) or {}).get("keep")
+    # A positively identified preserved page is not a candidate to close.
+    # None of the lists we intend to release may be protected or foreground.
+    if holds and any((rows.get(tid) or {}).get("active") is not False or (rows.get(tid) or {}).get("keep")
                        for rows in snapshots for tid in set(parents) - gone):
         return False
     # A page may have been borrowed into the session. The native segment
@@ -612,13 +613,14 @@ def _carried_chat_handoff(saved, previous, handoff, snapshots):
     return origin
 
 
-def _saved_detail_handoff(flow, parents, snapshots, driver, work, row, *, previous=None):
+def _saved_detail_handoff(flow, parents, snapshots, driver, work, row, *, previous=None, paired=False):
     """Keep the exact interrupted saved-detail visit in this round; do not inspect it."""
     s, pool = flow.s, flow.s["parallel"]
     key, op, tid = (row.get(k) for k in ("jobId", "operation_id", "source_tab_id"))
     visits = s.get("saved_detail_visits") or {}
     if (not isinstance(visits, dict) or type(tid) is not int or tid <= 0 or tid in parents or not op or not key
-            or set(visits) != {str(tid)} or not work or work != s.get("work_id")
+            or (str(tid) not in visits if paired else set(visits) != {str(tid)})
+            or not work or work != s.get("work_id")
             or s.get("archived_receipt_hold") or s.get("chat_receipt_visit") or s.get("stop_reason")):
         return None
     visit = flow.saved_visit(tid) or {}
@@ -661,14 +663,85 @@ def _saved_detail_handoff(flow, parents, snapshots, driver, work, row, *, previo
         return None
     handoff = {"tab_id":tid,"url":url,"operation_id":op,"session":driver.session,"work":work,
                "round_id":s["round_id"],"foreground":foreground,"surface":"saved_detail"}
-    saved = pool.get("slot_chat_handoff")
+    saved = _saved_pair_mark(pool, tid) if paired else pool.get("slot_chat_handoff")
     if saved is None and any(r.get("keep") for r in rows):
         # A preexisting mark has not been created/acknowledged by this workflow.
         return None
-    origin = _carried_chat_handoff(saved, previous or {}, handoff, snapshots)
+    previous = previous or {}
+    origin = (_prior_pair_origin(saved, previous, handoff, snapshots) if paired
+              else _carried_chat_handoff(saved, previous, handoff, snapshots))
     if lane.get("bound_work_id") not in {work, (origin or {}).get("work")} or not lane.get("bound_work_id"):
         return None
+    if paired and saved and saved.get("work") != work and not origin:
+        return None
     return handoff
+
+
+def _saved_pair_mark(pool, tab):
+    legacy = pool.get("slot_chat_handoff") or {}
+    if legacy.get("tab_id") == tab:
+        return legacy
+    return (pool.get("slot_saved_detail_handoffs") or {}).get(str(tab))
+
+
+def _prior_pair_origin(saved, previous, current, snapshots):
+    """Only a formerly acknowledged, same-task segment may carry an older mark."""
+    pair = previous.get("protected_detail_pair")
+    if pair is None:
+        return _carried_chat_handoff(saved, previous, current, snapshots)
+    if not isinstance(pair,list) or len(pair)!=2 or any(not isinstance(item,dict) for item in pair):
+        return None
+    tids = [item.get("tab_id") for item in pair]
+    operations = [item.get("operation_id") for item in pair]
+    ids, closed = previous.get("ids"), previous.get("closed")
+    if (any(type(t) is not int or t <= 0 for t in tids) or len(set(tids)) != 2
+            or any(not isinstance(op,str) or not op for op in operations) or len(set(operations)) != 2
+            or not previous.get("work") or previous["work"] == current["work"]
+            or previous.get("session") != current["session"] or previous.get("post_work") != current["work"]
+            or previous.get("acknowledged") is not True
+            or sorted(previous.get("pending_operations") or []) != sorted(operations)
+            or not isinstance(ids,list) or not isinstance(closed,list) or len(ids) != 1 or closed != ids
+            or type(ids[0]) is not int or ids[0] <= 0 or ids[0] in tids):
+        return None
+    origin = next((item for item in pair if item["tab_id"] == current["tab_id"]),None)
+    if (not origin or type(origin.get("carried")) is not bool
+            or origin.get("surface") != "saved_detail" or not origin.get("work")
+            or origin["work"] == current["work"]
+            or any(origin.get(k) != current.get(k) for k in
+                   ("tab_id","url","operation_id","session","round_id","surface"))
+            or saved != {**{k:v for k,v in origin.items() if k!="carried"},"marked":True}
+            or not _explicit_handoff_keep(current,snapshots)):
+        return None
+    return {k:v for k,v in origin.items() if k!="carried"}
+
+
+def _saved_detail_pair(flow, parents, snapshots, driver, work, previous):
+    s,pool=flow.s,flow.s["parallel"]
+    if (not driver.lifecycle or s.get("phase") != "parallel_wait" or s.get("subagent_wave")
+            or s.get("inflight") or pool.get("pending_reviews") or _rotation_audit_tabs(s,flow=flow) != set()
+            or _incidents(pool) or read_json(flow.root/"batch_delivery_stop.json")
+            or s.get("round_plan",{}).get("parallel_pages") != 3 or len(parents) != 1):
+        return ()
+    visits=s.get("saved_detail_visits") or {}
+    if not isinstance(visits,dict) or len(visits)!=2:
+        return ()
+    rows=flow.ledger.unresolved_round_attempts(s.get("round_id"))
+    if len(rows)!=2:
+        return ()
+    tabs=[r.get("source_tab_id") for r in rows]
+    if (any(type(t) is not int or t <= 0 for t in tabs) or {str(t) for t in tabs} != set(visits)
+            or not all(r.get("operation_id") and r.get("jobId") for r in rows)
+            or len({r["operation_id"] for r in rows})!=2 or len({r["jobId"] for r in rows})!=2):
+        return ()
+    legacy=pool.get("slot_chat_handoff") or {}
+    others=pool.get("slot_saved_detail_handoffs") or {}
+    if (legacy and (legacy.get("surface")!="saved_detail" or legacy.get("tab_id") not in tabs
+                    or str(legacy["tab_id"]) in others)
+            or not isinstance(others,dict) or set(others)-set(visits)):
+        return ()
+    holds=tuple(_saved_detail_handoff(flow,parents,snapshots,driver,work,row,previous=previous,paired=True)
+                for row in sorted(rows,key=lambda r:r["source_tab_id"]))
+    return holds if all(holds) else ()
 
 
 def _receipt_handoff(flow, parents, snapshots, driver, work, *, previous=None):
@@ -749,7 +822,8 @@ def _check_chat_handoff_survived(handoff, snapshots, *, carried=False):
         raise BrowserError("bridge_error", "未核实原待核页面仍保留，不释放其他任务页名额。")
 
 
-def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False, abandoned=None, retired=()):
+def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False,
+                           abandoned=None, retired=(), detail_pair=()):
     """Journal once, invoke Kimi's native finisher, then attest its physical result."""
     pool = flow.s["parallel"]
     pending = flow.ledger.unresolved_round_attempts(flow.s.get("round_id"))
@@ -766,6 +840,8 @@ def _finish_source_segment(flow, driver, work, candidates, before_finish, *, han
         intent["protected_handoff"] = dict(handoff)
         if carried:
             intent["carried_handoff"] = True
+    if detail_pair:
+        intent["protected_detail_pair"] = [dict(hold,carried=inherited) for hold,inherited in detail_pair]
     pool["slot_cleanup"] = intent
     flow.cp.save(refresh_views=False)
     reply = driver._command("finish_browser_work", {"workId":work}, passive=True, before_dispatch=before_finish)
@@ -784,20 +860,55 @@ def _finish_source_segment(flow, driver, work, candidates, before_finish, *, han
             or any(type(t) is not int or t not in candidates for t in ids) or len(set(ids)) != len(ids)
             or set(ids).intersection(exclusions) or type(reply.get("closed")) is not int or len(ids) != reply["closed"]):
         raise BrowserError("bridge_error", "收尾回执缺失或不一致，不重复收尾、不新开页。")
-    if handoff:
+    protected = ((handoff,carried),) if handoff else detail_pair
+    if protected:
         kept = [r.get("tabId") if isinstance(r,dict) else r for r in reply.get("handoffTabIds", [])]
         failed = [r.get("tabId") if isinstance(r,dict) else r for r in reply.get("failedTabs", [])]
-        # The current finisher need not repeat a previous segment's handoff.
-        # The carried case instead inspects the still-present original Kimi mark
-        # on both fresh post-finish inventories, never by touching the old tab.
-        if (not carried and handoff["tab_id"] not in kept) or handoff["tab_id"] in failed:
-            raise BrowserError("bridge_error", "插件未确认原待核聊天页作为交接保留，不释放名额或重试收尾。")
+        # A previously marked page need not be announced in this segment's
+        # reply, but its original physical tab/keep must survive both inventories.
+        if any((not inherited and hold["tab_id"] not in kept) or hold["tab_id"] in failed
+               for hold,inherited in protected):
+            raise BrowserError("bridge_error", "插件未确认原待核页面保留，不释放名额或重试收尾。")
     intent.update(acknowledged=True, closed=sorted(ids))
     flow.cp.save(refresh_views=False)
     snapshots, stamp = _slot_snapshot(driver, work, after_finish=True)
-    _check_chat_handoff_survived(handoff, snapshots, carried=carried)
+    for hold,inherited in protected:
+        _check_chat_handoff_survived(hold,snapshots,carried=inherited)
     intent["post_work"] = stamp
     return intent, ids, snapshots, stamp
+
+
+def _mark_saved_detail_pair(flow, driver, work, pair, previous, snapshots, ready):
+    """Journal each real handoff; never repeat an ambiguous mark or touch an inherited one."""
+    pool=flow.s["parallel"]
+    prepared=[]
+    for hold in pair:
+        saved=_saved_pair_mark(pool,hold["tab_id"])
+        older=_prior_pair_origin(saved,previous,hold,snapshots)
+        if saved and not older and (saved != dict(hold,marked=True)
+                                    or not _explicit_handoff_keep(hold,snapshots)):
+            raise BrowserError("bridge_error","原详情保留未核实，不重复标记或收页。")
+        prepared.append((hold,older or hold,bool(older),saved is not None))
+    verified={hold["tab_id"]:hold for hold,_,_,already in prepared if already}
+    for hold,_,_,already in prepared:
+        if already:
+            continue
+        ready(snapshots,verified.values())
+        marks=pool.setdefault("slot_saved_detail_handoffs",{})
+        saved=marks[str(hold["tab_id"])]=dict(hold,marked=False)
+        flow.cp.save(refresh_views=False)
+        reply=driver._command("mark_tab",{"tabId":hold["tab_id"],"keep":"handoff"},passive=True,
+                              before_dispatch=lambda:ready(snapshots,verified.values()))
+        if (reply.get("success") is not True or reply.get("managed") is not True
+                or reply.get("keep") != "handoff" or reply.get("workId") != work
+                or reply.get("tabId",hold["tab_id"]) != hold["tab_id"]):
+            raise BrowserError("bridge_error","插件未确认该原详情保留，不收页或重复标记。")
+        saved["marked"]=True
+        flow.cp.save(refresh_views=False)
+        verified[hold["tab_id"]]=hold
+        snapshots,_=_slot_snapshot(driver,work)
+        ready(snapshots,verified.values())
+    return tuple((origin,inherited) for _,origin,inherited,_ in prepared),snapshots
 
 
 def _wait_for_new_page_evidence(result, attempted):
@@ -828,10 +939,13 @@ def recheck_source_slots(flow):
     # An explicitly acknowledged finish can change the work ID. On transport
     # ambiguity do not replay it, and do not trust a new/empty session.
     finished = same_intent and intent.get("acknowledged") is True
+    if same_intent and intent.get("protected_detail_pair") and not finished:
+        raise BrowserError("bridge_error","两原详情的旧收尾尚未核实，保留且不重复操作。")
     snapshots, stamp = _slot_snapshot(driver, work, after_finish=finished)
     observed = set().union(*(set(rows) for rows in snapshots))
     gone = set(parents) - observed
     handoff, abandoned, retired = None, None, {}
+    detail_pair = ()
     segment_parents = parents
     eligible = not same_intent and not gone
     settled = eligible and _settled_segment(flow, parents, snapshots, driver, gone)
@@ -850,6 +964,9 @@ def recheck_source_slots(flow):
     if eligible and not settled:
         handoff = _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent)
         settled = handoff and _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff)
+    if eligible and not settled and not handoff:
+        detail_pair=_saved_detail_pair(flow,parents,snapshots,driver,work,intent)
+        settled=detail_pair and _settled_segment(flow,parents,snapshots,driver,gone,detail_pair=detail_pair)
     if settled:
         saved = pool.get("slot_chat_handoff")
         carried = handoff and _carried_chat_handoff(saved, intent, handoff, snapshots)
@@ -873,6 +990,20 @@ def recheck_source_slots(flow):
                     or require_live_detail_keep and not _explicit_handoff_keep(handoff, snapshots)
                     or carried and _carried_chat_handoff(saved, intent, handoff, snapshots) != carried):
                 raise BrowserError("platform_state_changed", "平台或任务状态变化，旧页不关闭。")
+        retained_pair=()
+        if detail_pair:
+            def pair_ready(views, marked):
+                check_stop_requested()
+                if (read_json(flow.root/"batch_delivery_stop.json") or wave_incident(s)
+                        or _rotation_parents(s,flow=flow)!=parents
+                        or _saved_detail_pair(flow,parents,views,driver,work,intent)!=detail_pair
+                        or not _settled_segment(flow,parents,views,driver,gone,detail_pair=detail_pair)
+                        or any(not _explicit_handoff_keep(hold,views) for hold in marked)):
+                    raise BrowserError("platform_state_changed","原详情或旧列表的证据变化，不收页。")
+            retained_pair,snapshots=_mark_saved_detail_pair(flow,driver,work,detail_pair,intent,snapshots,pair_ready)
+            before_finish=lambda:pair_ready(snapshots,detail_pair)
+        else:
+            before_finish=check_ready
         if handoff:
             if saved is None:
                 check_ready()
@@ -893,13 +1024,16 @@ def recheck_source_slots(flow):
             check_ready()
         disposable = (set(segment_parents) - gone) | ({abandoned["tab_id"]} if abandoned else set())
         intent, ids, snapshots, stamp = _finish_source_segment(
-            flow, driver, work, disposable, check_ready,
-            handoff=carried or handoff, carried=bool(carried), abandoned=abandoned, retired=retired)
+            flow, driver, work, disposable, before_finish,
+            handoff=carried or handoff, carried=bool(carried), abandoned=abandoned, retired=retired,
+            detail_pair=retained_pair)
         observed = set().union(*(set(rows) for rows in snapshots))
         gone = (gone | set(ids)) - observed
     elif finished:
         _check_chat_handoff_survived(intent.get("protected_handoff"), snapshots,
                                      carried=intent.get("carried_handoff") is True)
+        for hold in intent.get("protected_detail_pair") or ():
+            _check_chat_handoff_survived(hold,snapshots,carried=True)
         # After the segment changed, disappearance on a different browser could
         # be misleading. Grant only IDs actually acknowledged by the old finisher.
         if not stamp or stamp != intent.get("post_work"):
