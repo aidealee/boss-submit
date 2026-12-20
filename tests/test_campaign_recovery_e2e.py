@@ -111,7 +111,7 @@ class CampaignRecovery(unittest.TestCase):
             self.addCleanup(stub.stop)
         return calls
 
-    def audit(self,jid):
+    def audit(self,jid, *, alternate_tier=False):
         request=self.step("audit-request","--job-id",jid)
         stamp=request["audit_id"]
         read=self.step("audit-read","--job-id",jid,"--audit-id",stamp,actor="campaign-auditor")
@@ -119,7 +119,7 @@ class CampaignRecovery(unittest.TestCase):
         self.assertNotIn("decision",read)
         path=self.root/"independent-verdict.json"
         write_json(path,dict(jobId=jid,audit_id=stamp,verdict="APPROVE",
-                             tier=FIRST if jid=="high" else LATER,reason=DUTIES+" "+PAY))
+                             tier=FIRST if (jid == "high") != alternate_tier else LATER,reason=DUTIES+" "+PAY))
         out=self.step("audit-submit","--job-id",jid,"--audit-id",stamp,
                       "--audit-file",str(path),actor="campaign-auditor")
         for origin in ("fixture-child-1","campaign-auditor"):
@@ -131,7 +131,10 @@ class CampaignRecovery(unittest.TestCase):
                 self.assertEqual("witnessed",witness["state"])
                 self.assertEqual(out["audit_digest"],self.state["execution_audits"][jid]["witness"]["digest"])
         local=self.step("delivery-preflight","--job-id",jid)
-        self.assertEqual(("local_checks_passed",False),(local["status"],local["browser_checked"]))
+        if alternate_tier:
+            self.assertEqual("audit_mismatch",local["code"])
+        else:
+            self.assertEqual(("local_checks_passed",False),(local["status"],local["browser_checked"]))
 
     def next_job(self):
         for _ in range(12):
@@ -145,6 +148,28 @@ class CampaignRecovery(unittest.TestCase):
             self.wave=wave.get("wave_id") or wave["id"]
             self.drain(tickets)
         self.fail("Did not schedule a fixture candidate")
+
+    def test_native_differently_tiered_audit_closes_without_contact_and_recognizes_only_same_card(self):
+        from parallel_lanes import recorded_recommendation
+        self.native_transport()
+        jid = "low"
+        rec_fixture.RecommendationPool.start(self,[[jid],["retired-1"],["retired-2"]],goal=4)
+        self.assertEqual(jid,self.next_job())
+        self.audit(jid,alternate_tier=True)
+        before=len(self.bridge.details)
+        result=self.step("deliver-reviewed","--job-id",jid)
+        self.assertEqual("independent_audit_hold",result["code_detail"])
+        state=self.state
+        candidate=state["cross_page"]["candidates"][jid]
+        original=candidate["job"]
+        self.assertEqual(("incomplete",LATER),(candidate["status"],candidate["decision"]["tier"]))
+        self.assertEqual(("APPROVE",FIRST),(state["execution_audits"][jid]["verdict"],state["execution_audits"][jid]["tier"]))
+        self.assertEqual("independent_audit_hold",recorded_recommendation(state,original))
+        self.assertIsNone(recorded_recommendation(state,{**original,"salary":"New visible amount"}))
+        self.assertEqual(before,len(self.bridge.details))
+        self.assertFalse(self.bridge.contacts or state.get("inflight"))
+        self.assertFalse(Ledger(self.root,readonly=True).unresolved_round_attempts(state["round_id"]))
+        self.assertEqual(0,Ledger(self.root,readonly=True).confirmed_round_success(state["round_id"]))
 
     def witnessed_job_id(self, jid, href):
         self.native_transport()

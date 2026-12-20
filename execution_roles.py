@@ -385,10 +385,23 @@ def _audit_progress(state, case, expected_tier):
 
 
 def is_recorded_noncontact(state, key, review, candidate):
-    """Recognize an existing terminal independent hold. Never create or authorize a send."""
+    """Recognize an existing terminal independent noncontact. Never authorize a send."""
     job, jd = candidate.get("job") or {}, candidate.get("jd") or {}
     decision = candidate.get("decision") or {}
     case = (state.get("execution_audits") or {}).get(key) or {}
+    verdict = case.get("verdict")
+    if verdict == "APPROVE":
+        # The native disposition also closes without contact for an independently
+        # approved *different* tier. Accept only real configured tiers attached
+        # to the same original reader decision and terminal candidate.
+        tiers = (state.get("cross_page") or {}).get("tiers") or ()
+        expected, observed = decision.get("tier"), case.get("tier")
+        if (not isinstance(expected, str) or not isinstance(observed, str)
+                or expected not in tiers or observed not in tiers or observed == expected
+                or candidate.get("tier") != expected):
+            return False
+    elif verdict not in ("HOLD", "REJECT"):
+        return False
     if (review.get("status") != "incomplete" or review.get("code") != "independent_audit_hold"
             or candidate.get("status") != "incomplete"
             or not review.get("reason") or review["reason"] != candidate.get("reason")
@@ -399,7 +412,6 @@ def is_recorded_noncontact(state, key, review, candidate):
             or jd.get("source_tab_id") != candidate.get("source_tab_id")
             or jd.get("source_url") != candidate.get("source_url")
             or decision.get("jobId") != key or decision.get("decision") != "APPROVE"
-            or case.get("verdict") not in {"HOLD", "REJECT"}
             or not case.get("request") or not case.get("fingerprint")
             or not isinstance(case.get("reason"), str) or not case["reason"]
             or review["reason"] != "独审未确认同档可投：" + case["reason"]):

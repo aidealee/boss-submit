@@ -12,7 +12,7 @@ from ledger import Ledger
 from scripts.serial_loop import parser
 from storage import Checkpoint, exclusive, now, read_json
 import test_recommendation_pool as fixtures
-from test_round_workflow import FIRST
+from test_round_workflow import FIRST, LATER
 from workflow import Workflow
 
 
@@ -26,7 +26,7 @@ class RecordedRecommendationEcho(unittest.TestCase):
     worker = fixtures.RecommendationPool.worker
     cycle = fixtures.RecommendationPool.cycle
 
-    def seed_signed_heads(self):
+    def seed_signed_heads(self, *, tier_mismatch=False):
         original = self.start([["old-failed","new-left"],["old-hold","new-right"]], goal=10)
         for ticket in original:
             self.review(ticket)  # only the two initial windows
@@ -71,10 +71,13 @@ class RecordedRecommendationEcho(unittest.TestCase):
                            jd={**card,"ready":True,"identity_basis":"panel_id","jd_text":"Fixture full original JD.",
                                "has_more":False,"jd_clipped":False,"account_name":state["account_name"]},
                            decision={"decision":"APPROVE","jobId":key,"tier":FIRST})
+                row["tier"] = row["decision"]["tier"]
                 state["cross_page"]["candidates"][key] = row
                 case={"request":"fixture-original-audit",
                       "fingerprint":roles._candidate_fingerprint(state,key,row,"fixture-child-2","historical-wave"),
                       "auditor_id":"auditor-fixture","verdict":"HOLD","tier":None,"reason":"职责未能独立确认"}
+                if tier_mismatch:
+                    case.update(verdict="APPROVE", tier=LATER)
                 case["digest"] = roles._public_audit_digest(case)
                 case["witness"] = {"origin":"auditor-fixture","digest":case["digest"],"observed_by":"executor-fixture"}
                 state["execution_audits"] = {key:case}
@@ -83,7 +86,13 @@ class RecordedRecommendationEcho(unittest.TestCase):
         return signed,assigned
 
     def test_preexisting_signed_tickets_complete_locally_then_renew_for_new_ids_no_send(self):
-        tickets,assigned = self.seed_signed_heads()
+        self.assert_signed_echoes_preserve_original_records()
+
+    def test_preexisting_signed_tier_mismatch_echo_never_approves_or_sends(self):
+        self.assert_signed_echoes_preserve_original_records(tier_mismatch=True)
+
+    def assert_signed_echoes_preserve_original_records(self, *, tier_mismatch=False):
+        tickets,assigned = self.seed_signed_heads(tier_mismatch=tier_mismatch)
         s = self.state
         self.assertEqual(["incomplete_jd","independent_audit_hold"],[recorded_recommendation(s,j) for j in assigned])
         original_reviews = deepcopy(s["jd_reviews"])
@@ -112,6 +121,25 @@ class RecordedRecommendationEcho(unittest.TestCase):
         self.assertEqual("incomplete",s["cross_page"]["candidates"]["old-hold"]["status"])
         self.assertFalse(s["queue"] or s.get("inflight") or self.bridge.contacts)
         self.assertEqual(0,Ledger(self.root,readonly=True).cumulative_success())
+
+    def test_mismatching_approval_needs_two_valid_distinct_tiers_and_intact_attestation(self):
+        _, cards = self.seed_signed_heads(tier_mismatch=True)
+        s, card = self.state, cards[1]
+        key = card["jobId"]
+        self.assertEqual("independent_audit_hold", recorded_recommendation(s,card))
+        for value in (None, FIRST, "unknown-tier", ["not-a-tier"]):
+            with self.subTest(value=value):
+                changed=deepcopy(s);case=changed["execution_audits"][key]
+                case["tier"]=value
+                case["digest"]=case["witness"]["digest"]=roles._public_audit_digest(case)
+                self.assertIsNone(recorded_recommendation(changed,card))
+        for field in ("witness","digest","fingerprint","request"):
+            changed=deepcopy(s);del changed["execution_audits"][key][field]
+            self.assertIsNone(recorded_recommendation(changed,card),field)
+        for field,value in (("tier",LATER),("status","ready")):
+            changed=deepcopy(s);changed["cross_page"]["candidates"][key][field]=value
+            self.assertIsNone(recorded_recommendation(changed,card),field)
+        self.assertIsNone(recorded_recommendation(s,{**card,"salary":"Different observed range"}))
 
     def test_changed_evidence_wrong_account_unknown_or_live_conflict_never_dedup(self):
         tickets, assigned=self.seed_signed_heads()
