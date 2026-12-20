@@ -300,13 +300,13 @@ def _prior_day_archive(flow):
     return flow.root/"ended_rounds"/(sha256(flow.s["session_id"].encode()).hexdigest()+".json")
 
 
-def _previous_day_idle(flow):
+def _previous_day_idle(flow, *, inspect_completed_wave=False):
     from parallel_coordinator import _rotation_audit_tabs
     from source_lifecycle import _preparations
     s = flow.s
     if (read_json(flow.root/"batch_delivery_stop.json") is not None or
             any(e.get("code") for e in _stops(s,None)[2:]) or
-            any(s.get(k) for k in ("inflight","subagent_wave","pending_revision","pending_page",
+            any(s.get(k) for k in ("inflight","pending_revision","pending_page",
                  "reopening_sources","saved_detail_visits","opening_source_tab","chat_receipt_visit",
                  "revision_cleanup_incident","receipt_rollover")) or
             s.get("parallel",{}).get("pending_reviews") or _rotation_audit_tabs(s,flow=flow) != set() or
@@ -314,6 +314,70 @@ def _previous_day_idle(flow):
         raise BrowserError("prior_round_not_settled","昨天仍有工单、发送或站方暂停记录；保留原状，不开启新批。")
     if not s.get("account_name") or not s.get("session_id") or not s.get("round_id"):
         raise BrowserError("prior_round_not_settled","上个批次的归属未核实，未更改原记录。")
+    if s.get("subagent_wave"):
+        if inspect_completed_wave:
+            return _verified_finished_readers(flow)
+        raise BrowserError("prior_round_not_settled","昨天仍有工单、发送或站方暂停记录；保留原状，不开启新批。")
+
+
+def _verified_finished_readers(flow):
+    """Only native, finished read-only tickets can retire an old halted wave."""
+    from storage import lock_info
+    import subagent_worker as workers
+
+    s, wave = flow.s, flow.s["subagent_wave"]
+    # The enclosing init owns the old checkpoint lock. A halted checkpoint
+    # rejects every new worker page operation; a previously admitted reader
+    # still has its ticket OS lock, which must be checked independently.
+    try:
+        wid = wave["id"]
+        if (s.get("phase") != "halted" or not re.fullmatch(r"[0-9a-f]{32}",str(wid)) or
+                not re.fullmatch(r"[0-9a-f]{32}",str(s["round_id"])) or wave.get("draining")
+                or any(s.get(k) for k in ("queue","decision","current_jd","drain_approved"))
+                or read_json(flow.cp.path) != s):
+            raise ValueError
+        base=(flow.root/"subagent_rounds").resolve()
+        segment=(base/s["round_id"]/wid).resolve(strict=True)
+        if segment.parent.parent != base or segment.name != wid or segment.parent.name != s["round_id"]:
+            raise ValueError
+        if any((segment/m).exists() for m in ("STOP","CANCELLED")) or any(segment.glob("incident-*.json")):
+            raise ValueError
+        dirs=[p for p in segment.iterdir() if p.is_dir()]
+        if (not dirs or any(p.resolve().parent != segment or p.name != p.resolve().name
+                            or not re.fullmatch(r"[0-9]+(?:-[0-9a-f]{32})?",p.name)
+                            or (info := lock_info(p))["active"] or info.get("stop_pending") for p in dirs)):
+            raise ValueError
+        handles=wave["tickets"]
+        pool=s.get("parallel") or {}
+        roster=pool.get("registered_agents") or {}
+        if not isinstance(handles,list) or not handles or len({t["slot"] for t in handles}) != len(handles):
+            raise ValueError
+        receipts,completed_tabs=[],set()
+        for ticket in handles:
+            path, req=workers._request(ticket)
+            if (path.parent not in dirs or path.parent.parent != segment or ticket["wave"] != wid
+                    or ticket["round_id"] != s["round_id"] or req["checkpoint"] != flow.cp.path.name
+                    or (req.get("session"),req.get("account"),req.get("profile_hash"),req.get("plan"),req.get("daemon_url"))
+                       != (s.get("bridge_session"),s["account_name"],s.get("profile_hash"),s.get("round_plan"),flow.args.daemon_url)
+                    or workers._generation(req) != workers._generation(s)
+                    or not ticket.get("agent_id") or roster.get(str(ticket["slot"])) != ticket["agent_id"]):
+                raise ValueError
+            lane=(pool.get("lanes") or {}).get(ticket["keyword"]) or {}
+            result=workers.read_result(ticket)
+            if (not result or result.get("agent_id") != ticket["agent_id"] or result.get("kind") != "complete"
+                    or not isinstance(result.get("receipt"),str) or not result["receipt"]
+                    or result.get("decision") is not None or result.get("code")
+                    or result["event"].get("kind") not in {"review_reused","terminal_echo"}
+                    or result["lane"].get("target") != lane.get("target")
+                    or not isinstance(lane.get("target"),dict) or type(ticket["tab_id"]) is not int
+                    or ticket["tab_id"] <= 0 or lane["target"].get("tab_id") != ticket["tab_id"]
+                    or ticket["tab_id"] in completed_tabs or result["lane"].get("number") != lane.get("number")):
+                raise ValueError
+            receipts.append(workers._digest(result))
+            completed_tabs.add(ticket["tab_id"])
+        return {"wave_id":wid,"result_hashes":sorted(receipts),"tab_ids":sorted(completed_tabs)}
+    except (KeyError,TypeError,ValueError,OSError) as exc:
+        raise BrowserError("prior_round_not_settled","昨天仍有活动或无法核实的旧工单，不收页、不启动新批。") from exc
 
 
 def _dated_seal_safe(flow):
@@ -636,7 +700,6 @@ def _independent_day_idle(flow):
     from execution_roles import independent_previous_day
     from workflow import RECHECKABLE_PAGE_STOPS
 
-    _previous_day_idle(flow)
     s, a = flow.s, flow.args
     local_stops = RECHECKABLE_PAGE_STOPS | {
         "day_changed","selector_broken","consecutive_unknown","receipt_streak_resolved","target_reached"}
@@ -651,6 +714,7 @@ def _independent_day_idle(flow):
         raise BrowserError("daily_limit","今天共享台账的已确认沟通已达本机保护上限，未开新批。")
     if flow.ledger.unresolved_attempts(on_date=now().date().isoformat()):
         raise BrowserError("current_day_receipt_hold","今天已另有未决沟通，不能把它们当作昨天的记录。")
+    return _previous_day_idle(flow,inspect_completed_wave=True)
 
 
 def _copy_inactive_checkpoint(flow):
@@ -674,8 +738,9 @@ def _start_independent_day(flow):
 
     s, a = flow.s, flow.args
     try:
-        _independent_day_idle(flow)
-        verify_inactive_predecessor_pages(flow)
+        settled = _independent_day_idle(flow)
+        if settled is None:
+            verify_inactive_predecessor_pages(flow)
         # New account evidence is separate from the old cursor and old role.
         check = Browser(session="boss-submit-day-check-"+uuid4().hex[:12],daemon_url=a.daemon_url)
         check.expected_user = s["account_name"]
@@ -683,9 +748,15 @@ def _start_independent_day(flow):
         if not current or current != s["account_name"]:
             raise BrowserError("account_mismatch","本日账号与已记录账号不一致，未开新批。")
         check_stop_requested()
-        _independent_day_idle(flow)
+        def same_boundary():
+            check_stop_requested()
+            if _independent_day_idle(flow) != settled:
+                raise BrowserError("prior_round_changed","旧工单、账号、日限额或安全状态有变化，不收页、不启动新批。")
+        same_boundary()
         _copy_inactive_checkpoint(flow)
-        check_stop_requested()
+        if settled is not None:
+            verify_inactive_predecessor_pages(flow, settled=settled, check_idle=same_boundary)
+        same_boundary()
         return flow.init(fresh_page=True,verified_user=current,independent_day=True)
     except BrowserError as exc:
         if flow.s is not s:

@@ -4,6 +4,8 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
+import subagent_worker as workers
 import unittest
 from unittest.mock import patch
 
@@ -78,8 +80,28 @@ class PreviousDaySeal(unittest.TestCase):
         key=payload["args"].get("tabId")
         self.controls.append((session,cmd,key))
         if session=="boss-submit-old":
-            self.assertIn(cmd,{"list_tabs","list_browser_tabs"})
-        self.assertNotIn(cmd,{"close_tab","finish_browser_work","mark_tab"})
+            admitted={"list_tabs","list_browser_tabs"}
+            if getattr(self,"completed_reader_fixture",False):
+                admitted.update({"evaluate","finish_browser_work"})
+            self.assertIn(cmd,admitted)
+        self.assertNotIn(cmd,{"close_tab","mark_tab"})
+        if cmd=="finish_browser_work":
+            self.assertTrue(self.completed_reader_fixture)
+            self.assertEqual(("boss-submit-old",{"workId":self.work}),(session,payload["args"]))
+            live=sorted(self.old_tabs.intersection(self.site.tabs))
+            if self.partial_finish:
+                live=live[:1]
+            for tid in live:
+                self.assertFalse(self.site.tabs[tid]["active"] or self.site.marked.get(tid))
+                self.site.tabs.pop(tid)
+                self.site.closed.append(tid)
+            remaining=sorted(self.old_tabs.intersection(self.site.tabs))
+            if not remaining:
+                self.old_stamp=None
+            if getattr(self,"interrupt_after_native_finish",False):
+                raise KeyboardInterrupt
+            return {"ok":True,"data":{"success":True,"closed":len(live),"closedTabIds":live,
+                                       "remainingTabIds":remaining,"releasedTabIds":[],"handoffTabIds":[],"failedTabs":[]}}
         response=static_fixture.StaticOldPageHandoff.request(self,driver,route,payload,timeout)
         if session=="boss-submit-old" and cmd=="list_tabs":
             response["data"]["workId"]=self.old_stamp
@@ -285,6 +307,142 @@ class PreviousDaySeal(unittest.TestCase):
         self.assertEqual("prior_host_unverified",self.close_yesterday(role=None,declared="fixture-host")["code"])
         self.checked_independent_day("operational_executor")
         self.assertEqual("execution_role_denied",self.cli("resume",role=None,declared="fixture-executor")["code"])
+
+    def seed_completed_previous_wave(self):
+        self.use_workflow_only()
+        self.completed_reader_fixture=True
+        self.partial_finish=False
+        cp=Checkpoint(self.root)
+        s=cp.state
+        lanes={}
+        for slot,tid in enumerate(sorted(self.old_tabs),1):
+            src=s["source_tabs"][str(tid)]
+            if slot == 1:
+                src["keyword"]=None
+            lane=dict(target=dict(src),keyword=src.get("keyword") or "",number=slot,agent_slot=slot,
+                      account_name=ACCOUNT,status="active")
+            if slot != 1:
+                lane["bound_work_id"]=self.work
+            lanes[lane["keyword"]]=lane
+        who="fixture-old-reader-one"
+        s["parallel"]=dict(lanes=lanes,pending_reviews={},registered_agents={"1":who})
+        wave="e"*32
+        scope=SimpleNamespace(root=self.root,cp=cp,s=s,args=SimpleNamespace(daemon_url=s["execution_grant"]["daemon_url"]))
+        source=lanes[""]
+        handle=workers.create_ticket(scope,wave=wave,slot=1,lane=source,agent_id=who,renewal=True)
+        event={"kind":"review_reused","job":{"jobId":"old-reader-synthetic","source_tab_id":handle["tab_id"],
+                                          "source_url":source["target"]["url"]}}
+        result=workers._envelope(handle,who,source,event,kind="complete",receipt="synthetic-native-reader-result")
+        path=Path(handle["ticket"]).with_name("result.json")
+        write_json(path,result)
+        s["subagent_wave"]={"id":wave,"tickets":[handle]}
+        cp.save(refresh_views=False)
+        self.assertEqual(result,workers.read_result(handle))
+        self.original=read_json(cp.path)
+        return path
+
+    def test_cross_day_drained_reader_and_original_owned_pages_transition_to_zero(self):
+        receipt=self.seed_completed_previous_wave()
+        before=receipt.read_bytes()
+        result=self.start_today()
+        self.assertNotIn("code",result,result)
+        current=read_json(Checkpoint(self.root).path)
+        self.assertEqual((0,40),(result["round_confirmed"],result["remaining"]))
+        self.assertNotEqual(OLD,current["round_id"])
+        self.assertEqual(self.old_tabs,set(self.site.closed))
+        self.assertEqual([0],self.new_opens)
+        self.assertEqual(1,sum(op=="finish_browser_work" for _,op,_ in self.controls))
+        self.assertIn(self.site.user_tab,self.site.tabs)
+        self.assertIn(self.witness,self.site.tabs)
+        self.assertFalse(any(op=="attach_tab" and tid in self.old_tabs for _,op,tid in self.controls))
+        self.assertEqual(before,receipt.read_bytes())
+        archive,=list((self.root/"inactive_rounds").glob("*.json"))
+        self.assertEqual(self.original,read_json(archive))
+        self.assertFalse((self.root/"ended_rounds").exists())
+        self.assertEqual(self.old_operations.keys(),self.ledger.delivery_blocks(current,self.old_operations))
+        self.assertEqual(self.old_operations,{k:self.ledger.get_operation(k) for k in self.old_operations})
+        self.assertFalse(self.site.contacts)
+
+    def test_cross_day_live_missing_or_mismatched_reader_and_real_guard_cannot_even_probe_browser(self):
+        path=self.seed_completed_previous_wave()
+        old=path.read_bytes()
+        checkpoint=Checkpoint(self.root).path
+        origin=checkpoint.read_bytes()
+        path.unlink()
+        self.assertEqual("prior_round_not_settled",self.start_today()["code"])
+        path.write_bytes(old)
+        with exclusive(path.parent,step="review-read"):
+            self.assertEqual("prior_round_not_settled",self.start_today()["code"])
+        bad=dict(read_json(path),lease="bad",receipt="synthetic changed outcome")
+        write_json(path,bad)
+        self.assertEqual("prior_round_not_settled",self.start_today()["code"])
+        path.write_bytes(old)
+        incident=path.parents[1]/"incident-fixture.json"
+        write_json(incident,{"code":"risk_control","detail":"synthetic real flag"})
+        self.assertEqual("prior_round_not_settled",self.start_today()["code"])
+        self.assertEqual(origin,checkpoint.read_bytes())
+        self.assertFalse((self.root/"inactive_rounds").exists())
+        self.no_browser_work()
+
+    def test_protected_unknown_and_security_pages_never_closed_across_day(self):
+        self.seed_completed_previous_wave()
+        cp=Checkpoint(self.root).path
+        saved=cp.read_bytes()
+        self.site.marked[112]="handoff"
+        self.assertEqual("page_limit_reached",self.start_today()["code"])
+        del self.site.marked[112]
+        self.site.tabs[119]=dict(tabId=119,url=self.site.tabs[112]["url"],active=False)
+        self.site.owner[119]="boss-submit-old"
+        self.assertEqual("page_limit_reached",self.start_today()["code"])
+        del self.site.tabs[119]
+        dom=self.site.dom
+        def gated(tid,op,args):
+            if tid==112 and op=="inspect":
+                return {"error":"risk_control","detail":"synthetic old list challenge"}
+            return dom(tid,op,args)
+        self.site.dom=gated
+        self.assertEqual("risk_control",self.start_today()["code"])
+        self.assertEqual(saved,cp.read_bytes())
+        self.assertFalse(self.new_opens or self.site.closed or self.site.contacts)
+        self.assertFalse(any(op=="finish_browser_work" for _,op,_ in self.controls))
+
+    def test_partial_native_close_does_not_repeat_or_start_and_only_absence_enables_restart(self):
+        self.seed_completed_previous_wave()
+        self.partial_finish=True
+        cp=Checkpoint(self.root).path
+        saved=cp.read_bytes()
+        self.assertEqual("page_limit_reached",self.start_today()["code"])
+        self.assertEqual(1, len(self.site.closed))
+        self.assertEqual("page_limit_reached",self.start_today()["code"])
+        self.assertEqual(1,sum(op=="finish_browser_work" for _,op,_ in self.controls))
+        self.assertEqual(saved,cp.read_bytes())
+        self.assertFalse(self.new_opens or self.site.contacts)
+        for tid in self.old_tabs.intersection(self.site.tabs):
+            del self.site.tabs[tid]
+        self.old_stamp=None
+        self.assertNotIn("code",self.start_today())
+        self.assertEqual(1,sum(op=="finish_browser_work" for _,op,_ in self.controls))
+        self.assertFalse(self.site.contacts)
+
+    def test_crash_after_native_finish_recovers_from_current_absence_without_another_close(self):
+        self.seed_completed_previous_wave()
+        cp=Checkpoint(self.root).path
+        saved=cp.read_bytes()
+        self.interrupt_after_native_finish=True
+        with self.assertRaises(KeyboardInterrupt):
+            self.start_today()
+        self.assertEqual(saved,cp.read_bytes())
+        self.assertEqual(self.old_tabs,set(self.site.closed))
+        self.assertFalse(self.new_opens)
+        persisted=next((self.root/"previous_day_page_cleanup").glob("*.json"))
+        self.assertNotIn("verified_closed",read_json(persisted))
+        self.interrupt_after_native_finish=False
+        result=self.start_today()
+        self.assertNotIn("code",result,result)
+        self.assertEqual((0,40),(result["round_confirmed"],result["remaining"]))
+        self.assertEqual([0],self.new_opens)
+        self.assertEqual(1,sum(op=="finish_browser_work" for _,op,_ in self.controls))
+        self.assertFalse(self.site.contacts)
 
     def test_new_day_wont_adopt_old_grant_change_tools_cross_platform_guard_or_ignore_todays_unknown(self):
         self.use_workflow_only()

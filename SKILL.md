@@ -2,7 +2,7 @@
 name: boss-submit
 description: 在 Dot 中通过 Chrome Kimi WebBridge 查找和审核 BOSS 直聘岗位、按用户授权联系招聘方，或续跑、核对送达和汇报。
 metadata:
-  version: "2.5.10"
+  version: "2.5.11"
 ---
 
 # boss-submit

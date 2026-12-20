@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 import parallel_lanes
 from browser import Browser, BrowserError
-from storage import check_stop_requested, now, read_json
+from storage import check_stop_requested, now, read_json, write_json
 
 
 def after_step(flow, result):
@@ -571,13 +571,89 @@ def _close_saturated_segment(flow, driver, tabs, hold, original_marker):
     flow.cp.save(refresh_views=False)
 
 
-def verify_inactive_predecessor_pages(flow):
+def verify_inactive_predecessor_pages(flow, *, settled=None, check_idle=None):
     s = flow.s
     slots = {**s.get("superseded_source_tabs",{}),**s.get("source_tabs",{})}
-    return _verify_absent_previous_day_tabs(flow,slots,None,independent=True)
+    return _verify_absent_previous_day_tabs(flow,slots,None,independent=True,settled=settled,check_idle=check_idle)
 
 
-def _verify_absent_previous_day_tabs(flow, slots, original_marker, *, independent=False):
+def _retire_completed_previous_wave(flow,driver,work,slots,known,settled,check_idle):
+    """Finish only the exact old, normally settled browser group. No old checkpoint write."""
+    from parallel_coordinator import _match_source, _slot_snapshot
+    s=flow.s
+    session=s["bridge_session"]
+    sources={r["tab_id"]:r for r in slots.values() if r.get("borrowed") is False}
+    account=s["account_name"]
+    if (not driver.lifecycle or driver.session != session or s.get("phase") != "halted"
+            or s.get("archived_receipt_hold") and not archived_page_released(s)):
+        raise BrowserError("page_limit_reached","旧浏览器工作段、能力或保留页面不能核实，不关页。")
+    def verify(groups):
+        live=known.intersection(set().union(*(rows.keys() for rows in groups)))
+        if (any(set(rows) != live or any(r.get("borrowed") is not False for r in rows.values())
+               for rows in groups[::2]) or _dependencies(dict(s,subagent_wave=None)) & live):
+            raise BrowserError("page_limit_reached","原工作段仍有未知、借用或受保护标签，全部保留。")
+        for tid in live:
+            source=sources.get(tid) or {}
+            lanes=[row for row in s.get("parallel",{}).get("lanes",{}).values()
+                   if (row.get("target") or {}).get("tab_id") == tid]
+            lane=lanes[0] if len(lanes)==1 else {}
+            parent=lane.get("target") or {}
+            recorded={lane[k] for k in ("bound_work_id","guarded_park_work") if lane.get(k)}
+            # The first lane can lack a persisted work stamp. Accept only its
+            # exact signed, completed read of this binding plus the current
+            # native work inventory; never overwrite a conflicting stamp.
+            if (not source or source.get("released") or lane.get("account_name") != account
+                    or not (work in recorded or not recorded and tid in settled["tab_ids"])
+                    or any(source.get(k) != parent.get(k) for k in
+                           ("tab_id","url","session","keyword","borrowed","created_in_round","applied_filters"))
+                    or not _match_source(driver,groups,tid,source["url"])
+                    or any((rows.get(tid) or {}).get("active") is not False or rows[tid].get("keep")
+                           for rows in groups)):
+                raise BrowserError("page_limit_reached","旧任务页归属、保留或前台状态未核实，保留原页。")
+        return live
+
+    check_idle()
+    before,stamp=_slot_snapshot(driver,work)
+    live=verify(before)
+    if stamp != work or not live:
+        raise BrowserError("page_limit_reached","旧工作段的可释放标签发生变化，未关闭。")
+    path=flow.root/"previous_day_page_cleanup"/(sha256(s["round_id"].encode()).hexdigest()+".json")
+    if path.exists():
+        raise BrowserError("page_limit_reached","原工作段已尝试收尾，未证明原页消失，不重复关闭。")
+    # Evaluate only these exact registered background list pages, after the
+    # passive host/ownership checks. It is not a tab adoption or chat access.
+    driver.expected_user=account
+    for tid in sorted(live):
+        source=sources[tid]
+        driver.tab_id,driver.expected_url=tid,driver._page_key(source["url"])
+        driver.page_filters=source.get("applied_filters") or []
+        page=driver._op("inspect")
+        if (page.get("user") != account or driver._page_key(page.get("target_url")) != driver.expected_url):
+            raise BrowserError("account_unverified","旧页当前账号或地址不符，不关页。")
+    def before_finish():
+        check_idle()
+        current,current_stamp=_slot_snapshot(driver,work)
+        if current_stamp != work or verify(current) != live:
+            raise BrowserError("page_limit_reached","旧页在关闭前改变，全部保留。")
+    before_finish()
+    intent={"session":session,"work":work,"round_id":s["round_id"],"completed_readers":settled,"ids":sorted(live)}
+    write_json(path,intent)
+    reply=driver._command("finish_browser_work",{"workId":work},passive=True,before_dispatch=before_finish)
+    closed=reply.get("closedTabIds")
+    if (reply.get("success") is not True or not isinstance(closed,list) or
+            any(type(t) is not int for t in closed) or sorted(closed) != sorted(live)
+            or type(reply.get("closed")) is not int or reply.get("closed") != len(live)
+            or any(reply.get(k,[]) != [] for k in ("remainingTabIds","releasedTabIds","handoffTabIds","failedTabs"))):
+        raise BrowserError("page_limit_reached","未证实旧页面全部关闭，不新开、不重复收尾。")
+    after,_=_slot_snapshot(driver,work,after_finish=True)
+    if (any(known.intersection(rows) for rows in after)
+            or any(rows for rows in after[::2])):
+        raise BrowserError("page_limit_reached","旧标签仍在或原会话有变化，不开新页。")
+    check_idle()
+    write_json(path,dict(intent,verified_closed=sorted(live)))
+
+
+def _verify_absent_previous_day_tabs(flow, slots, original_marker, *, independent=False,settled=None,check_idle=None):
     """Only passive, current browser absence frees predecessor capacity."""
     from parallel_coordinator import _slot_snapshot
     from round_lifecycle import verify_previous_day_seal
@@ -613,6 +689,11 @@ def _verify_absent_previous_day_tabs(flow, slots, original_marker, *, independen
     # not the value of a retired work ID, that matters. Both inventories
     # already agreed on the stamp and may contain no extra owned pages.
     stamp_ok = stamp is None or (isinstance(stamp,str) and bool(stamp) and (independent or stamp==work))
+    if (independent and settled is not None and check_idle and stamp == work
+            and any(known.intersection(rows) for rows in snapshots)):
+        _retire_completed_previous_wave(flow,driver,work,slots,known,settled,check_idle)
+        snapshots,stamp = _slot_snapshot(driver,work,after_finish=True)
+        stamp_ok = stamp is None or isinstance(stamp,str) and bool(stamp)
     if (not driver.lifecycle or not stamp_ok
             or any(known.intersection(rows) for rows in snapshots)
             or any(any(row.get("borrowed") is not True for row in rows.values()) for rows in snapshots[::2])):
