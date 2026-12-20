@@ -241,6 +241,18 @@ def is_confirmed_delivery(row):
     return kind == "delivery_notice"
 
 
+def _explicit_action_without_delivery(row):
+    """Display-only count: permit no inference of acceptance, delivery or eligibility."""
+    receipt = row.get("receipt") or {}
+    action = receipt.get("verified_submit_action") if isinstance(receipt, dict) else None
+    if (row.get("status") != "unknown" or row.get("legacy_source")
+            or not isinstance(action,dict) or action.get("kind") != "bound_explicit_send"
+            or receipt.get("evidence_kind") in {"multiple_receipt_surfaces","conflicting_notices","post_click_unavailable"}):
+        return False
+    return all(row.get(k) and action.get(k) == row[k]
+               for k in ("jobId","round_id","session_id","operation_id","account_name"))
+
+
 def _reviewable_contact(row):
     if row["status"] == "unknown":
         return True
@@ -855,6 +867,9 @@ class Ledger:
         }
         if round_id:
             result["round_confirmed"] = _confirmed_round_count((r for r in history if r["status"] == "success"), round_id)
+            result["round_submit_actions_without_receipt"] = len({
+                row["operation_id"] for row in rows if row.get("round_id") == round_id
+                and _explicit_action_without_delivery(row)})
         if include_audit is None:
             include_audit = self.readonly
         if include_audit:

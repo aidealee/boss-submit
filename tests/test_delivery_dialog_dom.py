@@ -245,16 +245,31 @@ start.click=()=>{
 };
 receiptTarget=call("begin").receiptTarget;
 assert.equal(call("inspect_delivery").delivery_notice,proof);
+assert.equal(call("inspect_delivery").receipt_binding,"begin_bound_same_panel_notice");
+assert.ok(!call("inspect_delivery",{receiptTarget:{jobId:job.jobId,bossId:"wrong"}}).receipt_binding);
 const otherProofMount=body.add("div","ant-message",proof);
 const dualProof=call("inspect_delivery");
 assert.ok(!dualProof.delivery_notice,"two independent receipt surfaces are not one clear outcome");
 assert.equal(dualProof.ambiguous_receipt,true);
+assert.ok(!dualProof.receipt_binding);
 assert.equal(dualProof.delivery_observation.signal,"ambiguous_delivery_notice");
 assert.equal(call("dismiss").clicked,false);
 assert.equal(call("stay").clicked,false);
 otherProofMount.remove();
 assert.equal(call("stay").clicked,true);
 expectNoDelivery();
+// The click is tracked separately only on a unique, exact, bound explicit control.
+const oldDraft=body.add("div","dialog-wrap");
+oldDraft.add("p","","打招呼内容");
+const oneSend=oldDraft.add("button","","发送招呼");
+oneSend.click=()=>{clicks.push("synthetic-explicit-action");};
+assert.equal(call("inspect_delivery").draft,true);
+assert.equal(call("send").bound_submit_action,true);
+assert.equal(call("send",{receiptTarget:{jobId:job.jobId,bossId:"other"}}).bound_submit_action,false);
+const otherSend=oldDraft.add("button","","发送招呼"); otherSend.click=()=>{throw Error("first old control unchanged");};
+assert.equal(call("send").bound_submit_action,false);
+otherSend.remove();
+oldDraft.remove();
 const makeQuota=(used,left,label="知道了")=>{
   const layer=body.add("div","dialog-wrap");
   layer.add("p","",`您今天已与 ${used} 位BOSS沟通，还剩 ${left} 次`);

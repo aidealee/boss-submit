@@ -848,6 +848,11 @@
     const confirmedProof = evidenceSurfaces.length === 1 ? word(text(evidenceSurfaces[0]),w.delivery_proof) : "";
     const proof = confirmedProof || word(notice,w.proof);
     const sentFailure = word(notice,w.failure);
+    const sameReceiptRecipient = () => {
+      const witness = job.receiptTarget;
+      return Boolean(verified && witness?.jobId === job.jobId && witness.bossId &&
+        receiptRecipient() === witness.bossId);
+    };
     const stayEl = dialogs.map(d => dialogButton(d,w.stay)).find(Boolean);
     const draft = dialogs.find(d=>word(text(d),w.draft) && !word(text(d),w.proof));
     const sendEl = draft && dialogButton(draft,w.send);
@@ -914,6 +919,14 @@
         recipient_bound:Boolean(greet?.recipientBound), dialogs:Math.min(reply.dialog,8)
       };
       if (greet?.attributed) reply.receipt_binding = "begin_bound_greeting";
+      if (!greet && confirmedProof && !sentFailure && !unavailable && sameReceiptRecipient()) {
+        // The old same-page notice is already accepted as a live result. Only
+        // an exact notice or sole exact heading may also be journaled for restart.
+        const surface = evidenceSurfaces[0];
+        const headings = all("h1,h2,h3,h4,[role=heading]",surface).filter(visible);
+        if (exact(surface,[confirmedProof]) || headings.length === 1 && exact(headings[0],[confirmedProof]))
+          reply.receipt_binding = "begin_bound_same_panel_notice";
+      }
       return reply;
     }
     if (op==="dismiss") {
@@ -978,8 +991,12 @@
     if (op==="send") {
       if (sendEl && contactState === "open" && !greet && !proof && !sentFailure && !ambiguousReceipt) {
         const explicit_send = exact(sendEl,w.explicit_send);
+        const exactControls = all(s.dialog_button,draft).filter(el=>visible(el) && exact(el,w.explicit_send) &&
+          !el.matches(":disabled,[aria-disabled='true']"));
+        const bound_submit_action = Boolean(explicit_send && job.expectedJD && dialogs.length === 1 &&
+          exactControls.length === 1 && exactControls[0] === sendEl && sameReceiptRecipient() && !unavailable);
         sendEl.click();
-        return {clicked:true,explicit_send};
+        return {clicked:true,explicit_send,bound_submit_action};
       }
       return {clicked:false};
     }

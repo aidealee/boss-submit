@@ -1977,8 +1977,12 @@ class Browser:
                 evidence = outcome.get("snippet") or outcome["delivery_notice"]
                 receipt = {"status":"success", "detail":evidence, "evidence":evidence, "evidence_kind":"delivery_notice",
                            "remaining":outcome["remaining"], "used":outcome["used"]}
-                if outcome.get("receipt_binding") == "begin_bound_greeting" and arg["receiptTarget"]:
-                    self._delivery_event("bound_delivery_observed", {},receipt=receipt)
+                if (outcome.get("receipt_binding") in {"begin_bound_greeting","begin_bound_same_panel_notice"}
+                        and arg["receiptTarget"]):
+                    # Do not journal arbitrary surrounding popup text. The exact
+                    # accepted native notice belongs to this operation.
+                    proof = outcome["delivery_notice"]
+                    self._delivery_event("bound_delivery_observed", {},receipt={**receipt,"detail":proof,"evidence":proof})
                 # A later platform or page error must not erase an observed receipt.
                 try:
                     if outcome.get("stay"):
@@ -2007,7 +2011,8 @@ class Browser:
                 sent = bool(submit.get("clicked"))
                 clicked_send = sent and bool(submit.get("explicit_send"))
                 self._delivery_event("confirmation_action", {"click_acknowledged":sent,
-                                                             "explicit_control":clicked_send})
+                      "explicit_control":clicked_send, "bound_submit_action": bool(
+                          clicked_send and arg["receiptTarget"] and submit.get("bound_submit_action") is True)})
                 if sent:
                     deadline = time.monotonic()+self.timing["delivery_wait_seconds"]
             if time.monotonic()>=deadline:

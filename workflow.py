@@ -708,6 +708,8 @@ class Workflow:
             progress = stats.get("round_progress")
             confirmed = progress["confirmed"] if progress else stats["round_confirmed"] + s.get("legacy_round_confirmed", 0)
         summary.update(self.target_progress(cumulative=stats["cumulative"]["success"], confirmed=confirmed))
+        if stats.get("round_submit_actions_without_receipt") is not None:
+            summary["round_submit_actions_without_receipt"] = stats["round_submit_actions_without_receipt"]
         return summary
 
     def set_tab(self, info):
@@ -1404,7 +1406,7 @@ class Workflow:
                 event[k] = v
             elif k == "dialogs" and type(v) is int and 0 <= v <= 8:
                 event[k] = v
-            elif k in {"recipient_bound","click_acknowledged","explicit_control","panel_verified"} and type(v) is bool:
+            elif k in {"recipient_bound","click_acknowledged","explicit_control","panel_verified","bound_submit_action"} and type(v) is bool:
                 event[k] = v
         trace = intent.setdefault("delivery_observations",[])
         if not trace or {k:v for k,v in trace[-1].items() if k != "at"} != event:
@@ -1414,6 +1416,14 @@ class Workflow:
             elif stage == "bound_delivery_observed":
                 trace[-1] = dict(event,at=now().isoformat())
                 self.cp.save(refresh_views=False)
+        if (stage == "confirmation_action" and not intent.get("guarded_submit_action")
+                and all(event.get(k) is True for k in ("click_acknowledged","explicit_control","bound_submit_action"))
+                and any(e.get("stage") == "begin_acknowledged" and e.get("recipient_bound") is True for e in trace)):
+            intent["guarded_submit_action"] = {
+                "kind":"bound_explicit_send","operation_id":intent["operation_id"],"jobId":intent["jobId"],
+                "round_id":intent["round_id"],"session_id":s["session_id"],"account_name":s["account_name"]
+            }
+            self.cp.save(refresh_views=False)
         if receipt is not None and stage == "bound_delivery_observed" and not intent.get("guarded_delivery_receipt"):
             expected = {"已向BOSS发送消息","招呼已发送","招呼发送成功"}
             if (not any(e.get("stage") == "begin_acknowledged" and e.get("recipient_bound") is True for e in trace)
@@ -1840,6 +1850,13 @@ class Workflow:
             detail += ("；关闭回执弹窗时需要复核：" if popup_error else "；返回原列表时需要复核：") + cleanup_error["detail"]
         if s["inflight"].get("delivery_observations"):
             result["delivery_observations"] = list(s["inflight"]["delivery_observations"])
+        # A completed explicit action is not delivery, eligibility, or permission
+        # to continue. A failed, skipped, conflicting or interrupted result is
+        # deliberately not credited even if a control was clicked.
+        if (status in {"success","unknown"} and s["inflight"].get("guarded_submit_action")
+                and not cleanup_error and result.get("evidence_kind") not in
+                    {"multiple_receipt_surfaces","conflicting_notices","post_click_unavailable"}):
+            result["verified_submit_action"] = dict(s["inflight"]["guarded_submit_action"])
         row = self.commit(job, decision, status, detail, op, receipt=result, **extra)
         return self.complete(row)
 

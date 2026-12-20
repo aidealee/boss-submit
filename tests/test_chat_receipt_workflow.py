@@ -171,6 +171,94 @@ class PageReceipts(unittest.TestCase):
         self.assertEqual(1,self.plain_reconcile("--job-id","pending","--operation-id",op)["round_confirmed"])
         self.assertEqual(["pending"],[key for key,_ in self.fx.contacts()])
 
+    def native_delivery_fixture(self, *, modes):
+        """The real Browser delivery/callback path, with only native observations stubbed."""
+        def read(driver, job, jd):
+            tab=Browser(tab_id=driver.tab_id,session=self.fx.state["bridge_session"],expected_url=driver.expected_url)
+            tab.expected_user=driver.expected_user
+            tab.record_delivery_event=driver.record_delivery_event
+            mode=modes[job["jobId"]]
+            tab.timing=dict(tab.timing,delivery_wait_seconds=1 if mode in {"failed","ambiguous"} else 0,
+                            delivery_poll_seconds=0)
+            panel=dict(verified=True,button="立刻沟通",contact_state="open",dialog=False,draft=False,
+                       stay=False,remaining=None,used=None)
+            state={"begun":False,"explicit":False}
+            def action(name,arg=None):
+                if name=="detail":
+                    return dict(jd)
+                if name=="begin":
+                    state["begun"]=True
+                    self.fx.site.events.append(("contact",job["jobId"],driver.tab_id))
+                    return {"clicked":True,"receiptTarget":{"jobId":job["jobId"],"bossId":"fixture"}}
+                if name=="inspect_delivery":
+                    if not state["begun"]:
+                        return panel
+                    if mode=="legacy_interrupted":
+                        return {**panel,"dialog":True,"stay":True,"delivery_notice":"已向BOSS发送消息",
+                                "snippet":"站点通知：已向BOSS发送消息。","receipt_binding":"begin_bound_same_panel_notice"}
+                    if mode=="begin_only":
+                        return panel
+                    if not state["explicit"]:
+                        return {**panel,"dialog":True,"draft":True}
+                    if mode=="failed":
+                        return {**panel,"failure":"发送失败"}
+                    if mode=="ambiguous":
+                        return {**panel,"ambiguous_receipt":True}
+                    return panel
+                if name=="send":
+                    state["explicit"]=True
+                    return {"clicked":True,"explicit_send":True,"bound_submit_action":mode!="unbound"}
+                if name=="stay":
+                    raise KeyboardInterrupt
+                raise AssertionError(name)
+            with patch.object(tab,"_verified_page",return_value={}), patch.object(tab,"_op",side_effect=action):
+                return tab.deliver(job,jd)
+        return patch.object(serial.OfflineDriver,"deliver",read)
+
+    def test_legacy_same_panel_notice_survives_interrupt_before_cleanup(self):
+        self.begin("pending","next")
+        self.ready_with_owned_source("pending")
+        with self.native_delivery_fixture(modes={"pending":"legacy_interrupted"}), self.assertRaises(KeyboardInterrupt):
+            self.fx.step("decide")
+        intent=self.fx.state["inflight"]
+        op=intent["operation_id"]
+        self.assertIsNone(self.ledger.get_operation(op))
+        self.assertEqual("已向BOSS发送消息",intent["guarded_delivery_receipt"]["proof"])
+        self.assertEqual(1,self.plain_reconcile("--job-id","pending","--operation-id",op)["round_confirmed"])
+        self.assertEqual(["pending"],[key for key,_ in self.fx.contacts()])
+        self.assertTrue(self.ledger.get_operation(op)["receipt"]["recovered_original_observation"])
+
+    def test_exact_explicit_actions_are_reported_separately_and_three_unknowns_still_stop(self):
+        modes={"first":"explicit","second":"begin_only","third":"explicit"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for key in modes:
+                self.ready_with_owned_source(key)
+                self.fx.step("decide")
+        s=self.fx.state
+        self.assertEqual(("consecutive_unknown",3),(s["stop_reason"],s["unknown_streak"]))
+        stats=self.ledger.stats(s["session_id"],round_id=s["round_id"],include_audit=False)
+        self.assertEqual((0,2),(stats["round_confirmed"],stats["round_submit_actions_without_receipt"]))
+        self.assertEqual(3,len(self.ledger.unresolved_round_attempts(s["round_id"])))
+        self.assertEqual(list(modes),[key for key,_ in self.fx.contacts()])
+        for row in self.ledger.unresolved_round_attempts(s["round_id"]):
+            self.assertEqual(row["jobId"]!="second","verified_submit_action" in row["receipt"])
+
+    def test_explicit_click_without_binding_failure_or_ambiguity_is_not_credited(self):
+        modes={"first":"unbound","second":"failed","third":"ambiguous"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for key in modes:
+                self.ready_with_owned_source(key)
+                self.fx.step("decide")
+        s=self.fx.state
+        stats=self.ledger.stats(s["session_id"],round_id=s["round_id"],include_audit=False)
+        self.assertEqual((0,0),(stats["round_confirmed"],stats["round_submit_actions_without_receipt"]))
+        for row in self.ledger.unresolved_round_attempts(s["round_id"]):
+            self.assertFalse(row["receipt"].get("verified_submit_action"))
+        self.assertEqual(2,len(self.ledger.unresolved_round_attempts(s["round_id"])))
+        self.assertEqual(1,stats["session"]["failed"])
+
     def test_older_finished_send_resumes_without_click_or_inbox(self):
         self.fx.site.weak_receipts.add("prior")
         self.begin("prior","next")
