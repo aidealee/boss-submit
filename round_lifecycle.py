@@ -602,6 +602,36 @@ def archived_budget_hold(flow):
                 "pending":{"jobId":hold["job_id"],"operation_id":hold["operation_id"]}}
 
 
+def delivery_day_budget(flow):
+    """Enforce the existing daily ceiling even when quiet timeouts can continue."""
+    if reserved := archived_budget_hold(flow):
+        return reserved
+    s = flow.s
+    account = s.get("account_name")
+    if not account or not s.get("round_id") or s.get("date") != (today := now().date().isoformat()):
+        return None
+    pending = [row for row in flow.ledger.unresolved_attempts(on_date=today)
+               if row.get("operation_id") and not row.get("legacy_source")
+               and row.get("account_name") in {None,"",account}]
+    # Other modes keep their existing reservation policy. A new normal-page
+    # timeout continues only with remaining possible physical activity budget.
+    def normal_timeout(row):
+        receipt = row.get("receipt")
+        guard = receipt.get("verified_timeout_scope") if isinstance(receipt,dict) else None
+        return (isinstance(guard,dict) and guard.get("kind") == "normal_owned_page" and
+                row.get("account_name") == account and
+                all(row.get(k) and guard.get(k) == row[k]
+                    for k in ("jobId","operation_id","round_id","session_id","account_name")))
+    if not any(normal_timeout(row) for row in pending):
+        return None
+    possible = {row["operation_id"] for row in pending}
+    remaining = flow.plan["limits"]["fatal"] - flow.ledger.today_success()
+    if 0 < remaining <= len(possible):
+        return {"code":"receipt_budget_reserved","next":None,
+                "detail":"已确认送达加可能已发的原操作达到安全用量上限；待核不计送达，不重发。"}
+    return None
+
+
 def _independent_day_idle(flow):
     from execution_roles import independent_previous_day
     from workflow import RECHECKABLE_PAGE_STOPS

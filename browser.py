@@ -231,6 +231,20 @@ def _chrome_peer(port):
     return chrome_seen
 
 
+def list_page_key(url, config, *, account_page=False):
+    """Compare list addresses and strip tracking values before persisting them."""
+    parts = urlsplit(str(url or ""))
+    path = parts.path.rstrip("/")
+    plain_account_page = account_page and path in {"", "/gongsi"}
+    if parts.scheme != "https" or parts.netloc != config["host"] or not (path in config["paths"] or plain_account_page):
+        return ""
+    ignored = set(config["tracking_query_keys"])
+    relevant = sorted((k,v) for k,v in parse_qsl(parts.query,keep_blank_values=True) if k not in ignored)
+    if not plain_account_page and any(k in {"query","city"} and v for k,v in relevant):
+        path = config["search_alias_path"]
+    return urlunsplit(("https",config["host"],path or "/",urlencode(relevant),""))
+
+
 class Browser:
     def __init__(self, tab_id=None, session="boss-submit", daemon_url=None, expected_url=None):
         self.tab_id = tab_id
@@ -259,18 +273,7 @@ class Browser:
         self.identity_tab = None
 
     def _page_key(self, url, *, account_page=False):
-        """Compare list addresses and strip tracking values before persisting them."""
-        parts = urlsplit(str(url or ""))
-        config = self.plan["urls"]
-        path = parts.path.rstrip("/")
-        plain_account_page = account_page and path in {"", "/gongsi"}
-        if parts.scheme != "https" or parts.netloc != config["host"] or not (path in config["paths"] or plain_account_page):
-            return ""
-        ignored = set(config["tracking_query_keys"])
-        relevant = sorted((k,v) for k,v in parse_qsl(parts.query,keep_blank_values=True) if k not in ignored)
-        if not plain_account_page and any(k in {"query","city"} and v for k,v in relevant):
-            path = config["search_alias_path"]
-        return urlunsplit(("https",config["host"],path or "/",urlencode(relevant),""))
+        return list_page_key(url, self.plan["urls"], account_page=account_page)
 
     def _set_endpoint(self, address):
         parts = urlsplit(address)
@@ -1866,6 +1869,21 @@ class Browser:
         finally:
             self._delivery_ack_quota = False
 
+    def _quiet_timeout_scope(self, job, outcome, *, initial_open):
+        """A final guarded observation plus native ownership, not a receipt."""
+        if (not initial_open or outcome.get("quiet_bound_delivery_page") is not True
+                or not self.expected_user or not self.expected_url or not self.work_id
+                or self.borrowed_tab is not None or getattr(self, "_active_saved_url", None)):
+            return None
+        work = self.work_id
+        inventory = self._command("list_tabs")
+        matches = [t for t in inventory.get("tabs", ()) if t.get("tabId") == self.tab_id]
+        if (inventory.get("workId") != work or len(matches) != 1 or matches[0].get("borrowed") is not False
+                or matches[0].get("keep") or self._page_key(matches[0].get("url")) != self.expected_url):
+            return None
+        return {"jobId":job["jobId"], "source_tab_id":self.tab_id, "source_url":self.expected_url,
+                "account_name":self.expected_user, "bridge_session":self.session, "work_id":work}
+
     def _deliver(self, job, jd):
         if not getattr(self, "_active_saved_url", None):
             self._verified_page(require_cards=True)
@@ -1923,6 +1941,9 @@ class Browser:
             return {"status": "skip", "evidence_kind": "preexisting_contact", "detail": "该岗位已沟通过"}
         if contact_state != "open":
             raise BrowserError("contact_state_unverified", "当前岗位沟通按钮缺失、不可用或卡片与详情状态冲突，未发送。")
+        initial_open = (start.get("contact_state") == "open" and not start.get("dialog")
+                        and not start.get("draft") and not start.get("failure")
+                        and not start.get("ambiguous_receipt"))
         before_contact = getattr(self, "before_contact", None)
         if before_contact:
             before_contact()
@@ -2018,6 +2039,8 @@ class Browser:
             if time.monotonic()>=deadline:
                 break
             time.sleep(self.timing["delivery_poll_seconds"])
+        quiet = self._quiet_timeout_scope(job, outcome, initial_open=initial_open)
+        health = {"verified_timeout_scope":quiet} if quiet else {}
         if weak_receipt is not None:
             # A message notice can follow the button change in this same dialog.
             # Release a recognized acknowledgement only after its observation window.
@@ -2025,13 +2048,13 @@ class Browser:
                 self._op("stay",arg)
             elif outcome.get("verified") and outcome.get("dialog") and outcome.get("proof"):
                 self._op("dismiss",arg)
-            return weak_receipt
+            return {**weak_receipt,**health}
         if clicked_send:
             evidence = "已点击当前岗位招呼弹窗的发送按钮，观察期间未出现失败提示或独立送达回执"
             return {"status":"unknown","detail":evidence,"evidence":evidence,"evidence_kind":"send_button",
-                    "remaining":outcome["remaining"],"used":outcome["used"]}
+                    "remaining":outcome["remaining"],"used":outcome["used"],**health}
         self._delivery_event("observation_ended_without_receipt", {})
-        return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系"}
+        return {"status":"unknown","detail":"页面未提供可归属的送达证据，已保留记录防止重复联系",**health}
 
     def finish(self, work_id=None, handoff=False):
         if not self.identified:

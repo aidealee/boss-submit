@@ -13,7 +13,7 @@ import round_revision
 import round_lifecycle
 import source_lifecycle
 
-from browser import Browser, BrowserError, search_url
+from browser import Browser, BrowserError, list_page_key, search_url
 from ledger import Ledger, is_confirmed_delivery
 from insights import audit_summary
 from policy import (LABELS, apply_review_policy, clean_keyword, decision_metadata, decision_prompt, outdated_internship_rejection,
@@ -38,7 +38,7 @@ UNCONFIRMED_PAUSE_LIMIT = 3
 STOP_LABELS = {
     "risk_control": "平台要求安全验证", "auth_fail": "需要登录", "account_unverified": "当前页面尚未核实账号",
     "comm_limit": "平台限制沟通", "daily_limit": "已达平台当日沟通限额",
-    "target_reached": "累计成功数已达到画像目标", "consecutive_unknown": "连续三次未确认投递结果",
+    "target_reached": "累计成功数已达到画像目标", "consecutive_unknown": "连续未确认且正常运行证据不足",
     "selector_broken": "无法核对职位页面", "account_mismatch": "登录账号不符", "city_mismatch": "搜索城市与本轮配置不符",
     "bridge_error": "Chrome WebBridge 连接中断", "interrupted_delivery": "投递过程中断，结果待核对",
     "profile_changed": "本次确认的画像已变更", "day_changed": "运行已跨自然日",
@@ -455,7 +455,9 @@ class Workflow:
 
     def sync_receipt_streak(self):
         s = self.s
-        count = self.ledger.consecutive_unknown(s.get("session_id"), s.get("round_id"))
+        count, self.healthy_receipt_tail = self.ledger.receipt_streak(
+            s.get("session_id"), s.get("round_id"), account=s.get("account_name"),
+            bridge_session=s.get("bridge_session"))
         if count is None:
             # Missing ledger evidence cannot settle a previously recorded contact.
             return s.get("unknown_streak", 0)
@@ -1595,8 +1597,9 @@ class Workflow:
                     if row["status"] == "success":
                         runs[index]["delivered"] += 1
                     break
-        if row["decision"] == "APPROVE":
+        if row["decision"] == "APPROVE" or s["unknown_streak"] >= UNCONFIRMED_PAUSE_LIMIT:
             self.sync_receipt_streak()
+        if row["decision"] == "APPROVE":
             s["selector_streak"] = s["selector_streak"]+1 if row.get("outcome_code") == "selector_broken" else 0
         s.update(inflight=None, current_jd=None, decision=None)
         tiers.note_outcome(self, row)
@@ -1606,8 +1609,9 @@ class Workflow:
         code = row.get("halt_after")
         if code:
             return self.halt(code, stop_detail, incident_tab=row.get("incident_tab"))
-        if s["unknown_streak"] >= UNCONFIRMED_PAUSE_LIMIT:
-            return self.halt("consecutive_unknown", "连续三次缺少可验证的投递回执；仅按原操作核对可归属的新证据，不重发。")
+        if (s["unknown_streak"] >= UNCONFIRMED_PAUSE_LIMIT and
+                getattr(self, "healthy_receipt_tail", 0) < UNCONFIRMED_PAUSE_LIMIT):
+            return self.halt("consecutive_unknown", "连续缺少回执，且缺少账号、页面和岗位均正常的完整证据；保留原操作，不重发。")
         if s["selector_streak"] >= 3:
             return self.halt("selector_broken", "连续三次未能定位沟通控件。")
         limit = self.target_state()
@@ -1850,6 +1854,26 @@ class Workflow:
             detail += ("；关闭回执弹窗时需要复核：" if popup_error else "；返回原列表时需要复核：") + cleanup_error["detail"]
         if s["inflight"].get("delivery_observations"):
             result["delivery_observations"] = list(s["inflight"]["delivery_observations"])
+        timeout = result.pop("verified_timeout_scope", None)
+        binding = s.get("source_tabs",{}).get(str(getattr(driver,"tab_id",None))) or {}
+        if (status == "unknown" and not cleanup_error and result["status"] == "unknown"
+                and timeout and isinstance(timeout,dict) and s.get("round_id") and s.get("work_id")
+                and s.get("account_name") and s.get("bridge_session") and binding.get("url")
+                and binding.get("tab_id") == driver.tab_id == timeout.get("source_tab_id")
+                and job.get("source_tab_id", s.get("tab_id")) == driver.tab_id
+                and binding.get("borrowed") is False and not binding.get("released")
+                and s["round_id"] == binding.get("created_in_round")
+                and binding.get("session") == s["bridge_session"]
+                and driver.tab_id not in s.get("retained_tab_ids", ())
+                and (timeout.get("jobId"),timeout.get("account_name"),timeout.get("bridge_session"),
+                     timeout.get("source_url"),timeout.get("work_id")) ==
+                    (job["jobId"],s["account_name"],s["bridge_session"],list_page_key(binding["url"],self.plan["urls"]),s["work_id"])
+                and timeout.get("source_url")
+                and any(e.get("stage") == "begin_acknowledged" and e.get("recipient_bound") is True
+                        for e in s["inflight"].get("delivery_observations",()))):
+            result["verified_timeout_scope"] = {
+                **timeout, "kind":"normal_owned_page", "operation_id":op,
+                "session_id":s["session_id"], "round_id":s["round_id"]}
         # A completed explicit action is not delivery, eligibility, or permission
         # to continue. A failed, skipped, conflicting or interrupted result is
         # deliberately not credited even if a control was clicked.
@@ -2595,7 +2619,7 @@ class Workflow:
         if a.step == "reconcile":
             return self.reconcile()
         self.load_config()
-        if a.step in {"deliver-reviewed","decide"} and (reserved := round_lifecycle.archived_budget_hold(self)):
+        if a.step in {"deliver-reviewed","decide"} and (reserved := round_lifecycle.delivery_day_budget(self)):
             return {**reserved, **self.target_progress()}
         if a.step not in {"init", "resume"} and s.get("phase") in {"halted", "finished"}:
             raise ValueError(f"任务已停止：{s.get('stop_reason') or s['phase']}。请查看 status。")

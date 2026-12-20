@@ -706,9 +706,13 @@ class Ledger:
         return [row for row in outcomes if _reviewable_contact(row)]
 
     def consecutive_unknown(self, session_id, round_id=None):
-        """Count the unresolved tail in commit order, or return None if there is no eligible ledger evidence."""
+        """The old measurement, independent of page health or retry eligibility."""
+        return self.receipt_streak(session_id, round_id)[0]
+
+    def receipt_streak(self, session_id, round_id=None, *, account=None, bridge_session=None):
+        """Return unknown count and its newest prefix with positive normal-page evidence."""
         if not session_id or not self.database.is_file():
-            return None
+            return None, 0
         # A late review resolves its own attempt in place. Its insertion time
         # cannot resolve or interrupt a sequence of more recent unknown sends.
         # A resumed round can keep its round ID across more than one session.
@@ -721,10 +725,10 @@ class Ledger:
                 AND review.job_id=attempt.job_id AND review.session_id=attempt.session_id
             WHERE attempt.outcome <> 'rejected'
         """ + session_filter + " ORDER BY attempt.rowid DESC"
-        streak = None
+        streak, healthy, distinct = None, 0, set()
         with closing(self._connect()) as db:
             if self.readonly and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
-                return None
+                return None, 0
             for raw, review in db.execute(sql, params):
                 row = _observed_receipt(json.loads(raw))
                 if (row.get("legacy_source") or row.get("round_id") != round_id
@@ -738,9 +742,21 @@ class Ledger:
                     continue
                 key = (row["operation_id"], row["jobId"], row["session_id"])
                 if row["status"] != "unknown" or (review and _review_target(json.loads(review)) == key):
-                    return streak or 0
+                    return streak or 0, healthy
+                if (healthy == (streak or 0) and row["jobId"] not in distinct and round_id and account and bridge_session):
+                    receipt = row.get("receipt")
+                    proof = receipt.get("verified_timeout_scope") if isinstance(receipt,dict) else None
+                    if (isinstance(proof,dict) and proof.get("kind") == "normal_owned_page"
+                            and row.get("account_name") == account and row.get("session_id") == session_id
+                            and proof.get("bridge_session") == bridge_session
+                            and type(proof.get("source_tab_id")) is int and proof["source_tab_id"] > 0
+                            and proof.get("source_url") and proof.get("work_id") and not row.get("halt_after")
+                            and all(row.get(k) and proof.get(k) == row[k]
+                                    for k in ("jobId","operation_id","round_id","session_id","account_name"))):
+                        healthy += 1
+                distinct.add(row["jobId"])
                 streak = (streak or 0) + 1
-        return streak
+        return streak, healthy
 
     def unresolved_attempts(self, *, job_id=None, session_id=None, round_id=None, on_date=None):
         """Select the original unresolved operations and match reviews by operation, job and session."""

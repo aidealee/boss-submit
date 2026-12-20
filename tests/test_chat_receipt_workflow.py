@@ -122,6 +122,7 @@ class PageReceipts(unittest.TestCase):
         self.fx.step("read")
         cp=Checkpoint(self.fx.root)
         cp.state["source_tabs"][str(cp.state["tab_id"])].update(borrowed=False,created_in_round=cp.state["round_id"])
+        cp.state["work_id"]="fixture-native-work"
         cp.save(refresh_views=False)
 
     def test_committed_uncertainty_keeps_bounded_structured_observation_without_counting(self):
@@ -177,6 +178,8 @@ class PageReceipts(unittest.TestCase):
             tab=Browser(tab_id=driver.tab_id,session=self.fx.state["bridge_session"],expected_url=driver.expected_url)
             tab.expected_user=driver.expected_user
             tab.record_delivery_event=driver.record_delivery_event
+            state_before=self.fx.state
+            tab.work_id=state_before["work_id"]
             mode=modes[job["jobId"]]
             tab.timing=dict(tab.timing,delivery_wait_seconds=1 if mode in {"failed","ambiguous"} else 0,
                             delivery_poll_seconds=0)
@@ -196,6 +199,12 @@ class PageReceipts(unittest.TestCase):
                     if mode=="legacy_interrupted":
                         return {**panel,"dialog":True,"stay":True,"delivery_notice":"已向BOSS发送消息",
                                 "snippet":"站点通知：已向BOSS发送消息。","receipt_binding":"begin_bound_same_panel_notice"}
+                    if mode in {"healthy","borrowed","changed_work","captcha","account_changed","true_limit"}:
+                        failures={"captcha":"risk_control","account_changed":"account_mismatch","true_limit":"daily_limit"}
+                        if mode in failures:
+                            from browser import BrowserError
+                            raise BrowserError(failures[mode],"Synthetic active platform or identity restriction")
+                        return {**panel,"quiet_bound_delivery_page":True}
                     if mode=="begin_only":
                         return panel
                     if not state["explicit"]:
@@ -211,7 +220,10 @@ class PageReceipts(unittest.TestCase):
                 if name=="stay":
                     raise KeyboardInterrupt
                 raise AssertionError(name)
-            with patch.object(tab,"_verified_page",return_value={}), patch.object(tab,"_op",side_effect=action):
+            native={"workId":"different-work" if mode=="changed_work" else tab.work_id,
+                    "tabs":[dict(tabId=tab.tab_id,url=tab.expected_url,borrowed=(mode=="borrowed"),keep=None)]}
+            with (patch.object(tab,"_verified_page",return_value={}), patch.object(tab,"_op",side_effect=action),
+                  patch.object(tab,"_command",return_value=native)):
                 return tab.deliver(job,jd)
         return patch.object(serial.OfflineDriver,"deliver",read)
 
@@ -258,6 +270,68 @@ class PageReceipts(unittest.TestCase):
             self.assertFalse(row["receipt"].get("verified_submit_action"))
         self.assertEqual(2,len(self.ledger.unresolved_round_attempts(s["round_id"])))
         self.assertEqual(1,stats["session"]["failed"])
+
+    def test_three_native_quiet_timeouts_keep_earlier_results_pending_and_reach_fourth(self):
+        modes={"first":"healthy","second":"healthy","third":"healthy","fourth":"healthy"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for i,key in enumerate(modes,1):
+                self.ready_with_owned_source(key)
+                result=self.fx.step("decide")
+                s=self.fx.state
+                self.assertEqual(("unknown",i),(result["status"],s["unknown_streak"]))
+                self.assertNotEqual("halted",s["phase"])
+                self.assertEqual("retain_and_continue",result["receipt_follow_up"])
+                self.assertEqual(0,result["round_confirmed"])
+        pending=self.ledger.unresolved_round_attempts(s["round_id"])
+        self.assertEqual(list(modes),[key for key,_ in self.fx.contacts()])
+        self.assertEqual(4,len(pending))
+        self.assertTrue(all(r["receipt"]["verified_timeout_scope"]["jobId"]==r["jobId"] for r in pending))
+        for key in modes:
+            self.assertTrue(self.ledger.delivery_blocks(s,(key,)))
+        args=(s["session_id"],s["round_id"])
+        self.assertEqual((4,4),self.ledger.receipt_streak(*args,account=s["account_name"],bridge_session=s["bridge_session"]))
+        self.assertEqual((4,0),self.ledger.receipt_streak(*args,account=s["account_name"],bridge_session="other session"))
+        # Every unresolved send still reserves part of capacity at the real daily
+        # ceiling; unlike a platform stop this is labeled a conservative budget.
+        from round_lifecycle import delivery_day_budget
+        f=SimpleNamespace(s=s,ledger=self.ledger,plan={"limits":{"fatal":5}})
+        self.assertIsNone(delivery_day_budget(f))
+        f.plan["limits"]["fatal"]=4
+        self.assertEqual("receipt_budget_reserved",delivery_day_budget(f)["code"])
+
+    def test_three_with_unowned_or_changed_session_observations_still_pause(self):
+        modes={"first":"borrowed","second":"changed_work","third":"healthy","fourth":"healthy"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for key in ("first","second","third"):
+                self.ready_with_owned_source(key)
+                result=self.fx.step("decide")
+        self.assertEqual("consecutive_unknown",result["code"])
+        self.assertEqual(3,self.fx.state["unknown_streak"])
+        self.assertEqual(["first","second","third"],[key for key,_ in self.fx.contacts()])
+
+    def test_real_limit_still_stops_after_two_normal_missing_receipts(self):
+        modes={"first":"healthy","second":"healthy","third":"true_limit","fourth":"healthy"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for key in ("first","second","third"):
+                self.ready_with_owned_source(key)
+                result=self.fx.step("decide")
+        self.assertEqual("daily_limit",result["code"])
+        self.assertEqual("daily_limit",self.fx.state["serial_safety_incident"]["code"])
+        self.assertEqual(["first","second","third"],[key for key,_ in self.fx.contacts()])
+
+    def test_real_platform_verification_is_not_confused_with_missing_receipts(self):
+        modes={"first":"healthy","second":"healthy","third":"captcha","fourth":"healthy"}
+        self.begin(*modes)
+        with self.native_delivery_fixture(modes=modes):
+            for key in ("first","second","third"):
+                self.ready_with_owned_source(key)
+                result=self.fx.step("decide")
+        self.assertEqual("risk_control",result["code"])
+        self.assertEqual("risk_control",self.fx.state["serial_safety_incident"]["code"])
+        self.assertEqual(["first","second","third"],[key for key,_ in self.fx.contacts()])
 
     def test_older_finished_send_resumes_without_click_or_inbox(self):
         self.fx.site.weak_receipts.add("prior")

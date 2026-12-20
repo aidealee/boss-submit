@@ -918,6 +918,13 @@
           greet || dialogs.length ? "unidentified_dialog" : "none",
         recipient_bound:Boolean(greet?.recipientBound), dialogs:Math.min(reply.dialog,8)
       };
+      // Positive health of the currently guarded page, never evidence of
+      // delivery. A quiet but wrong/empty/unbound page does not qualify.
+      if (!greet && !notices.length && !proof && !sentFailure && !unavailable &&
+          job.expectedUser && account === job.expectedUser && job.expectedUrl && !savedDetail &&
+          job.expectedJD && jd === job.expectedJD && !expandControl() && !clippedDescription() &&
+          sameReceiptRecipient() && ["open","contacted"].includes(contactState))
+        reply.quiet_bound_delivery_page = true;
       if (greet?.attributed) reply.receipt_binding = "begin_bound_greeting";
       if (!greet && confirmedProof && !sentFailure && !unavailable && sameReceiptRecipient()) {
         // The old same-page notice is already accepted as a live result. Only

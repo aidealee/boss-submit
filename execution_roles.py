@@ -466,8 +466,8 @@ def delivery_preflight(flow):
         _fail("已有送达或待核记录，不重复发。", "already_recorded")
     if flow.round_wait():
         _fail("剩余名额已由待核回执占用。", "awaiting_receipts")
-    from round_lifecycle import partial_day_budget
-    if (reserved := partial_day_budget(flow)):
+    from round_lifecycle import delivery_day_budget
+    if (reserved := delivery_day_budget(flow)):
         _fail(reserved["detail"],reserved["code"])
     limit = flow.target_state()
     if limit in {"daily_limit","target_reached"}:
@@ -536,7 +536,7 @@ def executor_next(flow):
     """Describe a saved checkpoint to its authorized executor, never run the next step."""
     import parallel_coordinator as parallel
     from storage import lock_info, recheckable_profile_stop
-    from round_lifecycle import PLATFORM, partial_day_budget
+    from round_lifecycle import PLATFORM, delivery_day_budget
     from subagent_coordinator import wave_incident
     from workflow import RECHECKABLE_PAGE_STOPS
 
@@ -578,7 +578,7 @@ def executor_next(flow):
             return route("recheck", stop, step="resume")
         return route("wait_scope", stop or "unverified_stop")
 
-    if (reserved := partial_day_budget(flow)):
+    if (reserved := delivery_day_budget(flow)):
         return route("receipt_only", reserved["code"])
     pending = flow.round_wait()
     if pending:
