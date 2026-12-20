@@ -977,6 +977,7 @@ class StaticReceiptRollover(unittest.TestCase):
         before=Checkpoint(self.root).path.read_bytes()
         popup={"used":120,"remaining":30,"url":source["url"],"label":"好"}
         self.assertEqual(0,self.ledger.confirmed_round_success(s["round_id"]))
+        known_usage=self.ledger.today_success()
         argv=("--tab-id",str(tid),"--advisory-button","好")
         with patch.object(Browser,"_owned_tab",return_value={"borrowed":False}), patch.object(
                 Browser,"_observe",side_effect=[{"quota_advisory":popup},{"quota_acknowledged":True},{"user":ACCOUNT}]) as calls:
@@ -987,6 +988,10 @@ class StaticReceiptRollover(unittest.TestCase):
         self.assertEqual("consecutive_unknown",Checkpoint(self.root).state["stop_reason"])
         self.assertEqual(before,Checkpoint(self.root).path.read_bytes())
         self.assertFalse(self.site.contacts)
+        usage=self.run_step("status")["beijing_day_usage"]
+        self.assertEqual((120,30,known_usage),(usage["last_verified_platform_notice"]["used"],
+                                    usage["last_verified_platform_notice"]["remaining_at_observation"],
+                                    usage["locally_confirmed"]))
         self.assertEqual(3,len(self.ledger.unresolved_round_attempts(s["round_id"])))
         with patch.object(Browser,"_owned_tab",return_value={"borrowed":False}), patch.object(
                 Browser,"_observe",return_value={"user":ACCOUNT}) as absent:

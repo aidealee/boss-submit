@@ -1,4 +1,6 @@
 """Offline checks for page-local receipts and upgrades from inbox-checking releases."""
+from contextlib import ExitStack
+from datetime import datetime, timedelta
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -8,7 +10,7 @@ import test_round_workflow as serial
 from browser import Browser, BrowserError
 from ledger import Ledger
 from source_lifecycle import retire_legacy_inbox
-from storage import Checkpoint, read_json
+from storage import CHINA, Checkpoint, read_json
 from workflow import Workflow
 
 
@@ -332,6 +334,52 @@ class PageReceipts(unittest.TestCase):
         self.assertEqual("risk_control",result["code"])
         self.assertEqual("risk_control",self.fx.state["serial_safety_incident"]["code"])
         self.assertEqual(["first","second","third"],[key for key,_ in self.fx.contacts()])
+
+    def test_beijing_midnight_preserves_old_rows_and_first_new_delivery_is_one(self):
+        old=datetime.fromisoformat("2026-12-20T15:59:59+00:00").astimezone(CHINA)
+        new=old+timedelta(seconds=1)
+        clock=[old]
+        with ExitStack() as mocks:
+            for base in ("storage.now","workflow.now","ledger.local_now","execution_roles.now","round_lifecycle.now"):
+                mocks.enter_context(patch(base,side_effect=lambda: clock[0]))
+            old_rows={}
+            for i in range(150):
+                key=f"fixture-old-{i}"
+                old_rows[key]=self.ledger.record("old",{"jobId":key},"success","APPROVE",operation_id=key,
+                                                round_id="yesterday",receipt={"evidence_kind":"delivery_notice"})
+            pending=self.ledger.record("old",{"jobId":"old-unknown"},"unknown","APPROVE",operation_id="old-unknown",
+                                       round_id="yesterday")
+            self.assertEqual(150,self.ledger.today_success())
+            clock[0]=new
+            self.assertEqual(0,self.ledger.today_success())
+            self.fx.begin(["first-new"],goal=1)
+            self.assertEqual(0,self.fx.step("status")["beijing_day_usage"]["locally_confirmed"])
+            delivered=self.send("first-new")
+            self.assertEqual(1,delivered["round_confirmed"])
+            current=self.fx.step("status")["beijing_day_usage"]
+            self.assertEqual(("2026-12-21",1,150),(current["date"],current["locally_confirmed"],current["local_cap"]))
+            self.fx.step("finish")
+            # This fixture exercises the ledger boundary; the separate owned
+            # lifecycle fixture tests the exact Kimi close and both inventories.
+            with patch("source_lifecycle.close_verified_predecessor"):
+                self.fx.begin(["same-day-next"],goal=1)
+            self.assertEqual(1,self.fx.step("status")["beijing_day_usage"]["locally_confirmed"])
+            self.ledger.record("manual",{"jobId":"later-known-manual"},"success","APPROVE",operation_id="verified-manual",
+                               receipt={"manual":True})
+            self.assertEqual(2,self.fx.step("status")["beijing_day_usage"]["locally_confirmed"])
+            self.assertEqual(pending,self.ledger.get_operation("old-unknown"))
+            self.assertEqual(old_rows,{k:self.ledger.get_operation(k) for k in old_rows})
+            self.assertEqual(["first-new"],[key for key,_ in self.fx.contacts()])
+
+    def test_native_click_guard_checks_beijing_day_at_dispatch_not_at_command_start(self):
+        boundary=datetime.fromisoformat("2026-12-21T16:00:00+00:00").astimezone(CHINA)
+        old=boundary-timedelta(seconds=1)
+        flow=SimpleNamespace(s={"date":old.date().isoformat()})
+        with patch("workflow.now",return_value=old):
+            Workflow.before_contact_boundary(flow)
+        with patch("workflow.now",return_value=boundary), self.assertRaises(BrowserError) as caught:
+            Workflow.before_contact_boundary(flow)
+        self.assertEqual("day_changed",caught.exception.code)
 
     def test_older_finished_send_resumes_without_click_or_inbox(self):
         self.fx.site.weak_receipts.add("prior")

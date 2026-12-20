@@ -363,6 +363,61 @@ class PreviousDaySeal(unittest.TestCase):
         self.assertEqual(self.old_operations,{k:self.ledger.get_operation(k) for k in self.old_operations})
         self.assertFalse(self.site.contacts)
 
+    def test_idle_cross_day_without_leftover_wave_can_retire_owned_list_pages(self):
+        self.seed_completed_previous_wave()
+        cp=Checkpoint(self.root)
+        cp.state.pop("subagent_wave")
+        for lane in cp.state["parallel"]["lanes"].values():
+            lane["bound_work_id"]=self.work
+        cp.save(refresh_views=False)
+        original=read_json(cp.path)
+        result=self.start_today()
+        self.assertNotIn("code",result,result)
+        self.assertEqual([0],self.new_opens)
+        actions=[op for _,op,_ in self.controls]
+        end=actions.index("finish_browser_work")
+        first_new=actions.index("navigate")
+        between=actions[end+1:first_new]
+        self.assertGreaterEqual(between.count("list_tabs"),2)
+        self.assertGreaterEqual(between.count("list_browser_tabs"),2)
+        self.assertEqual(self.old_tabs,set(self.site.closed))
+        archive,=list((self.root/"inactive_rounds").glob("*.json"))
+        self.assertEqual(original,read_json(archive))
+        self.assertFalse(self.site.contacts)
+
+    def test_same_day_next_round_uses_guarded_cleanup_before_new_tabs(self):
+        self.seed_completed_previous_wave()
+        cp=Checkpoint(self.root)
+        cp.state.pop("subagent_wave")
+        for lane in cp.state["parallel"]["lanes"].values():
+            lane["bound_work_id"]=self.work
+        cp.state.update(date=now().date().isoformat(),phase="finished",ended_explicitly=True,
+                        stop_reason=None,stop_manual=False)
+        cp.save(refresh_views=False)
+        for op in self.old_operations:
+            self.ledger.review_attempt(op,"failed","synthetic resolved prior test")
+        result=self.start_today()
+        self.assertNotIn("code",result,result)
+        self.assertEqual(self.old_tabs,set(self.site.closed))
+        self.assertEqual([0],self.new_opens)
+        actions=[op for _,op,_ in self.controls]
+        between=actions[actions.index("finish_browser_work")+1:actions.index("navigate")]
+        self.assertGreaterEqual(between.count("list_tabs"),2)
+        self.assertGreaterEqual(between.count("list_browser_tabs"),2)
+        self.assertFalse(self.site.contacts)
+
+    def test_foreground_retained_with_clear_next_step_and_official_retry_only_after_background(self):
+        self.seed_completed_previous_wave()
+        self.site.tabs[112]["active"]=True
+        result=self.start_today()
+        self.assertEqual("page_limit_reached",result["code"])
+        self.assertIn("不用关闭原页",result["detail"])
+        self.assertFalse(self.site.closed or self.new_opens)
+        self.site.tabs[112]["active"]=False
+        self.assertNotIn("code",self.start_today())
+        self.assertEqual(self.old_tabs,set(self.site.closed))
+        self.assertEqual([0],self.new_opens)
+
     def test_cross_day_live_missing_or_mismatched_reader_and_real_guard_cannot_even_probe_browser(self):
         path=self.seed_completed_previous_wave()
         old=path.read_bytes()

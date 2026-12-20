@@ -385,8 +385,8 @@ class Workflow:
             driver.pending_list_allocation = bool(self.s.get("opening_source_tab"))
             if self.s.get("parallel"):
                 driver.before_contact = lambda: self.check_parallel_contact_context(driver)
-            if execution_roles.enabled(self.s):
-                driver.before_contact_mutation = lambda: execution_roles.before_mutation(self)
+            driver.before_contact_mutation = self.before_contact_boundary
+            driver.verified_daily_usage = lambda advisory,stamp: self.remember_daily_usage(driver,advisory,stamp)
             self.driver.retain_source_tabs = True
             self.driver.allow_unloaded_search = self.args.step in {
                 "init", "resume", "evolve", "revisit-source", "next-batch", "confirm", "navigate-search"}
@@ -399,6 +399,15 @@ class Workflow:
             if not self.has_legacy_tab() and self.s.get("borrowed_tab") == self.driver.tab_id:
                 self.driver.borrowed_tab = self.driver.tab_id
         return self.driver
+
+    def before_contact_boundary(self):
+        # The CLI's initial day check may precede a long read or compile.
+        # This callback runs immediately before each native click, including
+        # the confirmation button. Yesterday's operation cannot spend today.
+        if self.s.get("date") != now().date().isoformat():
+            raise BrowserError("day_changed","已过北京时间零点，旧批次不再发送。")
+        if execution_roles.enabled(self.s):
+            execution_roles.before_mutation(self)
 
     def check_parallel_contact_context(self, driver):
         import parallel_lanes
@@ -712,6 +721,16 @@ class Workflow:
         summary.update(self.target_progress(cumulative=stats["cumulative"]["success"], confirmed=confirmed))
         if stats.get("round_submit_actions_without_receipt") is not None:
             summary["round_submit_actions_without_receipt"] = stats["round_submit_actions_without_receipt"]
+        if s.get("account_name"):
+            day=stats["date"]
+            summary["beijing_day_usage"]={"date":day,"locally_confirmed":stats["today"]["success"],
+                                         "local_cap":self.plan["limits"]["fatal"]}
+            observed=read_json(self.daily_usage_path(day,s["account_name"]))
+            if (observed and observed.get("date") == day and observed.get("account") == s["account_name"]
+                    and (observed.get("used"),observed.get("remaining")) == (120,30)):
+                summary["beijing_day_usage"]["last_verified_platform_notice"] = {
+                    "used":observed["used"],"remaining_at_observation":observed["remaining"],
+                    "observed_at":observed["observed_at"]}
         return summary
 
     def set_tab(self, info):
@@ -1439,6 +1458,30 @@ class Workflow:
             }
             self.cp.save(refresh_views=False)
 
+    def daily_usage_path(self, day, account):
+        return self.root/"native_daily_usage"/(day+"-"+digest(account)+".json")
+
+    def remember_daily_usage(self, driver, advisory, observed_at):
+        """Remember a real, dated aggregate separately from job delivery receipts."""
+        s=self.s
+        account=s.get("account_name")
+        tid=driver.tab_id
+        source=(s.get("source_tabs") or {}).get(str(tid)) or {}
+        day=observed_at.date().isoformat()
+        if ((advisory.get("used"),advisory.get("remaining"),advisory.get("label")) != (120,30,"好")
+                or not account or driver.expected_user != account or day != s.get("date") or day != now().date().isoformat()
+                or not driver._page_key(source.get("url")) or driver._page_key(advisory.get("url")) != driver._page_key(source["url"])
+                or source.get("session") != s.get("bridge_session") or source.get("session") != driver.session
+                or source.get("borrowed") is not False or source.get("released") or source.get("tab_id") != tid
+                or not s.get("round_id") or source.get("created_in_round") != s["round_id"]
+                or tid in s.get("retained_tab_ids",()) or tid == (s.get("archived_receipt_hold") or {}).get("tab_id")):
+            return
+        path=self.daily_usage_path(day,account)
+        if path.exists():
+            return  # The same acknowledged snapshot cannot reset or advance the denominator.
+        write_json(path,{"date":day,"account":account,"used":120,"remaining":30,
+                         "observed_at":observed_at.isoformat()})
+
     def acknowledge_quota(self):
         s, a = self.s, self.args
         tid = a.tab_id
@@ -1454,6 +1497,7 @@ class Workflow:
         driver = Browser(tab_id=tid,session=s["bridge_session"],daemon_url=a.daemon_url,expected_url=source["url"])
         driver.expected_user = s["account_name"]
         driver.host_identity_only = True
+        driver.verified_daily_usage = lambda advisory,stamp: self.remember_daily_usage(driver,advisory,stamp)
         try:
             result = driver.acknowledge_quota_advisory(a.advisory_button)
         except BrowserError as exc:
@@ -1821,7 +1865,7 @@ class Workflow:
                 s.update(inflight=None, phase="queue", current_jd=None, decision=None)
                 return self.halt(exc.code, str(exc))
             if exc.code in {"daily_limit","comm_limit","risk_control","auth_fail","account_mismatch",
-                            "wrong_landing","empty_list"}:
+                            "wrong_landing","empty_list","day_changed"}:
                 if not getattr(exc, "attempted", True):
                     s.update(inflight=None, phase="decide")
                     return self.halt(exc.code, str(exc))

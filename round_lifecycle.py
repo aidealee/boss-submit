@@ -739,8 +739,6 @@ def _start_independent_day(flow):
     s, a = flow.s, flow.args
     try:
         settled = _independent_day_idle(flow)
-        if settled is None:
-            verify_inactive_predecessor_pages(flow)
         # New account evidence is separate from the old cursor and old role.
         check = Browser(session="boss-submit-day-check-"+uuid4().hex[:12],daemon_url=a.daemon_url)
         check.expected_user = s["account_name"]
@@ -753,10 +751,14 @@ def _start_independent_day(flow):
             if _independent_day_idle(flow) != settled:
                 raise BrowserError("prior_round_changed","旧工单、账号、日限额或安全状态有变化，不收页、不启动新批。")
         same_boundary()
-        _copy_inactive_checkpoint(flow)
-        if settled is not None:
-            verify_inactive_predecessor_pages(flow, settled=settled, check_idle=same_boundary)
+        # The old snapshot must be protected before any automatic page cleanup.
+        def archive_before_close():
+            same_boundary()
+            _copy_inactive_checkpoint(flow)
+        verify_inactive_predecessor_pages(flow, settled=settled, check_idle=same_boundary,
+                                          archive_before_close=archive_before_close)
         same_boundary()
+        _copy_inactive_checkpoint(flow)
         return flow.init(fresh_page=True,verified_user=current,independent_day=True)
     except BrowserError as exc:
         if flow.s is not s:
@@ -858,7 +860,11 @@ def start(flow):
         tiers.validate_static_opening(flow)
     # start may end and replace the old checkpoint inside a single CLI step.
     # Release its idle tabs while its ownership and receipt evidence are still available.
-    if not fixed and s.get("phase") == "finished" and s.get("account_name") and s.get("source_tabs"):
+    possible_old_sources={**s.get("superseded_source_tabs",{}),**s.get("source_tabs",{})}
+    tracked_new = bool(s.get("phase") == "finished" and s.get("account_name") and s.get("bridge_session")
+                       and (s.get("work_id") or any(row.get("borrowed") is False
+                                                   for row in possible_old_sources.values())))
+    if not (fixed or tracked_new) and s.get("phase") == "finished" and s.get("account_name") and s.get("source_tabs"):
         from source_lifecycle import cleanup
         try:
             cleanup(flow)
@@ -884,19 +890,17 @@ def start(flow):
             ids = [e.get("incident_tab") or e.get("tab_id") for e in relevant]
             observed = check.verify_current_account(incident_tab_ids=[i for i in ids if type(i) is int])
             observed_user = observed["user"]
-        if fixed and s:
-            from source_lifecycle import close_verified_predecessor
-            close_verified_predecessor(flow, current_verified_account=observed_user, original_marker=marker,
-                                       receipt_rollover=rollover, partial_close=partial)
-        if dated_seal:
-            # Only after the old task pages are independently absent, verify
-            # a fresh, same-account official witness before any new allocation.
+        if dated_seal and observed_user is None:
             check = Browser(session="boss-submit-start-check-"+uuid4().hex[:12], daemon_url=a.daemon_url)
             check.expected_user = s["account_name"]
             observed_user = check.verify_current_account()["user"]
             if observed_user != s["account_name"]:
                 raise BrowserError("account_mismatch","本日账号与旧批次不一致，保留封存。")
             verify_previous_day_seal(flow)
+        if (fixed or tracked_new) and s:
+            from source_lifecycle import close_verified_predecessor
+            close_verified_predecessor(flow,current_verified_account=observed_user,original_marker=marker,
+                                       receipt_rollover=rollover,partial_close=partial)
         if completed:
             check_completed_round(flow)
         if marker and (relevant or recheckable_profile_stop(marker.get("code"), marker.get("detail"))):

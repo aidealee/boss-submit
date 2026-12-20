@@ -14,7 +14,7 @@ from urllib.parse import urljoin, parse_qs, parse_qsl, quote, urlencode, urlspli
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from policy import search_city_code
-from storage import StopRequested, check_stop_requested
+from storage import StopRequested, check_stop_requested, now
 
 
 _REHEARSAL_NO_NETWORK = ContextVar("boss_rehearsal_no_network", default=False)
@@ -576,9 +576,12 @@ class Browser:
                 raise BrowserError("comm_limit", "提示页非可核实的原任务页或已保留，未点击。")
             if not in_delivery and not predelivery(advisory):
                 raise BrowserError("comm_limit", "原已审任务页或暂停状态已变化，未点击提醒。")
+            observed_at = now()
             ack = self._observe("dismiss", {**(arg or {}), "quotaAdvisoryOnly":True, "quotaAdvisory":advisory})
             if not ack.get("quota_acknowledged"):
                 raise BrowserError("comm_limit", "未确认可安全关闭的沟通次数提醒，未继续。")
+            if observe_usage := getattr(self,"verified_daily_usage",None):
+                observe_usage(advisory,observed_at)
             self._delivery_event("quota_acknowledged", {"label":advisory.get("label")})
             result = self._observe(name,arg)
             if (not in_delivery and not (result.get("quota_advisory") or result.get("quota_notice") or result.get("weak"))
@@ -1828,6 +1831,7 @@ class Browser:
             raise BrowserError("account_unverified","当前页不是同账号已核实且未受保留限制的原任务页。")
         args = {"identityOnly":True}
         first = self._observe("inspect", args)
+        observed_at = now()
         advisory = first.get("quota_advisory")
         if first.get("weak"):
             raise BrowserError("risk_control", "平台提示：" + first["weak"])
@@ -1850,6 +1854,8 @@ class Browser:
         self._check_bound_account(after.get("user"))
         if after.get("user") != self.expected_user:
             raise BrowserError("account_unverified","点击后未确认回到原账号的任务页面。")
+        if observe_usage := getattr(self,"verified_daily_usage",None):
+            observe_usage(advisory,observed_at)
         return {"quota_acknowledged":True,"label":label}
 
     def deliver(self, job, jd):
