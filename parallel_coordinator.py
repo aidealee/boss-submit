@@ -381,9 +381,102 @@ def _match_source(driver, snapshots, tid, url):
             and all(r.get("borrowed") is False for r in rows[::2]))
 
 
-def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None):
+def _failed_source_preparation(flow, driver, work):
+    """Only one never-bound successor can be discarded, never used as an account witness."""
+    s, pool = flow.s, flow.s["parallel"]
+    if (not driver.lifecycle or driver.session != s.get("bridge_session") or not work
+            or work != s.get("work_id") or pool.get("slot_chat_handoff")
+            or source_lifecycle.archived_page_occupies_slot(s)
+            or flow.ledger.unresolved_round_attempts(s.get("round_id"))):
+        return None
+    openings, partials = source_lifecycle._preparations(s)
+    openings, partials = [r for r in openings if r], [r for r in partials if r]
+    if len(openings) != 1 or len(partials) != 1:
+        return None
+    opening, pending = openings[0], partials[0]
+    key = next((k for k, lane in pool["lanes"].items()
+                if lane.get("opening") is opening and lane.get("pending_filter") is pending), None)
+    parents = s.get("cross_page", {}).get("recommendation_successors", {})
+    owners = [k for k, successor in parents.items() if successor == key]
+    if key is None or len(owners) != 1 or key not in recommendation_keys(s["cross_page"]):
+        return None
+    lane = pool["lanes"][key]
+    previous = (pool["lanes"].get(owners[0]) or {}).get("target") or {}
+    tab = parallel_lanes.pending_owned_filter_tab(lane, session=driver.session, round_id=s.get("round_id"),
+                                                  account=s.get("account_name"))
+    before = opening.get("before")
+    if (not tab or lane.get("status") != "parked" or lane.get("code") != "account_unverified"
+            or lane.get("account_name") != s.get("account_name") or lane.get("pending") or lane.get("incident_tab")
+            or lane.get("same_tab_filter_retry") or lane.get("reopen_after_challenge")
+            or type(lane.get("agent_slot")) is not int
+            or not previous.get("released") or previous.get("created_in_round") != s["round_id"]
+            or previous.get("session") != driver.session or previous.get("borrowed") is not False
+            or previous != s.get("source_tabs", {}).get(str(previous.get("tab_id")))
+            or not isinstance(before, list) or any(type(i) is not int or i <= 0 for i in before)
+            or len(before) != len(set(before)) or tab in before
+            or str(tab) in s.get("source_tabs", {}) or str(tab) in s.get("superseded_source_tabs", {})
+            or (s.get("target_page") or {}).get("tab_id") == tab or s.get("tab_id") == tab
+            or tab in source_lifecycle._dependencies(s)
+            or pending.get("city_transition") or not pending.get("applied_filters")
+            or pending.get("applied_filters") != flow.page_filters(key)):
+        return None
+    try:
+        if parallel_lanes._route(driver, opening["url"], None) != opening["url"]:
+            return None
+    except BrowserError:
+        return None
+    return {"keyword":key, "tab_id":tab, "opening":deepcopy(opening), "filter":deepcopy(pending)}
+
+
+def _unbound_segment_witness(flow, abandoned, parents, snapshots, driver):
+    """Finish may protect a late keep; an unbound tab never proves the account."""
+    if not parents:
+        return False
+    s = flow.s
+    tab = abandoned["tab_id"]
+    if (not _match_source(driver, snapshots, tab, abandoned["opening"]["url"])
+            or any((rows.get(t) or {}).get("active") is not False or (rows.get(t) or {}).get("keep")
+                   for rows in snapshots for t in set(parents) | {tab})):
+        return False
+    for tid, (key, _) in parents.items():
+        lane = s["parallel"]["lanes"][key]
+        if (lane.get("account_name") != s.get("account_name")
+                or lane.get("bound_work_id") != s.get("work_id")
+                or lane.get("agent_slot") == s["parallel"]["lanes"][abandoned["keyword"]].get("agent_slot")
+                or not _match_source(driver, snapshots, tid, s["source_tabs"][str(tid)]["url"])):
+            return False
+    return True
+
+
+def _release_failed_preparation(flow, driver, work, stamp, intent, observed):
+    marker = intent.get("failed_preparation")
+    if (not marker or intent.get("acknowledged") is not True
+            or not stamp or stamp == work
+            or marker["tab_id"] not in intent.get("closed", ())
+            or marker["tab_id"] in observed or _failed_source_preparation(flow, driver, work) != marker):
+        return None
+    s, key = flow.s, marker["keyword"]
+    lane = s["parallel"]["lanes"][key]
+    history = lane.setdefault("failed_openings_closed", [])
+    history.append({"work":work, "post_work":stamp, **marker})
+    lane.pop("opening")
+    lane.pop("pending_filter")
+    if len(history) == 1:
+        _park(flow, lane, "page_limit_reached", "原半配置任务页确认关闭，空出后最多正常重新绑定一次。")
+        lane["waiting_page_count"] = s["round_plan"]["parallel_pages"]
+    flow.log("verified_failed_source_preparation_closed", keyword=key, tab_id=marker["tab_id"])
+    return marker["tab_id"]
+
+
+def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None, abandoned=None):
     s, pool = flow.s, flow.s["parallel"]
     preserved = {handoff["tab_id"]} if handoff else set()
+    disposable = {abandoned["tab_id"]} if abandoned else set()
+    ignored = (pool["lanes"].get(abandoned["keyword"]) or {}) if abandoned else {}
+    preps = source_lifecycle._preparations(s)
+    if abandoned:
+        preps = ([r for r in preps[0] if r is not ignored.get("opening")],
+                 [r for r in preps[1] if r is not ignored.get("pending_filter")])
     if (s.get("phase") != "parallel_wait" or s.get("subagent_wave") or s.get("inflight")
             or not driver.lifecycle or source_lifecycle._dependencies(s) - preserved
             or _rotation_audit_tabs(s, flow=flow) != set()
@@ -391,8 +484,8 @@ def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None):
             or s.get("cross_page", {}).get("retry") or s.get("cross_page", {}).get("early_delivery")
             or any(lane.get("status") != "parked" or lane.get("pending") or lane.get("opening")
                    or lane.get("pending_filter") for lane in pool["lanes"].values()
-                   if (lane.get("target") or {}).get("tab_id") not in preserved)
-            or any(any(rows) for rows in source_lifecycle._preparations(s))):
+                   if lane is not ignored and (lane.get("target") or {}).get("tab_id") not in preserved)
+            or any(any(rows) for rows in preps)):
         return False
     # Last guarded parking attests to completed source work, not the page's
     # current contents. Verify its exact original segment and use the fresh
@@ -425,7 +518,7 @@ def _settled_segment(flow, parents, snapshots, driver, gone, *, handoff=None):
     for rows in snapshots[::2]:
         if any(type(r.get("borrowed")) is not bool for r in rows.values()):
             return False
-        if {tid for tid, r in rows.items() if not r["borrowed"]} != (set(parents) - gone) | preserved:
+        if {tid for tid, r in rows.items() if not r["borrowed"]} != (set(parents) - gone) | preserved | disposable:
             return False
     return ((set(parents) | preserved) == {r.get("tab_id") for r in s["source_tabs"].values() if not r.get("released")}
             and all(_match_source(driver, snapshots,t,s["source_tabs"][str(t)]["url"]) for t in set(parents) - gone))
@@ -531,7 +624,7 @@ def _check_chat_handoff_survived(handoff, snapshots, *, carried=False):
         raise BrowserError("bridge_error", "未核实原待核聊天页仍保留，不释放其他任务页名额。")
 
 
-def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False):
+def _finish_source_segment(flow, driver, work, candidates, before_finish, *, handoff=None, carried=False, abandoned=None):
     """Journal once, invoke Kimi's native finisher, then attest its physical result."""
     pool = flow.s["parallel"]
     pending = flow.ledger.unresolved_round_attempts(flow.s.get("round_id"))
@@ -540,6 +633,8 @@ def _finish_source_segment(flow, driver, work, candidates, before_finish, *, han
     # handoff, foreground and borrowed state. Never dispatch close_tab.
     intent = dict(work=work, session=driver.session, ids=sorted(candidates),
                   pending_operations=[r["operation_id"] for r in pending])
+    if abandoned:
+        intent["failed_preparation"] = abandoned
     if handoff:
         intent["protected_handoff"] = dict(handoff)
         if carried:
@@ -609,9 +704,15 @@ def recheck_source_slots(flow):
     snapshots, stamp = _slot_snapshot(driver, work, after_finish=finished)
     observed = set().union(*(set(rows) for rows in snapshots))
     gone = set(parents) - observed
-    handoff = None
+    handoff, abandoned = None, None
     eligible = not same_intent and not gone
     settled = eligible and _settled_segment(flow, parents, snapshots, driver, gone)
+    if eligible and not settled:
+        abandoned = _failed_source_preparation(flow, driver, work)
+        if abandoned and _unbound_segment_witness(flow, abandoned, parents, snapshots, driver):
+            settled = _settled_segment(flow, parents, snapshots, driver, gone, abandoned=abandoned)
+        if not settled:
+            abandoned = None
     if eligible and not settled:
         handoff = _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent)
         settled = handoff and _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff)
@@ -627,7 +728,9 @@ def recheck_source_slots(flow):
             check_stop_requested()
             if (read_json(flow.root / "batch_delivery_stop.json") or wave_incident(s)
                     or _rotation_parents(s, flow=flow) != parents
-                    or not _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff)
+                    or not _settled_segment(flow, parents, snapshots, driver, gone, handoff=handoff, abandoned=abandoned)
+                    or abandoned and (_failed_source_preparation(flow, driver, work) != abandoned
+                                      or not _unbound_segment_witness(flow, abandoned, parents, snapshots, driver))
                     or handoff and _receipt_handoff(flow, parents, snapshots, driver, work, previous=intent) != handoff
                     or carried and _carried_chat_handoff(saved, intent, handoff, snapshots) != carried):
                 raise BrowserError("platform_state_changed", "平台或任务状态变化，旧页不关闭。")
@@ -648,8 +751,10 @@ def recheck_source_slots(flow):
                 raise BrowserError("bridge_error", "原聊天保留的回执或绑定未决，不重复标记或收页。")
             snapshots, _ = _slot_snapshot(driver, work)
             check_ready()
+        disposable = (set(parents) - gone) | ({abandoned["tab_id"]} if abandoned else set())
         intent, ids, snapshots, stamp = _finish_source_segment(
-            flow, driver, work, set(parents) - gone, check_ready, handoff=carried or handoff, carried=bool(carried))
+            flow, driver, work, disposable, check_ready,
+            handoff=carried or handoff, carried=bool(carried), abandoned=abandoned)
         observed = set().union(*(set(rows) for rows in snapshots))
         gone = (gone | set(ids)) - observed
     elif finished:
@@ -665,10 +770,16 @@ def recheck_source_slots(flow):
         raise BrowserError("platform_state_changed", "验收期间有新的平台暂停，未释放名额。")
     protected = {v.get("tab_id") for v in sources.values()} - gone
     source_lifecycle.release_verified_absences(flow, observed, protected)
-    freed = sorted(t for t in gone if sources[str(t)].get("released"))
+    freed = sorted(t for t in gone if sources.get(str(t), {}).get("released"))
+    finished_preparation = _release_failed_preparation(flow, driver, work, stamp, intent, observed) if settled or finished else None
+    if finished_preparation is not None:
+        freed.append(finished_preparation)
+        freed.sort()
     flow.cp.save(refresh_views=False)
     result = _result(flow)
     result["verified_closed_tab_ids"] = freed
+    if finished_preparation is not None:
+        result["verified_abandoned_opening_tab_id"] = finished_preparation
     if not freed:
         choices = [t for t in parents if _match_source(driver,snapshots,t,sources[str(t)]["url"])
                    and all(not rows[t].get("keep") and rows[t].get("active") is False for rows in snapshots)]
