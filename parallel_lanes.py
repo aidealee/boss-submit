@@ -515,18 +515,129 @@ def identity_wait_observation(lane, state):
     return {"kind":"identity_wait", "job":first, "waiting_jobs":list(held.values())[1:]}
 
 
-def terminal_observation(lane, state):
+class PriorReaderEvidence:
+    """Read narrowly bounded native history; never create an audit, receipt or eligibility."""
+    def __init__(self, root, state):
+        from pathlib import Path
+        from ledger import Ledger
+        self.root, self.state = Path(root), state
+        self.ledger = Ledger(root, readonly=True)
+        self.old_attempts = {}
+        self.archives = None
+
+    def _archive_paths(self):
+        from datetime import datetime
+        now_scope = datetime.fromisoformat(self.state["started_at"])
+        if now_scope.tzinfo is None:
+            return []
+        cutoff = now_scope.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        folder = self.root / "ended_rounds"
+        if not folder.is_dir() or folder.is_symlink():
+            return []
+        dated = []
+        for path in folder.glob("*.json"):
+            if path.is_symlink() or len(path.stem) != 64 or any(c not in "0123456789abcdef" for c in path.stem):
+                continue
+            facts = path.stat()
+            if facts.st_mtime >= cutoff and 0 < facts.st_size <= 16 * 1024 * 1024:
+                dated.append((facts.st_mtime, path))
+        return [path for _, path in sorted(dated, reverse=True)[:8]]
+
+    def _same_terminated_scope(self, old, path):
+        from hashlib import sha256
+        s = self.state
+        session, rid = old.get("session_id"), old.get("round_id")
+        if (not isinstance(session, str) or not session or not rid or rid == s["round_id"]
+                or sha256(session.encode()).hexdigest() != path.stem
+                or old.get("date") != s.get("date") or old.get("account_name") != s["account_name"]
+                or old.get("profile_hash") != s.get("profile_hash") or not old.get("profile_hash")
+                or not old.get("cross_page", {}).get("recommendation_only")
+                or any(old.get(k) for k in ("inflight","subagent_wave","pending_revision"))):
+            return False
+        expected, observed = s["round_plan"], old.get("round_plan") or {}
+        if any(expected.get(k) != observed.get(k) for k in
+               ("review_criteria","page_filters","internship_pay_filter","execution_owner")):
+            return False
+        if old.get("target_met") is True and old.get("stop_reason") == "target_reached" and old.get("phase") in {"halted","finished"}:
+            return True
+        # A real partial close deliberately saved the original untouched checkpoint.
+        # Match the inherited official seal and its existing operation, without resolving it.
+        hold = s.get("prior_partial_risk_close") or {}
+        if (hold.get("outcome") != "partial_unmet" or hold.get("unknown") != 1
+                or hold.get("round_id") != rid or hold.get("session_id") != session
+                or hold.get("account") != old["account_name"] or hold.get("date") != old["date"]
+                or not hold.get("operation_id") or not hold.get("verified_later_operations")):
+            return False
+        attempt = self.ledger.get_operation(hold["operation_id"]) or {}
+        return (attempt.get("status") == "unknown" and attempt.get("outcome_code") == "risk_control"
+                and attempt.get("jobId") == hold.get("job_id") and attempt.get("account_name") == old["account_name"]
+                and attempt.get("round_id") == rid and attempt.get("session_id") == session)
+
+    def classify(self, lane, job):
+        from execution_roles import operational, rehearsal
+        s = self.state
+        plan, target = s.get("cross_page") or {}, lane.get("target") or {}
+        key = job.get("jobId")
+        tab = target.get("tab_id")
+        if (not operational(s) or rehearsal(s) or not plan.get("recommendation_only")
+                or not s.get("account_name") or not s.get("round_id") or not s.get("bridge_session")
+                or not Browser.can_route_job_id(job) or not _window_card(lane,job)
+                or lane.get("account_name") != s["account_name"] or target.get("borrowed") is not False
+                or target.get("released") or target.get("created_in_round") != s["round_id"]
+                or target.get("session") != s["bridge_session"] or not target.get("url")
+                or type(tab) is not int or s.get("source_tabs", {}).get(str(tab)) != target
+                or key in s.get("jd_reviews", {}) or key in plan.get("candidates", {})
+                or key in plan.get("conflicts", {}) or key in s.get("job_requirements", {})
+                or key in s.get("parallel", {}).get("pending_reviews", {})
+                or s.get("pending_revision") or (plan.get("retry") or {}).get("job", {}).get("jobId") == key):
+            return None
+        if key not in self.old_attempts:
+            self.old_attempts[key] = any(
+                row.get("account_name") == s["account_name"] and row.get("round_id")
+                and row["round_id"] != s["round_id"] and row.get("operation_id")
+                and row.get("decision") == "APPROVE" and row.get("attempted_at") and not row.get("legacy_source")
+                for row in self.ledger.unresolved_attempts(job_id=key))
+        if self.old_attempts[key]:
+            return "prior_unresolved_contact"
+        if self.archives is None:
+            try:
+                self.archives = [(path, path.read_bytes()) for path in self._archive_paths()]
+            except (ValueError, KeyError, OSError):
+                self.archives = []
+        import json
+        token = ('"' + key + '"').encode("ascii")
+        rounds = set()
+        for path, native in self.archives:
+            if token not in native:
+                continue
+            try:
+                old = json.loads(native)
+                if (self._same_terminated_scope(old,path)
+                        and recorded_recommendation(old,job) == "incomplete_jd"):
+                    rounds.add(old["round_id"])
+            except (ValueError, TypeError, KeyError, AttributeError, OSError):
+                continue
+            if len(rounds) == 2:
+                return "prior_repeated_incomplete_jd"
+        return None
+
+
+def terminal_observation(lane, state, *, prior=None):
     """Settle an already signed old head without page I/O; don't read a different job on its lease."""
     pending = lane.get("pending") or []
     if (not pending or lane.get("force_full_ids") or lane.get("scan_ahead")
             or lane.get("refresh_stale_window") or lane.get("archived_job_detail")):
         return None
+    def settled(job):
+        return (_window_card(lane, job) and (recorded_recommendation(state,job)
+                or prior is not None and prior.classify(lane,job)))
+
     first = pending[0]
-    if not _window_card(lane, first) or not recorded_recommendation(state, first):
+    if not settled(first):
         return None
     echoes = {}
     for job in pending:
-        if _window_card(lane, job) and recorded_recommendation(state, job):
+        if settled(job):
             echoes.setdefault(job["jobId"], job)
     lane["pending"] = [j for j in pending if echoes.get(j["jobId"]) != j]
     return {"kind":"terminal_echo", "job":first, "echoed_jobs":list(echoes.values())[1:]}

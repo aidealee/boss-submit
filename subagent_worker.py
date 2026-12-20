@@ -573,8 +573,11 @@ def run_worker(ticket, lease, step, *, agent_id=None, decision=None):
                         raise BrowserError("profile_changed", str(exc)) from exc
                     if _digest(profile) != request["profile_hash"]:
                         raise BrowserError("profile_changed", "本轮画像在分身工作期间发生变化。")
-                    from parallel_lanes import identity_wait_observation, terminal_observation
+                    from parallel_lanes import PriorReaderEvidence, identity_wait_observation, terminal_observation
                     event = terminal_observation(lane, state) or identity_wait_observation(lane, state)
+                    if event is None:
+                        prior = PriorReaderEvidence(path.parents[4], state)
+                        event = terminal_observation(lane, state, prior=prior)
                     if event is None:
                         event = advance_lane(lane, profile=profile, plan=request["plan"], filters=lane["target"]["applied_filters"],
                                              account=request["account"], session=request["session"], round_id=handle["round_id"],

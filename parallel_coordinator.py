@@ -1102,7 +1102,9 @@ def _merge(flow, lane, event, *, recheck=False):
     if kind == "terminal_echo":
         jobs = [event["job"], *event.get("echoed_jobs", ())]
         pending = lane.setdefault("pending", [])
-        settled = [job for job in jobs if parallel_lanes.recorded_recommendation(s, job)]
+        prior = parallel_lanes.PriorReaderEvidence(flow.root, s)
+        settled = [job for job in jobs if parallel_lanes.recorded_recommendation(s, job)
+                   or prior.classify(lane,job)]
         pending[:0] = [job for job in jobs if job not in settled and job not in pending]
         flow.log("recorded_recommendations_skipped", keyword=kw, skipped=[job["jobId"] for job in settled])
         return  # This result cannot stage, change, or count any approval.
